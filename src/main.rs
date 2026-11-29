@@ -1,10 +1,9 @@
-// src/fx.rs を fx モジュールとして読み込む。
 mod fx;
 
 use std::io::{self, Write};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    eprint!("message:\n> ");
+    eprint!("You > ");
     io::stderr().flush()?;
 
     let mut message = String::new();
@@ -15,19 +14,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let mut received_text = false;
+
     fx::prompt_once(message, |event| {
         match event {
             fx::PromptEvent::Text(text) => {
+                if !received_text {
+                    eprintln!("agent(fx) >");
+                    received_text = true;
+                }
+
                 print!("{text}");
                 io::stdout().flush()?;
             }
             fx::PromptEvent::PermissionRequired => {
-                eprintln!("\n権限が必要な操作は許可せず中止");
+                eprintln!("\n権限が必要な操作を許可せず、応答を中止");
             }
         }
         Ok(())
     })?;
+    
+    if received_text {
+        println!();
+    }
 
-    println!();
     Ok(())
 }
