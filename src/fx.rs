@@ -13,12 +13,24 @@ pub fn prompt_once(
     message: &str,
     on_event: impl FnMut(PromptEvent<'_>) -> std::io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
+    
+    let fx_stderr = match std::env::var_os("AGENT_DESK_FX_LOG") {
+        Some(path) => {
+            let log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            Stdio::from(log)
+        }
 
+        None => Stdio::inherit(),
+    };
+    
     let mut child = Command::new("fx")
         .args(["acp", "--ask"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(fx_stderr)
         .spawn()?;
 
     let mut input = child.stdin.take().ok_or("fxの標準入力なし")?;
