@@ -247,7 +247,7 @@ fn send_prompt(
                 let reply = json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "params": { "sessionId": session_id }
+                    "result": { "outcome": {"outcome":"cancelled" } }
                 });
 
                 writeln!(input, "{cancel}")?;
