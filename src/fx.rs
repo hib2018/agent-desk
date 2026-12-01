@@ -1,61 +1,98 @@
 use serde_json::{Value, json};
 use std::error::Error;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
-use std::process::{ChildStdin, ChildStdout};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 pub enum PromptEvent<'a> {
     Text(&'a str),
     PermissionRequired,
 }
 
-pub fn prompt_once(
-    message: &str,
-    on_event: impl FnMut(PromptEvent<'_>) -> std::io::Result<()>,
-) -> Result<(), Box<dyn Error>> {
-    
-    let fx_stderr = match std::env::var_os("AGENT_DESK_FX_LOG") {
-        Some(path) => {
-            let log = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?;
-            Stdio::from(log)
-        }
+pub struct FxSession {
+    child: Child,
+    input: ChildStdin,
+    reader: BufReader<ChildStdout>,
+    session_id: String,
+    next_request_id: u64,
+}
 
-        None => Stdio::inherit(),
-    };
-    
-    let mut child = Command::new("fx")
-        .args(["acp", "--ask"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(fx_stderr)
-        .spawn()?;
+impl FxSession {
+    pub fn connect() -> Result<Self, Box<dyn Error>> {
+        let fx_stderr = match std::env::var_os("AGENT_DESK_FX_LOG") {
+            Some(path) => Stdio::from(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?,
+            ),
 
-    let mut input = child.stdin.take().ok_or("fxの標準入力なし")?;
-    let output = child.stdout.take().ok_or("fxの標準出力なし")?;
-    let mut reader = BufReader::new(output);
+            None => Stdio::inherit(),
+        };
 
-    let result = (|| {
-        initialize(&mut input, &mut reader)?;
-        
-        let session_id = new_session(&mut input, &mut reader)?;
-        
-        send_prompt(&mut input, &mut reader, &session_id, message, on_event)
-    })();
+        let mut child = Command::new("fx")
+            .args(["acp", "--ask"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(fx_stderr)
+            .spawn()?;
 
-    drop(input);
-    drop(reader);
+        let mut input = child.stdin.take().ok_or("fxの標準入力なし")?;
+        let output = child.stdout.take().ok_or("fxの標準出力なし")?;
+        let mut reader = BufReader::new(output);
 
-    let status = child.wait()?;
-    result?;
+        let session_id = match initialize(&mut input, &mut reader)
+            .and_then(|()| new_session(&mut input, &mut reader))
+        {
+            Ok(id) => id,
+            
+            Err(error) => {
+                drop(input);
+                drop(reader);
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
 
-    if !status.success() {
-        return Err(format!("fxが異常終了: {status}").into());
+        Ok(Self {
+            child,
+            input,
+            reader,
+            session_id,
+            next_request_id: 3, // 1が初期化、2がセッション作成
+        })
     }
 
-    Ok(())
+    pub fn prompt(
+        &mut self,
+        message: &str,
+        on_event: impl FnMut(PromptEvent<'_>) -> std::io::Result<()>,
+    ) -> Result<(), Box<dyn Error>> {
+        
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+
+        send_prompt(
+            &mut self.input,
+            &mut self.reader,
+            &self.session_id,
+            request_id,
+            message,
+            on_event,
+        )
+    }
+
+    pub fn close(self) -> Result<(), Box<dyn Error>> {
+        let Self { mut child, input, reader, .. } = self;
+        drop(input);
+        drop(reader);
+
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(format!("fxが異常終了: {status}").into());
+        }
+
+        Ok(())
+    }
 }
 
 // パイプを一時的に借りて、fx と ACP v1 で通信できるか確認する。
@@ -156,13 +193,14 @@ fn send_prompt(
     input: &mut ChildStdin,
     reader: &mut BufReader<ChildStdout>,
     session_id: &str,
+    request_id: u64,
     message: &str,
     mut on_event: impl FnMut(PromptEvent<'_>) -> std::io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
     
     let request = json!({
         "jsonrpc": "2.0",
-        "id": 3,
+        "id": request_id,
         "method": "session/prompt",
         "params": {
             "sessionId": session_id,
@@ -222,7 +260,7 @@ fn send_prompt(
                 // 表示対象外の通知はpass
             }
 
-            None if frame["id"].as_u64() == Some(3) => {
+            None if frame["id"].as_u64() == Some(request_id) => {
                 if frame["result"]["stopReason"].is_string() {
                     return Ok(());
                 }

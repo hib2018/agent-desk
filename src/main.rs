@@ -2,41 +2,85 @@ mod fx;
 
 use std::io::{self, Write};
 
+enum Role {
+    User,
+    Agent,
+}
+
+#[expect(dead_code, reason = "メッセージ内容は画面実装時に参照")]
+struct Message {
+    id: usize,
+    role: Role,
+    text: String,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    eprint!("You > ");
-    io::stderr().flush()?;
+    let mut session = fx::FxSession::connect()?;
 
-    let mut message = String::new();
-    io::stdin().read_line(&mut message)?;
-    let message = message.trim_end_matches(['\r', '\n']);
+    let result = chat(&mut session);
+    let closed = session.close();
 
-    if message.trim().is_empty() {
-        return Ok(());
-    }
+    result?;
+    closed
+}
 
-    let mut received_text = false;
+fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
+    let mut history: Vec<Message> = Vec::new();
 
-    fx::prompt_once(message, |event| {
-        match event {
-            fx::PromptEvent::Text(text) => {
-                if !received_text {
-                    eprintln!("agent(fx) >");
-                    received_text = true;
+    loop {
+        eprint!("User > ");
+        io::stderr().flush()?;
+        
+        // 入力終了後はmainへreturn
+        let mut message = String::new();
+        if io::stdin().read_line(&mut message)? == 0 {
+            return Ok(());
+        }
+
+        // 空行処理
+        let message = message.trim_end_matches(['\r', '\n']);
+        if message.trim().is_empty() {
+            continue;
+        }
+
+        // vecの末尾に追加
+        history.push(Message {
+            id: history.len(),
+            role: Role::User,
+            text: message.to_owned(),
+        });
+
+        let mut received_text = false;
+        let mut reply = String::new();
+
+        session.prompt(message, |event| {
+            match event {
+                fx::PromptEvent::Text(text) => {
+                    if !received_text {
+                        eprintln!("agent(fx) > ");
+                        received_text = true;
+                    }
+
+                    reply.push_str(text);
+
+                    print!("{text}");
+                    io::stdout().flush()?;
                 }
 
-                print!("{text}");
-                io::stdout().flush()?;
+                fx::PromptEvent::PermissionRequired => {
+                    eprintln!("\n権限が必要な操作");
+                }
             }
-            fx::PromptEvent::PermissionRequired => {
-                eprintln!("\n権限が必要な操作を許可せず、応答を中止");
-            }
-        }
-        Ok(())
-    })?;
-    
-    if received_text {
-        println!();
-    }
+            Ok(())
+        })?;
 
-    Ok(())
+        if received_text {
+            println!();
+            history.push(Message {
+                id: history.len(),
+                role: Role::Agent,
+                text: reply,
+            });
+        }
+    }
 }
