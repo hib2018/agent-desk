@@ -1,4 +1,5 @@
 mod fx;
+mod tui;
 
 use std::io::{self, Write};
 
@@ -7,7 +8,6 @@ enum Role {
     Agent,
 }
 
-#[expect(dead_code, reason = "メッセージ内容は画面実装時に参照")]
 struct Message {
     id: usize,
     role: Role,
@@ -15,6 +15,11 @@ struct Message {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--demo") {
+        tui::run_demo()?;
+        return Ok(());
+    }
+
     let mut session = fx::FxSession::connect()?;
 
     let result = chat(&mut session);

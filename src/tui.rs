@@ -1,0 +1,66 @@
+use crate::{Message, Role};
+use crossterm::event::KeyEventKind::Release;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::style::{Modifier, Style};
+use ratatui::widgets::{Block, List, ListItem, ListState};
+use std::io;
+
+pub fn run_demo() -> io::Result<()> {
+    let mut terminal = ratatui::init();
+    let result = demo_loop(&mut terminal);
+
+    ratatui::restore();
+    result
+}
+
+fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
+    let message = [
+        Message {
+            id: 0,
+            role: Role::User,
+            text: "こんにちは。\n何をお手伝いしましょうか？".into(),
+        },
+        Message {
+            id: 1,
+            role: Role::Agent,
+            text: "こんばんは今日は１２月２日です".into(),
+        },
+    ];
+
+    let mut selection = ListState::default();
+    selection.select(Some(0));
+
+    loop {
+        terminal.draw(|frame| {
+            let items = message.iter().map(|message| {
+                let speaker = match &message.role {
+                    Role::User => "User",
+                    Role::Agent => "Agent",
+                };
+                ListItem::new(format!("{speaker} #`{}\n{}", message.id, message.text))
+            });
+
+            let list = List::new(items)
+                .block(Block::bordered().title("CHAT  j/k: move  q: close"))
+                .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+
+            frame.render_stateful_widget(list, frame.area(), &mut selection);
+        })?;
+
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+
+        let index = selection.selected().unwrap_or(0);
+        match key.code {
+            KeyCode::Char('j') => selection.select(Some((index + 1).min(message.len() - 1))),
+            KeyCode::Char('k') => selection.select(Some(index.saturating_sub(1))),
+            KeyCode::Char('q') => return Ok(()),
+            _ => {}
+        }
+    }
+}
