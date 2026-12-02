@@ -53,7 +53,7 @@ fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
             });
 
             let list = List::new(items)
-                .block(Block::bordered().title("CHAT  j/k: move  q: close"))
+                .block(Block::bordered().title("< AGENT-DESK >"))
                 .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
 
             frame.render_stateful_widget(list, frame.area(), &mut selection);
