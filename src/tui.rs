@@ -3,7 +3,9 @@ use crossterm::event::Event::Key;
 use crossterm::event::KeyEventKind::Release;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::text::{Line, Span};
+use serde_json::value::Index;
 use std::io;
 
 pub fn run_demo() -> io::Result<()> {
@@ -12,6 +14,31 @@ pub fn run_demo() -> io::Result<()> {
 
     ratatui::restore();
     result
+}
+
+#[derive(Default)]
+struct BodyCursor {
+    row: usize,
+    col: usize,
+}
+
+impl BodyCursor {
+    fn move_by_key  (&mut self, text: &str, key: char) {
+        let lines: Vec<_> = text.split('\n').collect();
+
+        match key {
+            'h' => self.col = self.col.saturating_sub(1),
+            'l' => self.col += 1,
+            'j' => self.row = (self.row + 1).min(lines.len() - 1),
+            'k' => self.row = self.row.saturating_sub(1),
+            _ => return,
+        }
+
+        let width = Span::raw(lines[self.row])
+            .styled_graphemes(Style::default())
+            .count();
+        self.col = self.col.min(width.saturating_sub(1));
+    }
 }
 
 fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
@@ -33,12 +60,45 @@ fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
 
     let mut opened: Option<usize> = None;
 
+    let mut cursor = BodyCursor::default();
+
     loop {
         terminal.draw(|frame| {
             if let Some(index) = opened {
-                let body = Paragraph::new(message[index].text.as_str())
-                    .block(Block::bordered().title("< Paragraph >"))
-                    .wrap(Wrap { trim: false });
+                let highlight = Style::default().add_modifier(Modifier::REVERSED);
+
+                let lines: Vec<_> = message[index]
+                    .text
+                    .split('\n')
+                    .enumerate()
+                    .map(|(row, text)| {
+                        if row != cursor.row {
+                            return Line::raw(text);
+                        }
+
+                        if text.is_empty() {
+                            return Line::from(Span::styled(" ", highlight));
+                        }
+
+                        let spans: Vec<_> = Span::raw(text)
+                            .styled_graphemes(Style::default())
+                            .enumerate()
+                            .map(|(col, grapheme)| {
+                                let symbol = grapheme.symbol.to_owned();
+                                if col == cursor.col {
+                                    Span::styled(symbol, highlight)
+                                } else {
+                                    Span::raw(symbol)
+                                }
+                            })
+                            .collect();
+
+                        Line::from(spans)
+                    })
+                    .collect();
+
+                let body = Paragraph::new(lines)
+                    .block(Block::bordered().title("< Paragraph >"));
 
                 frame.render_widget(body, frame.area());
                 return;
@@ -80,7 +140,14 @@ fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                 selection.select(Some(index.saturating_sub(1)));
             }
 
-            (None, KeyCode::Enter) => opened = selection.selected(),
+            (None, KeyCode::Enter) => {
+                opened = selection.selected();
+                cursor = BodyCursor::default();
+            }
+
+            (Some(index), KeyCode::Char(key @ ('h' | 'j' | 'k' | 'l'))) => {
+                cursor.move_by_key(&message[index].text, key);
+            }
 
             (Some(_), KeyCode::Esc) => opened = None,
 
