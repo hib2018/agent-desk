@@ -98,7 +98,7 @@ fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                     .collect();
 
                 let body = Paragraph::new(lines)
-                    .block(Block::bordered().title("< Paragraph >"));
+                    .block(Block::default().title("< Paragraph >"));
 
                 frame.render_widget(body, frame.area());
                 return;
@@ -113,7 +113,7 @@ fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
             });
 
             let list = List::new(items)
-                .block(Block::bordered().title("< AGENT-DESK >"))
+                .block(Block::default().title("< AGENT-DESK >"))
                 .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
 
             frame.render_stateful_widget(list, frame.area(), &mut selection);
