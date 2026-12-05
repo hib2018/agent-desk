@@ -4,7 +4,8 @@ use crossterm::event::KeyEventKind::Release;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
+use ratatui::layout::Alignment;
 use serde_json::value::Index;
 use std::io;
 
@@ -103,15 +104,19 @@ fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                 frame.render_widget(body, frame.area());
                 return;
             }
-
+            
             let items = message.iter().map(|message| {
-                let speaker = match &message.role {
-                    Role::User => "User",
-                    Role::Agent => "Agent",
+                let (speaker, alignment) = match &message.role {
+                    Role::User => ("User", Alignment::Right),
+                    Role::Agent => ("Agent", Alignment::Left),
                 };
-                ListItem::new(format!("{speaker} #`{}\n{}", message.id, message.text))
-            });
 
+                let text = Text::from(format!("{speaker} #{}\n{}", message.id, message.text))
+                    .alignment(alignment);
+
+                ListItem::new(text)
+            });
+            
             let list = List::new(items)
                 .block(Block::default().title("< AGENT-DESK >"))
                 .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
