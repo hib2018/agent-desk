@@ -23,6 +23,23 @@ struct BodyCursor {
     col: usize,
 }
 
+fn place_message<'a>(
+    mut lines: Vec<Line<'a>>,
+    role: &Role,
+    area_width: u16,
+    block_width: usize,
+) -> Text<'a> {
+    if matches!(role, Role::User) {
+        let padding = " ".repeat(usize::from(area_width).saturating_sub(block_width));
+
+        for line in &mut lines {
+            line.spans.insert(0, Span::raw(padding.clone()));
+        }
+    }
+
+    Text::from(lines).alignment(Alignment::Left)
+}
+
 impl BodyCursor {
     fn clamp(&mut self, lines: &[String]) {
         self.row = self.row.min(lines.len() - 1);
@@ -144,11 +161,7 @@ for (index, message) in messages.iter().enumerate() {
 
             if let Some(index) = opened {
                 let entry = &message[index];
-                let alignment = match &entry.role {
-                    Role::User => Alignment::Right,
-                    Role::Agent => Alignment::Left,
-                };
-
+                
                 let wrapped = wrap_lines(&entry.text, body_width);
                 cursor.clamp(&wrapped);
 
@@ -187,7 +200,14 @@ for (index, message) in messages.iter().enumerate() {
                     })
                     .collect();
 
-                let body = Paragraph::new(Text::from(lines).alignment(alignment))
+                let block_width = wrapped
+                    .iter()
+                    .map(|line| Span::raw(line.as_str()).width())
+                    .max()
+                    .unwrap_or(0)
+                    .max(1);
+                    
+                let body = Paragraph::new(place_message(lines, &entry.role, area.width, block_width))
                     .block(Block::default().title("< Paragraph >"));
 
                 frame.render_widget(body, area);
@@ -195,10 +215,10 @@ for (index, message) in messages.iter().enumerate() {
             }
 
             let items = message.iter().map(|entry| {
-                let (speaker, alignment) = match &entry.role {
-                    Role::User => ("User", Alignment::Right),
-                    Role::Agent => ("Agent", Alignment::Left),
-                };
+                let speaker = match &entry.role {
+                    Role::User => "User",
+                    Role::Agent => "Agent",
+                } ;
 
                 let mut lines = vec![Line::raw(format!("{speaker} #{}", entry.id))];
 
@@ -209,8 +229,9 @@ for (index, message) in messages.iter().enumerate() {
                         .take(preview_rows)
                         .map(Line::raw),
                 );
-
-                ListItem::new(Text::from(lines).alignment(alignment))
+                
+                let block_width = lines.iter().map(Line::width).max().unwrap_or(0);
+                ListItem::new(place_message(lines, &entry.role, area.width, block_width))
             });
 
             let list = List::new(items)
