@@ -76,12 +76,55 @@ fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
         Message {
             id: 0,
             role: Role::User,
-            text: "こんにちは。\n何をお手伝いしましょうか？".into(),
+            text: "会話の表示を試したい。".into(),
         },
         Message {
             id: 1,
             role: Role::Agent,
-            text: "こんばんは今日は１２月２日です".into(),
+            text: "まずは短い発言で、左右の配置を確認しましょう。".into(),
+        },
+        Message {
+            id: 2,
+            role: Role::User,
+            text: "次は狭い端末でも試したいので、改行を入れない長い発言を用意してください。画面の右端でどこまで見えるのか、発言を開いたときに続きへ移動できるのか、端末の幅を変えるとどう見え方が変わるのかを確認したいです。".into(),
+        },
+        Message {
+            id: 3,
+            role: Role::Agent,
+            text: "まず、この長い発言を選んで開いてみてください。\n\n短い行。\n次は少し長い行です。短い行と長い行を上下に移動すると、カーソルの列がどう変わるかを確認できます。\n最後の行には日本語と英語を混ぜます：東京 / Tokyo / １２３ / abc".into(),
+        },
+        Message {
+            id: 4,
+            role: Role::User,
+            text: "コードが含まれる返答も見たい。\nRustの短い例を出して。".into(),
+        },
+        Message {
+            id: 5,
+            role: Role::Agent,
+            text: r#"### Rust の例
+
+次のコードは、発言を順番に表示します。
+
+```rust
+let messages = ["こんにちは", "また明日"];
+for (index, message) in messages.iter().enumerate() {
+    println!("{index}: {message}");
+}
+```
+
+- 空行を挟んだときの見え方
+- コードの字下げが崩れないか
+- 短い行から長い行に移動したときのカーソル位置"#.into(),
+        },
+        Message {
+            id: 6,
+            role: Role::User,
+            text: "最後に、日本語と絵文字が混ざった行でカーソルを動かしたい。".into(),
+        },
+        Message {
+            id: 7,
+            role: Role::Agent,
+            text: "日本語：こんにちは、世界。\n絵文字：猫🐈と犬🐕、開発者👩‍💻、旗🇯🇵。\n結合文字：cafe\u{301} と café は似て見えます。\n\n以上です。".into(),
         },
     ];
 
