@@ -24,22 +24,51 @@ struct BodyCursor {
 }
 
 impl BodyCursor {
-    fn move_by_key  (&mut self, text: &str, key: char) {
-        let lines: Vec<_> = text.split('\n').collect();
+    fn clamp(&mut self, lines: &[String]) {
+        self.row = self.row.min(lines.len() - 1);
 
+        let columns = Span::raw(lines[self.row].as_str())
+                .styled_graphemes(Style::default())
+                .count();
+        self.col = self.col.min(columns.saturating_sub(1));
+    }
+
+    fn move_by_key(&mut self, lines: &[String], key: char) {
         match key {
             'h' => self.col = self.col.saturating_sub(1),
             'l' => self.col += 1,
-            'j' => self.row = (self.row + 1).min(lines.len() - 1),
+            'j' => self.row += 1,
             'k' => self.row = self.row.saturating_sub(1),
             _ => return,
         }
 
-        let width = Span::raw(lines[self.row])
-            .styled_graphemes(Style::default())
-            .count();
-        self.col = self.col.min(width.saturating_sub(1));
+        self.clamp(lines);
     }
+}
+
+fn wrap_lines(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+
+    for source in text.split('\n') {
+        let span = Span::raw(source);
+        let mut line = String::new();
+        let mut used = 0;
+
+        for grapheme in span.styled_graphemes(Style::default()) {
+            let cells =  Span::raw(grapheme.symbol).width();
+            if !line.is_empty() && used + cells > width {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            
+            line.push_str(grapheme.symbol);
+            used += cells;
+        }
+
+        lines.push(line);
+    }
+
+    lines
 }
 
 fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
@@ -63,25 +92,42 @@ fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
 
     let mut cursor = BodyCursor::default();
 
+    let mut body_width = 1;
+
     loop {
         terminal.draw(|frame| {
+            let area = frame.area();
+            body_width = (usize::from(area.width) * 2).div_ceil(3).max(1);
+
             if let Some(index) = opened {
+                let entry = &message[index];
+                let alignment = match &entry.role {
+                    Role::User => Alignment::Right,
+                    Role::Agent => Alignment::Left,
+                };
+
+                let wrapped = wrap_lines(&entry.text, body_width);
+                cursor.clamp(&wrapped);
+
+                let visible_rows = usize::from(area.height.saturating_sub(1));
+                let first_row = cursor.row.saturating_sub(visible_rows.saturating_sub(1));
                 let highlight = Style::default().add_modifier(Modifier::REVERSED);
 
-                let lines: Vec<_> = message[index]
-                    .text
-                    .split('\n')
+                let lines: Vec<_> = wrapped
+                    .iter()
                     .enumerate()
+                    .skip(first_row)
+                    .take(visible_rows)
                     .map(|(row, text)| {
                         if row != cursor.row {
-                            return Line::raw(text);
+                            return Line::raw(text.as_str());
                         }
 
                         if text.is_empty() {
-                            return Line::from(Span::styled(" ", highlight));
+                            return Line::from(Span::styled(".", highlight));
                         }
 
-                        let spans: Vec<_> = Span::raw(text)
+                        let spans: Vec<_> = Span::raw(text.as_str())
                             .styled_graphemes(Style::default())
                             .enumerate()
                             .map(|(col, grapheme)| {
@@ -98,32 +144,39 @@ fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                     })
                     .collect();
 
-                let body = Paragraph::new(lines)
+                let body = Paragraph::new(Text::from(lines).alignment(alignment))
                     .block(Block::default().title("< Paragraph >"));
 
-                frame.render_widget(body, frame.area());
+                frame.render_widget(body, area);
                 return;
             }
-            
-            let items = message.iter().map(|message| {
-                let (speaker, alignment) = match &message.role {
+
+            let items = message.iter().map(|entry| {
+                let (speaker, alignment) = match &entry.role {
                     Role::User => ("User", Alignment::Right),
                     Role::Agent => ("Agent", Alignment::Left),
                 };
 
-                let text = Text::from(format!("{speaker} #{}\n{}", message.id, message.text))
-                    .alignment(alignment);
+                let mut lines = vec![Line::raw(format!("{speaker} #{}", entry.id))];
 
-                ListItem::new(text)
+                let preview_rows = usize::from(area.height.saturating_sub(2));
+                lines.extend(
+                    wrap_lines(&entry.text, body_width)
+                        .into_iter()
+                        .take(preview_rows)
+                        .map(Line::raw),
+                );
+
+                ListItem::new(Text::from(lines).alignment(alignment))
             });
-            
+
             let list = List::new(items)
                 .block(Block::default().title("< AGENT-DESK >"))
                 .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
 
-            frame.render_stateful_widget(list, frame.area(), &mut selection);
+            frame.render_stateful_widget(list, area, &mut selection);
         })?;
-
+        
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -151,7 +204,8 @@ fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
             }
 
             (Some(index), KeyCode::Char(key @ ('h' | 'j' | 'k' | 'l'))) => {
-                cursor.move_by_key(&message[index].text, key);
+                let lines = wrap_lines(&message[index].text, body_width);
+                cursor.move_by_key(&lines, key);
             }
 
             (Some(_), KeyCode::Esc) => opened = None,
