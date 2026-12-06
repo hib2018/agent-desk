@@ -97,6 +97,49 @@ fn wrap_lines(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+#[expect(dead_code, reason = "次の実装で使う")]
+fn selected_text(
+    text: &str,
+    width: usize,
+    anchor: (usize, usize),
+    cursor: (usize, usize),
+) -> String {
+    let start = anchor.min(cursor);
+    let end = anchor.max(cursor);
+    let mut result = String::new();
+    let mut row = 0;
+
+    for source in text.split('\n') {
+        if start.0 < row && row <= end.0 {
+            result.push('\n');
+        }
+        
+        for line in wrap_lines(source, width) {
+            if (start.0..=end.0).contains(&row) {
+                for (col, grapheme) in Span::raw(line.as_str())
+                    .styled_graphemes(Style::default())
+                    .enumerate()
+                {
+                    if (start..=end).contains(&(row, col)) {
+                        result.push_str(grapheme.symbol);
+                    }
+                }
+            }
+            row += 1;
+        }
+    }
+
+    result
+}
+
+#[test]
+fn selection_preserves_only_original_newlines() {
+    let text = "あいう\nXYZ";
+
+    assert_eq!(selected_text(text, 4, (0, 1), (1, 0)), "いう");
+    assert_eq!(selected_text(text, 4, (2, 1), (0, 1)), "いう\nXY");
+}
+
 fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     let message = [
         Message {
