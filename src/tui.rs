@@ -205,11 +205,16 @@ for (index, message) in messages.iter().enumerate() {
 
     let mut cursor = BodyCursor::default();
 
+    let mut selection_anchor: Option<(usize, usize)> = None;
+
     let mut viewport_width = 0;
 
     loop {
         terminal.draw(|frame| {
             let area = frame.area();
+            if viewport_width != area.width {
+                selection_anchor = None;
+            }
             viewport_width = area.width;
             
             if let Some(index) = opened {
@@ -226,15 +231,19 @@ for (index, message) in messages.iter().enumerate() {
                 let first_row = cursor.row.saturating_sub(visible_rows.saturating_sub(1));
                 let highlight = Style::default().add_modifier(Modifier::REVERSED);
 
+                let current = (cursor.row, cursor.col);
+                let anchor = selection_anchor.unwrap_or(current);
+                let range = anchor.min(current)..=anchor.max(current);
+
                 let lines: Vec<_> = wrapped
                     .iter()
                     .enumerate()
                     .skip(first_row)
                     .take(visible_rows)
                     .map(|(row, text)| {
-                        if row != cursor.row {
+                        if row < range.start().0 || row > range.end().0 {
                             return Line::raw(text.as_str());
-                        }
+                        } 
 
                         if text.is_empty() {
                             return Line::from(Span::styled(".", highlight));
@@ -245,7 +254,7 @@ for (index, message) in messages.iter().enumerate() {
                             .enumerate()
                             .map(|(col, grapheme)| {
                                 let symbol = grapheme.symbol.to_owned();
-                                if col == cursor.col {
+                                if range.contains(&(row, col)) {
                                     Span::styled(symbol, highlight)
                                 } else {
                                     Span::raw(symbol)
@@ -357,7 +366,21 @@ for (index, message) in messages.iter().enumerate() {
                 cursor.move_by_key(&lines, key);
             }
 
-            (Some(_), KeyCode::Esc) => opened = None,
+            (Some(_), KeyCode::Char('v')) => {
+                selection_anchor = if selection_anchor.is_some() {
+                    None
+                } else {
+                    Some((cursor.row, cursor.col))
+                };
+            }
+
+            (Some(_), KeyCode::Esc) => {
+                if selection_anchor.is_some() {
+                    selection_anchor = None;
+                } else {
+                    opened = None;
+                }
+            }
 
             _ => {}
         }
