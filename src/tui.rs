@@ -4,7 +4,7 @@ use crossterm::event::KeyEventKind::Release;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::style::{Modifier, Style};
 use ratatui::symbols::block;
-use ratatui::widgets::{Block, List, ListItem, ListState, Padding, Paragraph};
+use ratatui::widgets::{Block, Padding, Paragraph};
 use ratatui::text::{Line, Span, Text};
 use ratatui::layout::Alignment;
 use serde_json::value::Index;
@@ -159,9 +159,10 @@ for (index, message) in messages.iter().enumerate() {
             text: "日本語：こんにちは、世界。\n絵文字：猫🐈と犬🐕、開発者👩‍💻、旗🇯🇵。\n結合文字：cafe\u{301} と café は似て見えます。\n\n以上です。".into(),
         },
     ];
-
-    let mut selection = ListState::default();
-    selection.select(Some(0));
+    
+    let mut selected = 0;
+    let mut top_row = 0;
+    let mut reveal_selection = false;
 
     let mut opened: Option<usize> = None;
 
@@ -236,46 +237,47 @@ for (index, message) in messages.iter().enumerate() {
                 return;
             }
             
-            let items = message.iter().enumerate().map(|(index, entry)| {
-                let has_next = index + 1 < message.len();
-                let gap_rows = if has_next { 1 } else { 0 };
+            let height = usize::from(area.height.saturating_sub(1));
+            let mut rows = Vec::new();
+            let mut selected_start = 0;
+            let mut selected_end = 0;
 
-                let reserved_rows = match &entry.role {
-                    Role::Agent => 3,
-                    Role::User => 1,
-                };
-
-                let preview_row = usize::from(
-                    area.height.saturating_sub(reserved_rows + gap_rows),
-                );
-
+            for (index, entry) in message.iter().enumerate() {
                 let lines: Vec<_> = wrap_lines(&entry.text, body_width)
                     .into_iter()
-                    .take(preview_row)
                     .map(Line::raw)
                     .collect();
-
-                let block_width = lines
-                    .iter()
-                    .map(Line::width)
-                    .max()
-                    .unwrap_or(0)
-                    .max(1);
-
+                let block_width = lines.iter().map(Line::width).max().unwrap_or(0).max(1);
                 let mut text = place_message(lines, &entry.role, area.width, block_width);
 
-                if has_next {
-                    text.lines.push(Line::raw(""));
+                if index == selected {
+                    selected_start = rows.len();
+                    selected_end = selected_start + text.lines.len();
+
+                    for line in &mut text.lines {
+                        line.style = line.style.add_modifier(Modifier::REVERSED);
+                    }
                 }
 
-                ListItem::new(text)
-            }); 
-                        
-            let list = List::new(items)
-                .block(Block::default().title("< AGENT-DESK >"))
-                .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+                rows.extend(text.lines);
+                if index + 1 < message.len() {
+                    rows.push(Line::raw(""));
+                }
+            }
 
-            frame.render_stateful_widget(list, area, &mut selection);
+            if reveal_selection && height > 0 {
+                let end = selected_end.min(selected_start + height);
+                top_row = top_row.clamp(end.saturating_sub(height), selected_start);
+                reveal_selection = false;
+            }
+
+            top_row = top_row.min(rows.len().saturating_sub(height));
+            let visible: Vec<_> = rows.into_iter().skip(top_row).take(height).collect();
+
+            let list = Paragraph::new(visible)
+                .block(Block::default().title("< AGENT-DESK >"));
+            frame.render_widget(list, area);
+
         })?;
         
         let Event::Key(key) = event::read()? else {
@@ -286,21 +288,25 @@ for (index, message) in messages.iter().enumerate() {
             continue;
         }
 
-        let index = selection.selected().unwrap_or(0);
-
         match (opened, key.code) {
             (_, KeyCode::Char('q')) => return Ok(()),
 
             (None, KeyCode::Char('j')) => {
-                selection.select(Some((index + 1).min(message.len() - 1)));
+                selected = (selected + 1).min(message.len() - 1);
+                reveal_selection = true;
             }
 
             (None, KeyCode::Char('k')) => {
-                selection.select(Some(index.saturating_sub(1)));
+                selected = selected.saturating_sub(1);
+                reveal_selection = true;
             }
 
+            (None, KeyCode::Down) => top_row += 1,
+
+            (None, KeyCode::Up) => top_row = top_row.saturating_sub(1),
+
             (None, KeyCode::Enter) => {
-                opened = selection.selected();
+                opened = Some(selected);
                 cursor = BodyCursor::default();
             }
 
