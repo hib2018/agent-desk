@@ -4,7 +4,7 @@ use crossterm::event::KeyEventKind::Release;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::style::{Modifier, Style};
 use ratatui::symbols::block;
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, List, ListItem, ListState, Padding, Paragraph};
 use ratatui::text::{Line, Span, Text};
 use ratatui::layout::Alignment;
 use serde_json::value::Index;
