@@ -26,29 +26,27 @@ fn place_message<'a>(
     area_width: u16,
     block_width: usize,
 ) -> Text<'a> {
-    match role {
-        Role::Agent => {
-            let rule = "─".repeat(usize::from(area_width).div_ceil(4).saturating_sub(1));
+    let padding = match role {
+        Role::Agent => 0,
+        Role::User => usize::from(area_width).saturating_sub(block_width + 2),
+    };
 
-            for line in &mut lines {
-                line.spans.insert(0, Span::raw("│ "));
-            }
-
-            lines.insert(0, Line::raw(format!("╭{rule}")));
-            lines.push(Line::raw(format!("╰{rule}")));
-        }
-        
-        Role::User => {
-            let padding = " ".repeat(usize::from(area_width).saturating_sub(block_width + 2));
-            let prefix = format!("{padding}▌ ");
-
-            for line in &mut lines {
-                line.spans.insert(0, Span::raw(prefix.clone()));
-            }
-        }
+    let prefix = format!("{}▌ ", " ".repeat(padding));
+    for line in &mut lines {
+        line.spans.insert(0, Span::raw(prefix.clone()));
     }
 
     Text::from(lines).alignment(Alignment::Left)
+}
+
+fn text_width(role: &Role, area_width: u16) -> usize {
+    let width = usize::from(area_width);
+    let width = match role {
+        Role::Agent => width,
+        Role::User => (width * 2).div_ceil(3),
+    };
+
+    width.saturating_sub(2).max(1)
 }
 
 impl BodyCursor {
@@ -164,22 +162,19 @@ for (index, message) in messages.iter().enumerate() {
 
     let mut cursor = BodyCursor::default();
 
-    let mut body_width = 1;
+    let mut viewport_width = 0;
 
     loop {
         terminal.draw(|frame| {
             let area = frame.area();
-            body_width = (usize::from(area.width) * 2)
-                .div_ceil(3)
-                .saturating_sub(2)
-                .max(1);
-
+            viewport_width = area.width;
+            
             if let Some(index) = opened {
                 let entry = &message[index];
                 
-                let wrapped = wrap_lines(&entry.text, body_width);
+                let wrapped = wrap_lines(&entry.text, text_width(&entry.role, area.width)); 
                 cursor.clamp(&wrapped);
-                
+
                 let reserved_rows = match &entry.role {
                     Role::Agent => 3,
                     Role:: User => 1,
@@ -234,31 +229,38 @@ for (index, message) in messages.iter().enumerate() {
             }
             
             let height = usize::from(area.height.saturating_sub(1));
-            let mut rows = Vec::new();
+            let mut rows = vec![Line::raw("")];
             let mut selected_start = 0;
             let mut selected_end = 0;
 
             for (index, entry) in message.iter().enumerate() {
-                let lines: Vec<_> = wrap_lines(&entry.text, body_width)
+                let before = rows.len() - 1;
+
+                let lines: Vec<_> = wrap_lines(&entry.text, text_width(&entry.role, area.width))
                     .into_iter()
                     .map(Line::raw)
                     .collect();
-                let block_width = lines.iter().map(Line::width).max().unwrap_or(0).max(1);
-                let mut text = place_message(lines, &entry.role, area.width, block_width);
+
+                let block_width = lines
+                    .iter()
+                    .map(Line::width)
+                    .max()
+                    .unwrap_or(0)
+                    .max(1);
+
+                rows.extend(place_message(lines, &entry.role, area.width, block_width).lines);
+                rows.push(Line::raw(""));
 
                 if index == selected {
-                    selected_start = rows.len();
-                    selected_end = selected_start + text.lines.len();
-
-                    for line in &mut text.lines {
-                        line.style = line.style.add_modifier(Modifier::REVERSED);
-                    }
+                    selected_start = before;
+                    selected_end = rows.len();
                 }
+            }
 
-                rows.extend(text.lines);
-                if index + 1 < message.len() {
-                    rows.push(Line::raw(""));
-                }
+            if selected_end > selected_start {
+                let marker = Line::raw("─".repeat(usize::from(area.width)));
+                rows[selected_start] = marker.clone();
+                rows[selected_end - 1] = marker;
             }
 
             if reveal_selection && height > 0 {
@@ -307,7 +309,8 @@ for (index, message) in messages.iter().enumerate() {
             }
 
             (Some(index), KeyCode::Char(key @ ('h' | 'j' | 'k' | 'l'))) => {
-                let lines = wrap_lines(&message[index].text, body_width);
+                let entry = &message[index];
+                let lines = wrap_lines(&entry.text, text_width(&entry.role, viewport_width));
                 cursor.move_by_key(&lines, key);
             }
 
