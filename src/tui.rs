@@ -3,6 +3,7 @@ use crossterm::event::Event::Key;
 use crossterm::event::KeyEventKind::Release;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::style::{Modifier, Style};
+use ratatui::symbols::block;
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 use ratatui::text::{Line, Span, Text};
 use ratatui::layout::Alignment;
@@ -24,20 +25,41 @@ struct BodyCursor {
 }
 
 fn place_message<'a>(
-    mut lines: Vec<Line<'a>>,
+    lines: Vec<Line<'a>>,
     role: &Role,
     area_width: u16,
     block_width: usize,
 ) -> Text<'a> {
-    if matches!(role, Role::User) {
-        let padding = " ".repeat(usize::from(area_width).saturating_sub(block_width));
+    let rule = "─".repeat(block_width + 1);
+    let (top, bottom) = match role {
+        Role::Agent => (format!("╭{rule}"), format!("╰{rule}")),
+        Role::User => (format!("{rule}╮"), format!("{rule}╯")),
+    };
 
-        for line in &mut lines {
+    let mut framed = vec![Line::raw(top)];
+
+    for mut line in lines {
+        match role {
+            Role::Agent => line.spans.insert(0,Span::raw("│ ")),
+            Role::User => {
+                let gap = " ".repeat(block_width.saturating_sub(line.width()));
+                line.spans.push(Span::raw(format!("{gap} │")));
+            }
+        }
+
+        framed.push(line);
+    }
+
+    framed.push(Line::raw(bottom));
+
+    if matches!(role, Role::User) {
+        let padding = " ".repeat(usize::from(area_width).saturating_sub(block_width + 2));
+        for line in &mut framed {
             line.spans.insert(0, Span::raw(padding.clone()));
         }
     }
 
-    Text::from(lines).alignment(Alignment::Left)
+    Text::from(framed).alignment(Alignment::Left)
 }
 
 impl BodyCursor {
@@ -157,7 +179,10 @@ for (index, message) in messages.iter().enumerate() {
     loop {
         terminal.draw(|frame| {
             let area = frame.area();
-            body_width = (usize::from(area.width) * 2).div_ceil(3).max(1);
+            body_width = (usize::from(area.width) * 2)
+                .div_ceil(3)
+                .saturating_sub(2)
+                .max(1);
 
             if let Some(index) = opened {
                 let entry = &message[index];
@@ -165,7 +190,7 @@ for (index, message) in messages.iter().enumerate() {
                 let wrapped = wrap_lines(&entry.text, body_width);
                 cursor.clamp(&wrapped);
 
-                let visible_rows = usize::from(area.height.saturating_sub(1));
+                let visible_rows = usize::from(area.height.saturating_sub(3));
                 let first_row = cursor.row.saturating_sub(visible_rows.saturating_sub(1));
                 let highlight = Style::default().add_modifier(Modifier::REVERSED);
 
@@ -215,25 +240,17 @@ for (index, message) in messages.iter().enumerate() {
             }
 
             let items = message.iter().map(|entry| {
-                let speaker = match &entry.role {
-                    Role::User => "User",
-                    Role::Agent => "Agent",
-                } ;
+                let preview_row = usize::from(area.height.saturating_sub(3));
+                let lines: Vec<_> = wrap_lines(&entry.text, body_width)
+                    .into_iter()
+                    .take(preview_row)
+                    .map(Line::raw)
+                    .collect();
 
-                let mut lines = vec![Line::raw(format!("{speaker} #{}", entry.id))];
-
-                let preview_rows = usize::from(area.height.saturating_sub(2));
-                lines.extend(
-                    wrap_lines(&entry.text, body_width)
-                        .into_iter()
-                        .take(preview_rows)
-                        .map(Line::raw),
-                );
-                
-                let block_width = lines.iter().map(Line::width).max().unwrap_or(0);
+                let block_width = lines.iter().map(Line::width).max().unwrap_or(0).max(1);
                 ListItem::new(place_message(lines, &entry.role, area.width, block_width))
             });
-
+            
             let list = List::new(items)
                 .block(Block::default().title("< AGENT-DESK >"))
                 .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
