@@ -1,9 +1,9 @@
 use crate::{Message, Role};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::style::{Modifier, Style, Color};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::text::{Line, Span, Text};
-use ratatui::layout::Alignment;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use std::io;
 
 pub fn run_demo() -> io::Result<()> {
@@ -97,7 +97,6 @@ fn wrap_lines(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-#[expect(dead_code, reason = "次の実装で使う")]
 fn selected_text(
     text: &str,
     width: usize,
@@ -213,7 +212,22 @@ for (index, message) in messages.iter().enumerate() {
 
     loop {
         terminal.draw(|frame| {
-            let area = frame.area();
+            let [area, workspace] = Layout::horizontal([
+                Constraint::Percentage(50),
+                Constraint::Percentage(50),
+            ])
+            .areas(frame.area());
+
+            let quote = quote_preview
+                .as_deref()
+                .unwrap_or("v -> Enter");
+
+            let preview = Paragraph::new(quote)
+                .block(Block::default().borders(Borders::LEFT).title("< QUOTE >"))
+                .wrap(Wrap { trim: false });
+
+            frame.render_widget(preview, workspace);
+
             if viewport_width != area.width {
                 selection_anchor = None;
             }
@@ -275,26 +289,20 @@ for (index, message) in messages.iter().enumerate() {
                     .unwrap_or(0)
                     .max(1);
                 
-                let title = match quote_preview.as_deref() {
-                    Some(quote) => format!("引用: {}", quote.replace('\n', " ↵ ")),
-                    None => "< Paragraph >".to_owned(),
-                };
-
                 let body = Paragraph::new(place_message(lines, &entry.role, area.width, block_width))
-                    .block(Block::default().title(title));
-
+                    .block(Block::default().title("< PARAGRAPH >"));
                 
                 frame.render_widget(body, area);
                 return;
             }
             
             let height = usize::from(area.height.saturating_sub(1));
-            let mut rows = vec![Line::raw("")];
+            let mut rows = Vec::new();
             let mut selected_start = 0;
             let mut selected_end = 0;
 
             for (index, entry) in message.iter().enumerate() {
-                let before = rows.len() - 1;
+                let before = rows.len();
 
                 let lines: Vec<_> = wrap_lines(&entry.text, text_width(&entry.role, area.width))
                     .into_iter()
@@ -309,18 +317,15 @@ for (index, message) in messages.iter().enumerate() {
                     .max(1);
 
                 rows.extend(place_message(lines, &entry.role, area.width, block_width).lines);
-                rows.push(Line::raw(""));
 
                 if index == selected {
                     selected_start = before;
                     selected_end = rows.len();
                 }
-            }
 
-            if selected_end > selected_start {
-                let marker = Line::raw("─".repeat(usize::from(area.width)));
-                rows[selected_start] = marker.clone();
-                rows[selected_end - 1] = marker;
+                if index + 1 < message.len() {
+                    rows.push(Line::raw(""));
+                }
             }
 
             if reveal_selection && height > 0 {
@@ -336,6 +341,22 @@ for (index, message) in messages.iter().enumerate() {
                 .block(Block::default().title("< AGENT-DESK >"));
             frame.render_widget(list, area);
 
+            let start = selected_start.max(top_row);
+            let end = selected_end.min(top_row + height);
+
+            if start < end {
+                let highlight_area = Rect::new(
+                    area.x,
+                    area.y + 1 + (start - top_row) as u16,
+                    area.width,
+                    (end - start) as u16,
+                );
+
+                frame.buffer_mut().set_style(
+                    highlight_area,
+                    Style::default().bg(Color::Rgb(44, 67, 63)),
+                );
+            }
         })?;
         
         let Event::Key(key) = event::read()? else {
