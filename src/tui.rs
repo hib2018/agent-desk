@@ -207,6 +207,8 @@ for (index, message) in messages.iter().enumerate() {
 
     let mut selection_anchor: Option<(usize, usize)> = None;
 
+    let mut quote_preview: Option<String> = None;
+
     let mut viewport_width = 0;
 
     loop {
@@ -272,10 +274,16 @@ for (index, message) in messages.iter().enumerate() {
                     .max()
                     .unwrap_or(0)
                     .max(1);
-                    
-                let body = Paragraph::new(place_message(lines, &entry.role, area.width, block_width))
-                    .block(Block::default().title("< Paragraph >"));
+                
+                let title = match quote_preview.as_deref() {
+                    Some(quote) => format!("引用: {}", quote.replace('\n', " ↵ ")),
+                    None => "< Paragraph >".to_owned(),
+                };
 
+                let body = Paragraph::new(place_message(lines, &entry.role, area.width, block_width))
+                    .block(Block::default().title(title));
+
+                
                 frame.render_widget(body, area);
                 return;
             }
@@ -366,7 +374,22 @@ for (index, message) in messages.iter().enumerate() {
                 cursor.move_by_key(&lines, key);
             }
 
+            (Some(index), KeyCode::Enter) => {
+                if let Some(anchor) = selection_anchor {
+                    let entry = &message[index];
+                    quote_preview = Some(selected_text(
+                        &entry.text, 
+                        text_width(&entry.role, viewport_width), 
+                        anchor,
+                        (cursor.row, cursor.col),
+                    ));
+
+                }
+            }
+
             (Some(_), KeyCode::Char('v')) => {
+                quote_preview = None;
+                
                 selection_anchor = if selection_anchor.is_some() {
                     None
                 } else {
@@ -375,6 +398,8 @@ for (index, message) in messages.iter().enumerate() {
             }
 
             (Some(_), KeyCode::Esc) => {
+                quote_preview = None;
+                
                 if selection_anchor.is_some() {
                     selection_anchor = None;
                 } else {
