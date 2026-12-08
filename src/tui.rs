@@ -5,6 +5,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::text::{Line, Span, Text};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use std::io;
+use std::ops::Range;
 
 pub fn run_demo() -> io::Result<()> {
     let mut terminal = ratatui::init();
@@ -18,6 +19,11 @@ pub fn run_demo() -> io::Result<()> {
 struct BodyCursor {
     row: usize,
     col: usize,
+}
+
+struct Quote {
+    message_id: usize,
+    byte_range: Range<usize>,
 }
 
 fn place_message<'a>(
@@ -97,46 +103,69 @@ fn wrap_lines(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn selected_text(
+fn selected_range(
     text: &str,
     width: usize,
     anchor: (usize, usize),
     cursor: (usize, usize),
-) -> String {
+) -> Option<Range<usize>> {
     let start = anchor.min(cursor);
     let end = anchor.max(cursor);
-    let mut result = String::new();
+    let mut start_byte = None;
     let mut row = 0;
+    let mut source_start = 0;
 
     for source in text.split('\n') {
-        if start.0 < row && row <= end.0 {
-            result.push('\n');
-        }
-        
+        let mut chars = source
+            .char_indices()
+            .filter(|&(_, ch)| !ch.is_control())
+            .peekable();
+
         for line in wrap_lines(source, width) {
-            if (start.0..=end.0).contains(&row) {
-                for (col, grapheme) in Span::raw(line.as_str())
-                    .styled_graphemes(Style::default())
-                    .enumerate()
-                {
-                    if (start..=end).contains(&(row, col)) {
-                        result.push_str(grapheme.symbol);
-                    }
+            if line.is_empty() {
+                let at = source_start + source.len();
+                if (row, 0) == start {
+                    start_byte = Some(at);
+                }
+                if (row, 0) ==end {
+                    return Some(start_byte?..at);
                 }
             }
+
+            for (col, grapheme) in Span::raw(line.as_str())
+                .styled_graphemes(Style::default())
+                .enumerate()
+            {
+                let (first, _) = *chars.peek()?;
+                let (last, ch) = chars.nth(grapheme.symbol.chars().count() - 1)?;
+
+                if (row, col) == start {
+                    start_byte = Some(source_start + first);
+                }
+                if (row, col) == end {
+                    let end_byte = source_start + last + ch.len_utf8();
+                    return Some(start_byte?..end_byte);
+                }
+            }
+
             row += 1;
         }
+
+        source_start += source.len() + 1;
     }
 
-    result
+    None
 }
 
 #[test]
-fn selection_preserves_only_original_newlines() {
+fn quote_range_survives_rewrap() {
     let text = "あいう\nXYZ";
 
-    assert_eq!(selected_text(text, 4, (0, 1), (1, 0)), "いう");
-    assert_eq!(selected_text(text, 4, (2, 1), (0, 1)), "いう\nXY");
+    let narrow = selected_range(text, 4, (2, 1), (0, 1)).unwrap();
+    let wide = selected_range(text, 8, (0, 1), (1, 1)).unwrap();
+
+    assert_eq!(narrow, wide);
+    assert_eq!(&text[narrow], "いう\nXY");
 }
 
 fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
@@ -206,7 +235,7 @@ for (index, message) in messages.iter().enumerate() {
 
     let mut selection_anchor: Option<(usize, usize)> = None;
 
-    let mut quote_preview: Option<String> = None;
+    let mut quote_preview: Option<Quote> = None;
 
     let mut viewport_width = 0;
 
@@ -219,7 +248,11 @@ for (index, message) in messages.iter().enumerate() {
             .areas(frame.area());
 
             let quote = quote_preview
-                .as_deref()
+                .as_ref()
+                .and_then(|quote| {
+                    let entry = message.iter().find(|entry| entry.id == quote.message_id)?;
+                    entry.text.get(quote.byte_range.clone())
+                })
                 .unwrap_or("v -> Enter");
 
             let preview = Paragraph::new(quote)
@@ -398,12 +431,17 @@ for (index, message) in messages.iter().enumerate() {
             (Some(index), KeyCode::Enter) => {
                 if let Some(anchor) = selection_anchor {
                     let entry = &message[index];
-                    quote_preview = Some(selected_text(
+                    quote_preview = selected_range(
                         &entry.text, 
-                        text_width(&entry.role, viewport_width), 
+                        text_width(&entry.role, viewport_width),
                         anchor,
                         (cursor.row, cursor.col),
-                    ));
+                    )
+                    .filter(|range| !range.is_empty())
+                    .map(|byte_range| Quote {
+                        message_id: entry.id,
+                        byte_range,
+                    });
 
                 }
             }
