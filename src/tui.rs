@@ -118,6 +118,15 @@ struct ChatConnection {
     diagnostics: Diagnostics,
 }
 
+impl ChatConnection {
+    fn send(&self, history: &mut Vec<Message>, text: String) -> io::Result<usize> {
+        self.requests.send(text.clone()).map_err(io::Error::other)?;
+        let id = history.len();
+        history.push(Message { id, role: Role::User, text });
+        Ok(id)
+    }
+}
+
 struct Diagnostics {
     path: PathBuf,
     reader: File,
@@ -1053,9 +1062,7 @@ fn screen_loop(
                     KeyCode::Esc => composing = false,
                     KeyCode::Enter if !busy && !input.trim().is_empty() => {
                         let text = std::mem::take(&mut input);
-                        chat.requests.send(text.clone()).map_err(io::Error::other)?;
-                        selected = message.len();
-                        message.push(Message { id: selected, role: Role::User, text });
+                        selected = chat.send(&mut message, text)?;
                         follow_tail = true;
                         busy = true;
                     }
