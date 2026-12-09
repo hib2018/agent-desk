@@ -125,6 +125,63 @@ fn permission_requires_a_valid_explicit_choice() {
 pub struct SessionInfo {
     pub id: String,
     pub title: String,
+    pub updated_at: Option<i64>,
+}
+
+// ACP の更新日時はタイムゾーン付きの形式だけを受け付け、秒未満は表示に使わない。
+fn parse_updated_at(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    let number = |start, end| -> Option<i64> {
+        let digits: &[u8] = bytes.get(start..end)?;
+        digits.iter().all(u8::is_ascii_digit).then_some(())?;
+        text.get(start..end)?.parse().ok()
+    };
+    if !matches!(bytes.get(..19)?, [_, _, _, _, b'-', _, _, b'-', _, _, b'T' | b't', _, _, b':', _, _, b':', _, _]) {
+        return None;
+    }
+    let year = number(0, 4)?;
+    let month = usize::try_from(number(5, 7)?).ok()?;
+    let day = number(8, 10)?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let months = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let month = month.checked_sub(1)?;
+    let hour = number(11, 13)?;
+    let minute = number(14, 16)?;
+    let second = number(17, 19)?;
+    if year == 0 || !(1..=*months.get(month)?).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let mut zone = 19;
+    if bytes.get(zone) == Some(&b'.') {
+        let digits = bytes[zone + 1..].iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if digits == 0 { return None; }
+        zone += 1 + digits;
+    }
+    let offset = match &bytes[zone..] {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let hours = number(zone + 1, zone + 3)?;
+            let minutes = number(zone + 4, zone + 6)?;
+            if hours > 23 || minutes > 59 { return None; }
+            let seconds = hours * 3600 + minutes * 60;
+            if *sign == b'-' { -seconds } else { seconds }
+        }
+        _ => return None,
+    };
+    let leap_days = |y| y / 4 - y / 100 + y / 400;
+    let days = (year - 1970) * 365 + leap_days(year - 1) - leap_days(1969)
+        + months[..month].iter().sum::<i64>() + day - 1;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+#[test]
+fn parses_session_updates_with_timezones() {
+    assert_eq!(parse_updated_at("1970-01-01T09:00:01.500+09:00"), Some(1));
+    assert_eq!(parse_updated_at("1969-12-31T23:00:00-01:00"), Some(0));
+    assert_eq!(parse_updated_at("2000-02-29T00:00:00Z"), Some(951_782_400));
+    assert_eq!(parse_updated_at("1900-02-29T00:00:00Z"), None);
+    assert_eq!(parse_updated_at("2026-12-09T00:00:00"), None);
+    assert_eq!(parse_updated_at("２０２６-12-09T00:00:00Z"), None);
 }
 
 pub enum HistoryMessage {
@@ -216,7 +273,11 @@ impl FxSession {
                 if let Some(id) = entry["sessionId"].as_str().filter(|id| !id.is_empty()) {
                     if seen_ids.insert(id.to_owned()) {
                         let title = entry["title"].as_str().filter(|title| !title.trim().is_empty()).unwrap_or(id);
-                        sessions.push(SessionInfo { id: id.to_owned(), title: terminal_text(title) });
+                        sessions.push(SessionInfo {
+                            id: id.to_owned(),
+                            title: terminal_text(title),
+                            updated_at: entry["updatedAt"].as_str().and_then(parse_updated_at),
+                        });
                     }
                 }
             }

@@ -411,6 +411,43 @@ fn pane_header(title: impl Into<Line<'static>>) -> Block<'static> {
     Block::default().title(title).title_style(Style::default().add_modifier(Modifier::BOLD))
 }
 
+fn chat_title(elapsed: Option<Duration>, opened: bool) -> Line<'static> {
+    if let Some(elapsed) = elapsed {
+        let spinner = ['⠦', '⠧', '⠇', '⠏', '⠋', '⠙', '⠹', '⠸', '⠼', '⠴'];
+        let frame = (elapsed.as_millis() / 100 % spinner.len() as u128) as usize;
+        return Line::raw(format!("{} Generating response...", spinner[frame]));
+    }
+    Line::raw(if opened { "agent-desk · 発言" } else { "agent-desk · Ready" })
+}
+
+#[test]
+fn chat_title_animates_only_during_a_turn() {
+    assert_eq!(chat_title(None, false).to_string(), "agent-desk · Ready");
+    assert_eq!(chat_title(None, true).to_string(), "agent-desk · 発言");
+    assert_eq!(chat_title(Some(Duration::ZERO), false).to_string(), "⠦ Generating response...");
+    assert_eq!(chat_title(Some(Duration::from_millis(100)), true).to_string(), "⠧ Generating response...");
+}
+
+fn session_age(now: i64, updated_at: i64) -> String {
+    let seconds = now.saturating_sub(updated_at).max(0);
+    if seconds >= 86_400 {
+        format!("{}d", seconds / 86_400)
+    } else if seconds >= 3600 {
+        format!("{}h", seconds / 3600)
+    } else {
+        format!("{}m", seconds / 60)
+    }
+}
+
+#[test]
+fn session_age_uses_minutes_hours_and_days() {
+    assert_eq!(session_age(300, 0), "5m");
+    assert_eq!(session_age(3599, 0), "59m");
+    assert_eq!(session_age(3600, 0), "1h");
+    assert_eq!(session_age(4 * 86_400, 0), "4d");
+    assert_eq!(session_age(0, 5), "0m");
+}
+
 fn workspace_panel(title: impl Into<Line<'static>>) -> Block<'static> {
     pane_header(title)
         .borders(Borders::LEFT)
@@ -906,6 +943,7 @@ fn screen_loop(
     let mut composing = chat.is_some();
     let mut busy = false;
     let mut reply_index = None;
+    let mut turn_started: Option<Instant> = None;
     let mut follow_tail = true;
     let mut selected = 0;
     let mut top_row = 0;
@@ -994,6 +1032,7 @@ fn screen_loop(
                     }
                     Ok(ChatEvent::Done(result)) => {
                         busy = false;
+                        turn_started = None;
                         reply_index = None;
                         result.map_err(io::Error::other)?;
                     }
@@ -1097,9 +1136,14 @@ fn screen_loop(
                 let inner = block.inner(workspace);
                 let height = usize::from(inner.height);
                 let mut lines = vec![Line::raw("新規会話")];
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs() as i64);
                 lines.extend(sessions.iter().map(|session| {
                     let active = if session.id == current_session { "● " } else { "  " };
-                    Line::raw(format!("{active}{}", session.title))
+                    let age = now.zip(session.updated_at).map(|(now, updated)| session_age(now, updated));
+                    Line::raw(match age {
+                        Some(age) => format!("{active}{age}  {}", session.title),
+                        None => format!("{active}{}", session.title),
+                    })
                 }));
                 if let Some(error) = &session_error {
                     lines.extend(panel_lines(error, usize::from(inner.width).max(1)));
@@ -1192,6 +1236,7 @@ fn screen_loop(
             }
             viewport_width = area.width;
             
+            let title = chat_title(turn_started.map(|started| started.elapsed()), opened.is_some());
             if let Some(index) = opened {
                 let entry = &message[index];
                 
@@ -1245,7 +1290,7 @@ fn screen_loop(
                     .max(1);
                 
                 let body = Paragraph::new(place_message(lines, &entry.role, area.width, block_width))
-                    .block(pane_header("agent-desk · 発言"));
+                    .block(pane_header(title));
                 
                 frame.render_widget(body, area);
                 return;
@@ -1287,7 +1332,6 @@ fn screen_loop(
             };
             let visible: Vec<_> = rows.into_iter().skip(top_row).take(height).collect();
 
-            let title = if busy { "agent-desk · 返答待ち" } else { "agent-desk · 会話" };
             let list = Paragraph::new(visible).block(pane_header(title));
             let start = selected_start.max(top_row);
             let end = selected_end.min(top_row + height);
@@ -1341,6 +1385,7 @@ fn screen_loop(
                         opened = None;
                         selection_anchor = None;
                         follow_tail = true;
+                        turn_started = Some(Instant::now());
                         busy = true;
                     }
                     comments_top = 0;
@@ -1485,6 +1530,7 @@ fn screen_loop(
                             opened = None;
                             selection_anchor = None;
                             follow_tail = true;
+                            turn_started = Some(Instant::now());
                             busy = true;
                         }
                     }
