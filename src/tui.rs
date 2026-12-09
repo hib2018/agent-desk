@@ -3,9 +3,9 @@ use crate::{Message, Role};
 use crossterm::{cursor::SetCursorStyle, execute};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Modifier, Style, Color};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use ratatui::text::{Line, Span, Text};
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -376,6 +376,44 @@ struct Comment {
     text: String,
 }
 
+const FOCUS_BG: Color = Color::Rgb(44, 67, 63);
+const QUOTE_BG: Color = Color::Rgb(66, 101, 87);
+
+fn pane_header(title: impl Into<Line<'static>>) -> Block<'static> {
+    Block::default().title(title).title_style(Style::default().add_modifier(Modifier::BOLD))
+}
+
+fn workspace_panel(title: impl Into<Line<'static>>) -> Block<'static> {
+    pane_header(title)
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .padding(Padding::horizontal(1))
+}
+
+fn panel_lines(text: &str, width: usize) -> impl Iterator<Item = Line<'static>> {
+    wrap_lines(text.trim_end_matches('\n'), width).into_iter().map(Line::raw)
+}
+
+fn append_section(lines: &mut Vec<Line<'static>>, width: usize, title: &str, body: &str) {
+    if !lines.is_empty() {
+        lines.push(Line::raw(""));
+    }
+    let heading = Style::default().add_modifier(Modifier::BOLD);
+    lines.extend(panel_lines(title, width).map(|line| line.style(heading)));
+    lines.extend(panel_lines(body, width));
+}
+
+#[test]
+fn workspace_sections_keep_heading_and_gap_after_wrapping() {
+    let mut lines = Vec::new();
+    append_section(&mut lines, 4, "通知", "あいう");
+    append_section(&mut lines, 4, "操作", "read");
+    assert_eq!(lines.len(), 6);
+    assert!(lines[0].style.add_modifier.contains(Modifier::BOLD));
+    assert_eq!(lines[2].spans[0].content, "う");
+    assert_eq!(lines[3].width(), 0);
+}
+
 fn place_message<'a>(
     mut lines: Vec<Line<'a>>,
     role: &Role,
@@ -387,9 +425,16 @@ fn place_message<'a>(
         Role::User => usize::from(area_width).saturating_sub(block_width + 2),
     };
 
-    let prefix = format!("{}▌ ", " ".repeat(padding));
+    let padding = " ".repeat(padding);
+    let marker = match role {
+        Role::User => Style::default().fg(Color::Cyan),
+        Role::Agent => Style::default().fg(Color::Gray),
+    };
     for line in &mut lines {
-        line.spans.insert(0, Span::raw(prefix.clone()));
+        line.spans.insert(0, Span::styled("▌ ", marker));
+        if !padding.is_empty() {
+            line.spans.insert(0, Span::raw(padding.clone()));
+        }
     }
 
     Text::from(lines).alignment(Alignment::Left)
@@ -468,7 +513,7 @@ fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment]) -> Ve
         .filter(|(_, comment)| comment.quote.message_id == entry.id)
         .map(|(index, comment)| (index + 1, &comment.quote.byte_range, false))
         .collect();
-    let highlight = Style::default().bg(Color::Rgb(66, 101, 87));
+    let highlight = Style::default().bg(QUOTE_BG);
     let mut lines = Vec::new();
 
     for glyphs in wrap_glyphs(&entry.text, width) {
@@ -798,11 +843,12 @@ fn screen_loop(
         };
         terminal.draw(|frame| {
             let [area, workspace] = Layout::horizontal([
-                Constraint::Percentage(50),
-                Constraint::Percentage(50),
+                Constraint::Percentage(60),
+                Constraint::Percentage(40),
             ])
             .areas(frame.area());
 
+            let area = area.inner(Margin::new(1, 0));
             let area = if chat.is_some() {
                 let [history, composer] = Layout::vertical([
                     Constraint::Min(0),
@@ -811,7 +857,7 @@ fn screen_loop(
                 .areas(area);
                 let (preview, column) = composer_preview(&input, composer.width);
                 let style = if composing {
-                    Style::default().bg(Color::Rgb(44, 67, 63))
+                    Style::default().bg(FOCUS_BG)
                 } else {
                     Style::default()
                 };
@@ -825,18 +871,15 @@ fn screen_loop(
             };
 
             if let Some((log, diagnostics)) = &diagnostics {
-                let block = Block::default().borders(Borders::LEFT).title(" アクティビティ ");
+                let block = workspace_panel("アクティビティ");
                 let inner = block.inner(workspace);
-                let mut content = String::new();
+                let width = usize::from(inner.width).max(1);
+                let mut lines = Vec::new();
                 if !notices.is_empty() {
-                    content.push_str("fx の通知\n");
-                    for notice in notices.iter().rev() {
-                        content.push_str(notice);
-                        content.push('\n');
-                    }
-                    content.push('\n');
+                    let notices = notices.iter().rev().map(String::as_str).collect::<Vec<_>>().join("\n\n");
+                    append_section(&mut lines, width, "fx の通知", &notices);
                 }
-                content.push_str("ツール操作\n");
+                let mut content = String::new();
                 for tool in tools.iter().rev() {
                     let kind = match tool.kind.as_deref() {
                         Some("execute") => "run",
@@ -857,45 +900,50 @@ fn screen_loop(
                 if tools.is_empty() {
                     content.push_str("ツール通知なし\n");
                 }
-                content.push_str(&format!("\nfx の診断ログ · 最新 16 KiB\n{log:?}\n"));
-                content.push_str(if diagnostics.is_empty() { "このセッションの診断なし" } else { diagnostics });
-
-                let lines = wrap_lines(&content, usize::from(inner.width).max(1));
+                append_section(&mut lines, width, "ツール操作", &content);
+                let diagnostic_text = if diagnostics.is_empty() { "このセッションの診断なし" } else { diagnostics };
+                append_section(&mut lines, width, "診断ログ · 最新 16 KiB", &format!("{log:?}\n\n{diagnostic_text}"));
                 let height = usize::from(inner.height);
                 activity_top = activity_top.min(lines.len().saturating_sub(height));
-                let visible: Vec<_> = lines.into_iter().skip(activity_top).take(height).map(Line::raw).collect();
+                let visible: Vec<_> = lines.into_iter().skip(activity_top).take(height).collect();
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
             } else {
-                let mut panel_text = String::new();
-                if let Some(quote) = quote_preview.as_ref().and_then(|quote| quote_text(&message, quote)) {
-                    if let Some(text) = &draft {
-                        panel_text.push_str(&format!("コメント入力\n> {text}▏\n\n"));
-                    } else {
-                        panel_text.push_str("c: コメント記入\n");
-                    }
-                    panel_text.push_str(&format!("引用: {quote}\n\n"));
-                }
-                for (index, comment) in comments.iter().enumerate().rev() {
-                    let quote = quote_text(&message, &comment.quote).unwrap_or("（引用を表示できません）");
-                    panel_text.push_str(&format!("#{} 引用: {quote}\nコメント: {}\n\n", index + 1, comment.text));
-                }
-                if panel_text.is_empty() {
-                    panel_text.push_str("v -> Enterで引用確定");
-                }
-
-                let (title, text) = match send_preview.as_deref() {
-                    Some(prompt) => (" 一括送信の確認 · Enter: 送信 / Esc: 取消 ", prompt),
-                    None if chat.is_some() && !busy && draft.is_none() && !comments.is_empty() => {
-                        (" コメント · F4: 一括送信 ", panel_text.as_str())
-                    }
-                    None => (" コメント ", panel_text.as_str()),
+                let title = if send_preview.is_some() {
+                    "送信内容の確認".to_owned()
+                } else if chat.is_some() && !busy && draft.is_none() && !comments.is_empty() {
+                    format!("コメント {}件 · F4: 一括送信", comments.len())
+                } else {
+                    format!("コメント {}件", comments.len())
                 };
-                let block = Block::default().borders(Borders::LEFT).title(title);
+                let mut block = workspace_panel(title);
+                if send_preview.is_some() {
+                    block = block.title_bottom(" Enter: 送信 / Esc: 取消 ");
+                }
                 let inner = block.inner(workspace);
-                let lines = wrap_lines(text.trim_end_matches('\n'), usize::from(inner.width).max(1));
+                let width = usize::from(inner.width).max(1);
+                let mut lines = Vec::new();
+                if let Some(prompt) = &send_preview {
+                    lines.extend(panel_lines(prompt, width));
+                } else {
+                    if let Some(quote) = quote_preview.as_ref().and_then(|quote| quote_text(&message, quote)) {
+                        if let Some(text) = &draft {
+                            append_section(&mut lines, width, "コメント入力", &format!("› {text}▏\n\n{quote}"));
+                        } else {
+                            append_section(&mut lines, width, "引用プレビュー · c: コメント", quote);
+                        }
+                    }
+                    for (index, comment) in comments.iter().enumerate().rev() {
+                        let quote = quote_text(&message, &comment.quote).unwrap_or("（引用を表示できません）");
+                        append_section(&mut lines, width, &format!("#{} コメント", index + 1), &format!("{}\n\n引用: {quote}", comment.text));
+                    }
+                    if lines.is_empty() {
+                        lines.extend(panel_lines("コメントはまだありません。", width)
+                            .map(|line| line.style(Style::default().add_modifier(Modifier::DIM))));
+                    }
+                }
                 let height = usize::from(inner.height);
                 comments_top = comments_top.min(lines.len().saturating_sub(height));
-                let visible: Vec<_> = lines.into_iter().skip(comments_top).take(height).map(Line::raw).collect();
+                let visible: Vec<_> = lines.into_iter().skip(comments_top).take(height).collect();
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
             }
 
@@ -961,7 +1009,7 @@ fn screen_loop(
                     .max(1);
                 
                 let body = Paragraph::new(place_message(lines, &entry.role, area.width, block_width))
-                    .block(Block::default().title("< PARAGRAPH >"));
+                    .block(pane_header("agent-desk · 発言"));
                 
                 frame.render_widget(body, area);
                 return;
@@ -1003,8 +1051,8 @@ fn screen_loop(
             };
             let visible: Vec<_> = rows.into_iter().skip(top_row).take(height).collect();
 
-            let title = if busy { "< AGENT-DESK > · fx の返答待ち" } else { "< AGENT-DESK >" };
-            let list = Paragraph::new(visible).block(Block::default().title(title));
+            let title = if busy { "agent-desk · 返答待ち" } else { "agent-desk · 会話" };
+            let list = Paragraph::new(visible).block(pane_header(title));
             let start = selected_start.max(top_row);
             let end = selected_end.min(top_row + height);
 
@@ -1018,7 +1066,7 @@ fn screen_loop(
 
                 frame.buffer_mut().set_style(
                     highlight_area,
-                    Style::default().bg(Color::Rgb(44, 67, 63)),
+                    Style::default().bg(FOCUS_BG),
                 );
             }
             frame.render_widget(list, area);
