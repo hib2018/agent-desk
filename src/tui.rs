@@ -26,6 +26,11 @@ struct Quote {
     byte_range: Range<usize>,
 }
 
+struct Comment {
+    quote: Quote,
+    text: String,
+}
+
 fn place_message<'a>(
     mut lines: Vec<Line<'a>>,
     role: &Role,
@@ -237,6 +242,9 @@ for (index, message) in messages.iter().enumerate() {
 
     let mut quote_preview: Option<Quote> = None;
 
+    let mut comment: Option<Comment> = None;
+    let mut draft: Option<String> = None;
+
     let mut viewport_width = 0;
 
     loop {
@@ -247,18 +255,30 @@ for (index, message) in messages.iter().enumerate() {
             ])
             .areas(frame.area());
 
-            let quote = quote_preview
-                .as_ref()
-                .and_then(|quote| {
-                    let entry = message.iter().find(|entry| entry.id == quote.message_id)?;
-                    entry.text.get(quote.byte_range.clone())
-                })
-                .unwrap_or("v -> Enter");
+            let (quote, saved_text) = match (&quote_preview, &comment) {
+                (Some(quote), _) => (Some(quote), None),
+                (None, Some(comment)) => (Some(&comment.quote), Some(comment.text.as_str())),
+                (None, None) => (None, None),
+            };
 
-            let preview = Paragraph::new(quote)
+            let quote_text = quote.and_then(|quote| {
+                let entry = message.iter().find(|entry| entry.id == quote.message_id)?;
+                entry.text.get(quote.byte_range.clone())
+            });
+
+            let panel_text = match (quote_text, draft.as_deref(), saved_text) {
+                (Some(quote), Some(text), _) => {
+                    format!("{quote}\n\nコメント入力\n> {text}▏")
+                }
+                (Some(quote), None, Some(text)) => format!("{quote}\n\nコメント: {text}"),
+                (Some(quote), None, None) => format!("{quote}\n\nc: コメント記入"),
+                (None, _, _) => "v -> Enterで引用確定".to_owned(),
+            };
+
+            let preview = Paragraph::new(panel_text)
                 .block(Block::default().borders(Borders::LEFT).title("< QUOTE >"))
                 .wrap(Wrap { trim: false });
-
+            
             frame.render_widget(preview, workspace);
 
             if viewport_width != area.width {
@@ -400,6 +420,30 @@ for (index, message) in messages.iter().enumerate() {
             continue;
         }
 
+        if let Some(text) = draft.as_mut() {
+            match key.code {
+                KeyCode::Esc => draft = None,
+                
+                KeyCode::Enter if !text.trim().is_empty() => {
+                    if let Some(quote) = quote_preview.take() {
+                        comment = Some(Comment {
+                            quote,
+                            text: std::mem::take(text),
+                        });
+                        draft = None;
+                    }
+                }
+                
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                
+                KeyCode::Char(ch) => text.push(ch),
+                _ => ()
+            }
+            continue;
+        }
+
         match (opened, key.code) {
             (_, KeyCode::Char('q')) => return Ok(()),
 
@@ -426,6 +470,10 @@ for (index, message) in messages.iter().enumerate() {
                 let entry = &message[index];
                 let lines = wrap_lines(&entry.text, text_width(&entry.role, viewport_width));
                 cursor.move_by_key(&lines, key);
+            }
+
+            (Some(_), KeyCode::Char('c')) if quote_preview.is_some() => {
+                draft = Some(String::new());
             }
 
             (Some(index), KeyCode::Enter) => {
