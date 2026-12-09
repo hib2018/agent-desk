@@ -958,11 +958,7 @@ fn screen_loop(
                 let wrapped = wrap_lines(&entry.text, text_width(&entry.role, area.width)); 
                 cursor.clamp(&wrapped);
 
-                let reserved_rows = match &entry.role {
-                    Role::Agent => 3,
-                    Role:: User => 1,
-                };
-                let visible_rows = usize::from(area.height.saturating_sub(reserved_rows));
+                let visible_rows = usize::from(area.height.saturating_sub(1));
                 let first_row = cursor.row.saturating_sub(visible_rows.saturating_sub(1));
                 let highlight = Style::default().add_modifier(Modifier::REVERSED);
 
