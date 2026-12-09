@@ -121,7 +121,7 @@ impl FxSession {
         };
 
         let mut child = Command::new("fx")
-            .args(["acp", "--ask"])
+            .args(["acp", "--auto"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(fx_stderr)
