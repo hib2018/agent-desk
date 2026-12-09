@@ -521,6 +521,36 @@ fn quote_text<'a>(messages: &'a [Message], quote: &Quote) -> Option<&'a str> {
     messages.iter().find(|entry| entry.id == quote.message_id)?.text.get(quote.byte_range.clone())
 }
 
+fn comment_prompt(messages: &[Message], comments: &[Comment]) -> Option<String> {
+    if comments.is_empty() {
+        return None;
+    }
+    let mut prompt = format!("以下の引用コメント（{}件）に順番に対応してください。引用は参照用です。\n", comments.len());
+    for (index, comment) in comments.iter().enumerate() {
+        let quote = quote_text(messages, &comment.quote)?;
+        prompt.push_str(&format!("\n#{} 引用:\n", index + 1));
+        for line in quote.split('\n') {
+            prompt.push_str(&format!("> {line}\n"));
+        }
+        prompt.push_str(&format!("コメント: {}\n", comment.text));
+    }
+    Some(prompt)
+}
+
+#[test]
+fn comment_prompt_includes_all_quotes_in_number_order() {
+    let messages = [Message { id: 7, role: Role::Agent, text: "あい\nうえ".into() }];
+    let mut comments = [
+        Comment { quote: Quote { message_id: 7, byte_range: 3..10 }, text: "最初".into() },
+        Comment { quote: Quote { message_id: 7, byte_range: 10..13 }, text: "次".into() },
+    ];
+    let prompt = comment_prompt(&messages, &comments).unwrap();
+    assert!(prompt.ends_with("#1 引用:\n> い\n> う\nコメント: 最初\n\n#2 引用:\n> え\nコメント: 次\n"));
+    assert!(comment_prompt(&messages, &[]).is_none());
+    comments[1].quote.message_id = 8;
+    assert!(comment_prompt(&messages, &comments).is_none());
+}
+
 fn selected_range(
     text: &str,
     width: usize,
@@ -713,6 +743,7 @@ fn screen_loop(
 
     let mut comments: Vec<Comment> = Vec::new();
     let mut comments_top: usize = 0;
+    let mut send_preview: Option<String> = None;
     let mut draft: Option<String> = None;
 
     let mut viewport_width = 0;
@@ -785,7 +816,7 @@ fn screen_loop(
                     Style::default()
                 };
                 frame.render_widget(Paragraph::new(preview).style(style), composer);
-                if composing && column < composer.width && composer.height > 0 {
+                if composing && send_preview.is_none() && column < composer.width && composer.height > 0 {
                     frame.set_cursor_position((composer.x + column, composer.y));
                 }
                 history
@@ -852,9 +883,16 @@ fn screen_loop(
                     panel_text.push_str("v -> Enterで引用確定");
                 }
 
-                let block = Block::default().borders(Borders::LEFT).title(" コメント ");
+                let (title, text) = match send_preview.as_deref() {
+                    Some(prompt) => (" 一括送信の確認 · Enter: 送信 / Esc: 取消 ", prompt),
+                    None if chat.is_some() && !busy && draft.is_none() && !comments.is_empty() => {
+                        (" コメント · F4: 一括送信 ", panel_text.as_str())
+                    }
+                    None => (" コメント ", panel_text.as_str()),
+                };
+                let block = Block::default().borders(Borders::LEFT).title(title);
                 let inner = block.inner(workspace);
-                let lines = wrap_lines(panel_text.trim_end_matches('\n'), usize::from(inner.width).max(1));
+                let lines = wrap_lines(text.trim_end_matches('\n'), usize::from(inner.width).max(1));
                 let height = usize::from(inner.height);
                 comments_top = comments_top.min(lines.len().saturating_sub(height));
                 let visible: Vec<_> = lines.into_iter().skip(comments_top).take(height).map(Line::raw).collect();
@@ -1006,7 +1044,40 @@ fn screen_loop(
             continue;
         }
 
+        if send_preview.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    send_preview = None;
+                    comments_top = 0;
+                    continue;
+                }
+                KeyCode::Enter if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                    if let (Some(chat), Some(prompt)) = (&chat, send_preview.take()) {
+                        selected = chat.send(&mut message, prompt)?;
+                        opened = None;
+                        selection_anchor = None;
+                        follow_tail = true;
+                        busy = true;
+                    }
+                    comments_top = 0;
+                    continue;
+                }
+                KeyCode::PageUp | KeyCode::PageDown => {}
+                _ => continue,
+            }
+        }
+
         match key.code {
+            KeyCode::F(4) if chat.is_some() && !busy && draft.is_none()
+                && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+            {
+                send_preview = comment_prompt(&message, &comments);
+                if send_preview.is_some() {
+                    activity_open = false;
+                    comments_top = 0;
+                }
+                continue;
+            }
             KeyCode::F(3) if chat.is_some() && key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
                 activity_open = !activity_open;
                 continue;
