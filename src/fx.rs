@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::error::Error;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -121,11 +122,22 @@ fn permission_requires_a_valid_explicit_choice() {
     assert!(PermissionRequest::parse(&params).is_none());
 }
 
+pub struct SessionInfo {
+    pub id: String,
+    pub title: String,
+}
+
+pub enum HistoryMessage {
+    User(String),
+    Agent(String),
+}
+
 pub struct FxSession {
     child: Arc<Mutex<Child>>,
     input: ChildStdin,
     reader: BufReader<ChildStdout>,
     session_id: String,
+    capabilities: Value,
     next_request_id: u64,
 }
 
@@ -154,10 +166,10 @@ impl FxSession {
         let output = child.stdout.take().ok_or("fxの標準出力なし")?;
         let mut reader = BufReader::new(output);
 
-        let session_id = match initialize(&mut input, &mut reader)
-            .and_then(|()| new_session(&mut input, &mut reader))
+        let (session_id, capabilities) = match initialize(&mut input, &mut reader)
+            .and_then(|capabilities| Ok((new_session(&mut input, &mut reader, 2)?, capabilities)))
         {
-            Ok(id) => id,
+            Ok(session) => session,
             
             Err(error) => {
                 drop(input);
@@ -172,9 +184,70 @@ impl FxSession {
             input,
             reader,
             session_id,
+            capabilities,
             // 初期化とセッション作成で使った要求 ID 1 と 2 は再利用しない。
             next_request_id: 3,
         })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn list_sessions(&mut self) -> Result<Vec<SessionInfo>, Box<dyn Error>> {
+        if !self.capabilities["sessionCapabilities"]["list"].is_object()
+            || self.capabilities["loadSession"].as_bool() != Some(true)
+        {
+            return Err("fx はセッションの一覧・読み込みに対応していません".into());
+        }
+        let cwd = current_cwd()?;
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+        let mut seen_ids = HashSet::new();
+        let mut sessions = Vec::new();
+        loop {
+            let request_id = self.take_request_id();
+            let result = session_request(&mut self.input, &mut self.reader, request_id,
+                "session/list", json!({ "cwd": cwd, "cursor": cursor }), |_| {})?;
+            for entry in result["sessions"].as_array().ok_or("セッション一覧がありません")? {
+                if entry["cwd"].as_str() != Some(cwd.as_str()) {
+                    continue;
+                }
+                if let Some(id) = entry["sessionId"].as_str().filter(|id| !id.is_empty()) {
+                    if seen_ids.insert(id.to_owned()) {
+                        let title = entry["title"].as_str().filter(|title| !title.trim().is_empty()).unwrap_or(id);
+                        sessions.push(SessionInfo { id: id.to_owned(), title: terminal_text(title) });
+                    }
+                }
+            }
+            let Some(next) = result["nextCursor"].as_str() else { return Ok(sessions) };
+            if !seen_cursors.insert(next.to_owned()) {
+                return Err("セッション一覧のページが繰り返されました".into());
+            }
+            cursor = Some(next.to_owned());
+        }
+    }
+
+    pub fn switch_session(&mut self, target: Option<String>) -> Result<Vec<HistoryMessage>, Box<dyn Error>> {
+        let request_id = self.take_request_id();
+        let mut history = Vec::new();
+        let id = match target {
+            None => new_session(&mut self.input, &mut self.reader, request_id)?,
+            Some(id) => {
+                let params = json!({ "sessionId": id, "cwd": current_cwd()?, "mcpServers": [] });
+                session_request(&mut self.input, &mut self.reader, request_id,
+                    "session/load", params, |update| replay_message(&mut history, &id, update))?;
+                id
+            }
+        };
+        self.session_id = id;
+        Ok(history)
+    }
+
+    fn take_request_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        id
     }
 
     pub fn prompt(
@@ -184,8 +257,7 @@ impl FxSession {
         on_permission: impl FnMut(&PermissionRequest) -> std::io::Result<Option<usize>>,
     ) -> Result<(), Box<dyn Error>> {
         
-        let request_id = self.next_request_id;
-        self.next_request_id += 1;
+        let request_id = self.take_request_id();
 
         send_prompt(
             &mut self.input,
@@ -226,7 +298,7 @@ impl FxSession {
 fn initialize(
     input: &mut ChildStdin,
     reader: &mut BufReader<ChildStdout>,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<Value, Box<dyn Error>> {
 
     let request = json!({
         "jsonrpc": "2.0",
@@ -255,55 +327,92 @@ fn initialize(
             return Err(format!("予期しない initialize 応答： {response}").into());
     }
 
-    Ok(())
+    Ok(response["result"]["agentCapabilities"].clone())
+}
+
+fn current_cwd() -> Result<String, Box<dyn Error>> {
+    Ok(std::env::current_dir()?.into_os_string().into_string()
+        .map_err(|_| "現在のディレクトリをUTF-8に変換できない")?)
 }
 
 fn new_session(
     input: &mut ChildStdin,
     reader: &mut BufReader<ChildStdout>,
+    id: u64,
 ) -> Result<String, Box<dyn Error>> {
-    
-    let cwd = std::env::current_dir()?;
-    let cwd = cwd.to_str().ok_or("現在のディレクトリをUTF-8に変換できない")?;
+    let result = session_request(input, reader, id, "session/new",
+        json!({ "cwd": current_cwd()?, "mcpServers": [] }), |_| {})?;
+    result["sessionId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+        .ok_or_else(|| "セッション ID がありません".into())
+}
 
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "session/new",
-        "params": {
-            "cwd": cwd,
-            "mcpServers": []
-        }
-    });
-
-    writeln!(input,"{request}")?;
-    
+fn session_request(
+    input: &mut ChildStdin,
+    reader: &mut BufReader<ChildStdout>,
+    id: u64,
+    method: &str,
+    params: Value,
+    mut on_update: impl FnMut(&Value),
+) -> Result<Value, Box<dyn Error>> {
+    let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    writeln!(input, "{request}")?;
     input.flush()?;
-
-    // セッション作成の応答より先に、通知が届くことがある。
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-
+        line.clear();
         if reader.read_line(&mut line)? == 0 {
-            return Err("fxが session/new に応答せず終了しました".into());
+            return Err(format!("fx が {method} に応答せず終了しました").into());
         }
-
-        let message: Value = serde_json::from_str(&line)?;
-
-        if message["method"].is_string() && message.get("id").is_none() {
+        let frame: Value = serde_json::from_str(&line)?;
+        if let Some(notification) = frame["method"].as_str() {
+            if frame.get("id").is_some() {
+                // セッション操作中は権限を承認せず、未対応の要求にエラーを返す。
+                let reply = json!({ "jsonrpc": "2.0", "id": frame["id"], "error": {
+                    "code": -32601, "message": "Request not supported during session setup"
+                }});
+                writeln!(input, "{reply}")?;
+                input.flush()?;
+            } else if notification == "session/update" {
+                on_update(&frame["params"]);
+            }
             continue;
         }
-
-        if message ["id"].as_u64() != Some(2) || message.get("method").is_some() {
-            return Err(format!("予期しない ACPメッセージ: {message}").into());
+        if frame["id"].as_u64() != Some(id) {
+            return Err(format!("{method} の応答 ID が一致しません").into());
         }
-
-        return match message["result"]["sessionId"].as_str() {
-            Some(id) => Ok(id.to_owned()),
-            None => Err(format!("session/new でセッションを作成できませんでした: {message}").into()),
-        };
+        if let Some(result) = frame.get("result").filter(|result| result.is_object()) {
+            return Ok(result.clone());
+        }
+        return Err(format!("{method}: {}", frame["error"]["message"].as_str().unwrap_or("応答が不正です")).into());
     }
+}
 
+fn replay_message(history: &mut Vec<HistoryMessage>, session_id: &str, params: &Value) {
+    let update = &params["update"];
+    if params["sessionId"].as_str() != Some(session_id) || update["content"]["type"] != "text" {
+        return;
+    }
+    let Some(text) = update["content"]["text"].as_str().filter(|text| !text.is_empty()) else { return };
+    match (update["sessionUpdate"].as_str(), history.last_mut()) {
+        (Some("user_message_chunk"), Some(HistoryMessage::User(message)))
+        | (Some("agent_message_chunk"), Some(HistoryMessage::Agent(message))) => message.push_str(text),
+        (Some("user_message_chunk"), _) => history.push(HistoryMessage::User(text.to_owned())),
+        (Some("agent_message_chunk"), _) => history.push(HistoryMessage::Agent(text.to_owned())),
+        _ => {}
+    }
+}
+
+#[test]
+fn history_only_replays_messages_for_requested_session() {
+    let mut history = Vec::new();
+    for (id, kind, text) in [("other", "user_message_chunk", "x"), ("s", "user_message_chunk", "問"),
+        ("s", "agent_message_chunk", "返"), ("s", "agent_message_chunk", "答")] {
+        replay_message(&mut history, "s", &json!({ "sessionId": id, "update": {
+            "sessionUpdate": kind, "content": { "type": "text", "text": text }
+        }}));
+    }
+    assert!(matches!(history.as_slice(), [HistoryMessage::User(user), HistoryMessage::Agent(agent)]
+        if user == "問" && agent == "返答"));
 }
 
 fn send_prompt(
