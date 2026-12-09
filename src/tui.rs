@@ -1,4 +1,4 @@
-use crate::fx::{FxSession, PermissionRequest, PromptEvent, ToolUpdate, terminal_text};
+use crate::fx::{FxSession, HistoryMessage, PermissionRequest, PromptEvent, SessionInfo, ToolUpdate, terminal_text};
 use crate::{Message, Role};
 use crossterm::{cursor::SetCursorStyle, execute};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -24,6 +24,8 @@ enum ChatEvent {
     Tool(ToolUpdate),
     Permission(PermissionRequest, mpsc::Sender<Option<usize>>),
     Done(Result<(), String>),
+    Sessions(Result<Vec<SessionInfo>, String>),
+    Switched(Result<(String, Vec<HistoryMessage>), String>),
 }
 
 const SKILL_WARNING: &str = "skill discovery warning: candidate ";
@@ -112,15 +114,22 @@ fn reply_filter_routes_only_known_diagnostics_across_chunks() {
     assert_eq!(notices[1], "[context] skill descriptions shortened: 2; source=compiled default");
 }
 
+enum ChatRequest {
+    Prompt(String),
+    ListSessions,
+    SwitchSession(Option<String>),
+}
+
 struct ChatConnection {
-    requests: mpsc::Sender<String>,
+    requests: mpsc::Sender<ChatRequest>,
+    initial_session: String,
     events: mpsc::Receiver<ChatEvent>,
     diagnostics: Diagnostics,
 }
 
 impl ChatConnection {
     fn send(&self, history: &mut Vec<Message>, text: String) -> io::Result<usize> {
-        self.requests.send(text.clone()).map_err(io::Error::other)?;
+        self.requests.send(ChatRequest::Prompt(text.clone())).map_err(io::Error::other)?;
         let id = history.len();
         history.push(Message { id, role: Role::User, text });
         Ok(id)
@@ -207,12 +216,31 @@ pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
         io::Error::other(format!("{err}（fx の診断ログ: {:?}）", diagnostics.path))
     })?;
     let abort = session.abort_handle();
-    let (requests, incoming) = mpsc::channel::<String>();
+    let initial_session = session.id().to_owned();
+    let (requests, incoming) = mpsc::channel();
     let (outgoing, events) = mpsc::channel();
 
     // ACP の応答待ちで画面操作を止めないよう、通信は別スレッドに任せる。
     let worker = std::thread::spawn(move || {
-        for message in incoming {
+        for request in incoming {
+            let message = match request {
+                ChatRequest::Prompt(message) => message,
+                ChatRequest::ListSessions => {
+                    let result = session.list_sessions().map_err(|err| err.to_string());
+                    if outgoing.send(ChatEvent::Sessions(result)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                ChatRequest::SwitchSession(target) => {
+                    let result = session.switch_session(target)
+                        .map(|history| (session.id().to_owned(), history)).map_err(|err| err.to_string());
+                    if outgoing.send(ChatEvent::Switched(result)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
             let mut filter = ReplyFilter::default();
             let emit = |event| outgoing.send(event).map_err(io::Error::other);
             let result = session.prompt(
@@ -242,7 +270,7 @@ pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
         session
     });
 
-    let result = run_screen(Vec::new(), Some(ChatConnection { requests, events, diagnostics }));
+    let result = run_screen(Vec::new(), Some(ChatConnection { requests, initial_session, events, diagnostics }));
     // 応答待ちで終了するときは、通信スレッドを待つ前に子プロセスを止める。
     let interrupted = !matches!(result, Ok(false));
     if interrupted {
@@ -719,44 +747,142 @@ for (index, message) in messages.iter().enumerate() {
     ]
 }
 
-fn composer_preview(input: &str, width: u16) -> (Line<'static>, u16) {
-    let prompt = Span::raw("› ");
-    let prompt_width = prompt.width() as u16;
-    let mut line = Line::from(prompt);
-    // 目印とカーソルの分を除いた幅で、本文だけを折り返す。
-    let available = usize::from(width.saturating_sub(prompt_width + 1));
-    let mut column = prompt_width;
-    if input.is_empty() {
-        line.spans.push(Span::styled(
-            "メッセージを入力",
-            Style::default().add_modifier(Modifier::DIM),
-        ));
-    } else if available > 0 {
-        let preview = wrap_lines(input, available).pop().unwrap_or_default();
-        let cells = Span::raw(preview.as_str()).width();
-        if cells <= available {
-            column += cells as u16;
-            line.spans.push(Span::raw(preview));
+#[derive(Default)]
+struct Composer {
+    text: String,
+    cursor: usize,
+    preferred_column: Option<u16>,
+    top: usize,
+}
+
+struct ComposerRow {
+    text: Range<usize>,
+    stops: Vec<(usize, u16)>,
+}
+
+impl Composer {
+    fn rows(&self, width: u16) -> Vec<ComposerRow> {
+        // 折り返し後も各カーソル位置を元の本文のバイト位置に対応させる。
+        let available = usize::from(width.saturating_sub(3)).max(1);
+        let mut rows = Vec::new();
+        let mut offset = 0;
+        for line in self.text.split('\n') {
+            let glyph_rows = wrap_glyphs(line, available);
+            let last_row = glyph_rows.len() - 1;
+            for (index, glyphs) in glyph_rows.into_iter().enumerate() {
+                let start = glyphs.first().map_or(0, |glyph| glyph.start);
+                let mut end = start;
+                let mut column = 0;
+                let mut stops = Vec::new();
+                for glyph in glyphs {
+                    stops.push((offset + glyph.start, column));
+                    column += Span::raw(&line[glyph.clone()]).width() as u16;
+                    end = glyph.end;
+                }
+                // 自動折り返しの境界は次の行頭にだけ置く。
+                if index == last_row {
+                    stops.push((offset + end, column));
+                }
+                rows.push(ComposerRow { text: offset + start..offset + end, stops });
+            }
+            offset += line.len() + 1;
+        }
+        rows
+    }
+
+    fn position(&mut self, rows: &[ComposerRow]) -> (usize, u16) {
+        // 結合文字の挿入などで境界が変わったときは、文字の末尾に進める。
+        let mut row = rows.partition_point(|row| row.stops[0].0 <= self.cursor).saturating_sub(1);
+        let mut stop = rows[row].stops.partition_point(|&(at, _)| at < self.cursor);
+        if stop == rows[row].stops.len() {
+            row += 1;
+            stop = 0;
+        }
+        let (at, column) = rows[row].stops[stop];
+        self.cursor = at;
+        (row, column)
+    }
+
+    fn edit(&mut self, key: KeyEvent, width: u16) {
+        let vertical = matches!(key.code, KeyCode::Up | KeyCode::Down) && key.modifiers.is_empty();
+        if !vertical {
+            self.preferred_column = None;
+        }
+        match (key.code, key.modifiers) {
+            (KeyCode::Enter, KeyModifiers::SHIFT) | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                self.text.insert(self.cursor, '\n');
+                self.cursor += 1;
+            }
+            (KeyCode::Char(ch), modifiers) if !ch.is_control()
+                && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.text.insert(self.cursor, ch);
+                self.cursor += ch.len_utf8();
+            }
+            (KeyCode::Home, KeyModifiers::NONE) => {
+                self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |at| at + 1);
+            }
+            (KeyCode::End, KeyModifiers::NONE) => {
+                self.cursor += self.text[self.cursor..].find('\n').unwrap_or(self.text.len() - self.cursor);
+            }
+            (KeyCode::Up | KeyCode::Down, KeyModifiers::NONE) => {
+                let rows = self.rows(width);
+                let (row, column) = self.position(&rows);
+                let preferred = *self.preferred_column.get_or_insert(column);
+                let target = if key.code == KeyCode::Up { row.checked_sub(1) } else { Some(row + 1) };
+                if let Some(target) = target.and_then(|row| rows.get(row)) {
+                    self.cursor = target.stops.iter().take_while(|&&(_, col)| col <= preferred)
+                        .last().unwrap_or(&target.stops[0]).0;
+                }
+            }
+            (code @ (KeyCode::Left | KeyCode::Right | KeyCode::Backspace | KeyCode::Delete), KeyModifiers::NONE) => {
+                let rows = self.rows(width);
+                let mut stops = rows.iter().flat_map(|row| row.stops.iter().map(|&(at, _)| at));
+                if matches!(code, KeyCode::Left | KeyCode::Backspace) {
+                    if let Some(at) = stops.take_while(|&at| at < self.cursor).last() {
+                        if code == KeyCode::Backspace {
+                            self.text.drain(at..self.cursor);
+                        }
+                        self.cursor = at;
+                    }
+                } else if let Some(at) = stops.find(|&at| at > self.cursor) {
+                    if code == KeyCode::Delete {
+                        self.text.drain(self.cursor..at);
+                    } else {
+                        self.cursor = at;
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    (line, column)
 }
 
 #[test]
-fn composer_reserves_space_for_prompt_and_cursor() {
-    let (empty, column) = composer_preview("", 7);
-    assert_eq!(empty.spans[0].content, "› ");
-    assert_eq!(empty.spans[1].content, "メッセージを入力");
-    assert_eq!(column, 2);
+fn composer_wraps_and_moves_by_display_row_and_grapheme() {
+    let mut input = Composer { text: "あいx\n\n👩‍💻y".into(), ..Composer::default() };
+    let rows = input.rows(7);
+    assert_eq!(rows.iter().map(|row| &input.text[row.text.clone()]).collect::<Vec<_>>(), ["あい", "x", "", "👩‍💻y"]);
+    input.cursor = "あ".len();
+    assert_eq!(input.position(&rows), (0, 2));
+    for _ in 0..3 {
+        input.edit(KeyCode::Down.into(), 7);
+    }
+    assert_eq!(input.position(&rows), (3, 2));
+    input.edit(KeyCode::Backspace.into(), 7);
+    assert_eq!(input.text, "あいx\n\ny");
+    input.edit(KeyCode::Left.into(), 7);
+    input.edit(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL), 7);
+    input.edit(KeyCode::Char('z').into(), 7);
+    assert_eq!(input.text, "あいx\n\nz\ny");
+}
 
-    let (typed, column) = composer_preview("あい", 7);
-    assert_eq!(typed.spans[1].content, "あい");
-    assert_eq!(column, 6);
-
-    let (wrapped, column) = composer_preview("あいx", 7);
-    assert_eq!(wrapped.spans[1].content, "x");
-    assert_eq!(column, 3);
-    assert_eq!(composer_preview("あ", 4).0.spans.len(), 1);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workspace {
+    Home,
+    Comments,
+    Activity,
+    Sessions,
 }
 
 fn screen_loop(
@@ -764,12 +890,19 @@ fn screen_loop(
     mut message: Vec<Message>,
     mut chat: Option<ChatConnection>,
 ) -> io::Result<bool> {
-    let mut activity_open = false;
+    let mut workspace_view = Workspace::Home;
+    let mut home_top: usize = 0;
+    let mut current_session = chat.as_ref().map(|chat| chat.initial_session.clone()).unwrap_or_default();
+    let mut sessions = Vec::<SessionInfo>::new();
+    let mut session_index: usize = 0;
+    let mut session_error = None;
+    let mut confirm_switch = false;
     let mut activity_top: usize = 0;
     let mut tools = Vec::new();
     let mut notices = VecDeque::new();
     let mut quit_keys = QuitKeys::default();
-    let mut input = String::new();
+    let mut input = Composer::default();
+    let mut composer_width = 0;
     let mut composing = chat.is_some();
     let mut busy = false;
     let mut reply_index = None;
@@ -822,6 +955,43 @@ fn screen_loop(
                         };
                         answer.send(choice).map_err(io::Error::other)?;
                     }
+                    Ok(ChatEvent::Sessions(result)) => {
+                        busy = false;
+                        match result {
+                            Ok(entries) => sessions = entries,
+                            Err(err) => session_error = Some(terminal_text(&err)),
+                        }
+                    }
+                    Ok(ChatEvent::Switched(result)) => {
+                        busy = false;
+                        match result {
+                            Ok((id, history)) => {
+                                current_session = id;
+                                message = history.into_iter().enumerate().map(|(id, item)| {
+                                    let (role, text) = match item {
+                                        HistoryMessage::User(text) => (Role::User, text),
+                                        HistoryMessage::Agent(text) => (Role::Agent, text),
+                                    };
+                                    Message { id, role, text }
+                                }).collect();
+                                selected = message.len().saturating_sub(1);
+                                top_row = 0;
+                                follow_tail = true;
+                                reveal_selection = false;
+                                opened = None;
+                                selection_anchor = None;
+                                quote_preview = None;
+                                comments.clear();
+                                comments_top = 0;
+                                tools.clear();
+                                draft = None;
+                                input = Composer::default();
+                                composing = true;
+                                workspace_view = Workspace::Home;
+                            }
+                            Err(err) => session_error = Some(terminal_text(&err)),
+                        }
+                    }
                     Ok(ChatEvent::Done(result)) => {
                         busy = false;
                         reply_index = None;
@@ -833,7 +1003,7 @@ fn screen_loop(
             }
         }
 
-        let diagnostics = if activity_open {
+        let diagnostics = if workspace_view == Workspace::Activity {
             chat.as_mut().map(|chat| {
                 let text = chat.diagnostics.recent().unwrap_or_else(|err| format!("診断ログを読めません: {err}"));
                 (chat.diagnostics.path.clone(), text)
@@ -850,27 +1020,97 @@ fn screen_loop(
 
             let area = area.inner(Margin::new(1, 0));
             let area = if chat.is_some() {
+                composer_width = area.width;
+                let rows = input.rows(composer_width);
+                let (row, column) = input.position(&rows);
+                let height = rows.len().min(usize::from((area.height / 2).clamp(1, 6)));
+                input.top = input.top.min(rows.len() - height).min(row).max((row + 1).saturating_sub(height));
                 let [history, composer] = Layout::vertical([
                     Constraint::Min(0),
-                    Constraint::Length(1),
+                    Constraint::Length(height as u16),
                 ])
                 .areas(area);
-                let (preview, column) = composer_preview(&input, composer.width);
+                let preview: Vec<_> = rows.iter().skip(input.top).take(height).enumerate().map(|(index, row)| {
+                    let prompt = Span::raw(if index == 0 { "› " } else { "  " });
+                    let body = if input.text.is_empty() {
+                        Span::styled("メッセージを入力", Style::default().add_modifier(Modifier::DIM))
+                    } else {
+                        Span::raw(&input.text[row.text.clone()])
+                    };
+                    Line::from(vec![prompt, body])
+                }).collect();
                 let style = if composing {
                     Style::default().bg(FOCUS_BG)
                 } else {
                     Style::default()
                 };
                 frame.render_widget(Paragraph::new(preview).style(style), composer);
-                if composing && send_preview.is_none() && column < composer.width && composer.height > 0 {
-                    frame.set_cursor_position((composer.x + column, composer.y));
+                if composing && send_preview.is_none() && workspace_view != Workspace::Sessions
+                    && row - input.top < usize::from(composer.height) && composer.width > 0
+                {
+                    frame.set_cursor_position((composer.x + (column + 2).min(composer.width - 1), composer.y + (row - input.top) as u16));
                 }
                 history
             } else {
                 area
             };
 
-            if let Some((log, diagnostics)) = &diagnostics {
+            let workspace = if send_preview.is_none() {
+                let keys = if chat.is_some() { "ホーム/コメント（F2） ログ（F3） セッション（F5）" } else { "ホーム/コメント（F2）" };
+                let lines: Vec<_> = panel_lines(keys, usize::from(workspace.width).max(1)).collect();
+                let [bar, body] = Layout::vertical([
+                    Constraint::Length(lines.len() as u16), Constraint::Min(0),
+                ]).areas(workspace);
+                frame.render_widget(Paragraph::new(lines).style(Style::default().bg(FOCUS_BG)), bar);
+                body
+            } else {
+                workspace
+            };
+
+            if workspace_view == Workspace::Home {
+                let block = workspace_panel("ホーム");
+                let inner = block.inner(workspace);
+                let width = usize::from(inner.width).max(1);
+                let mut lines = Vec::new();
+                if chat.is_some() {
+                    append_section(&mut lines, width, "会話", "入力（i） / 会話へ（Esc）\n送信（Enter）");
+                }
+                append_section(&mut lines, width, "コメント", "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 選択（v）\n引用（Enter） / コメント（c）");
+                if chat.is_some() {
+                    append_section(&mut lines, width, "作業スペース", "ログ（F3） / 一括送信（F4）\nセッション（F5）");
+                }
+                append_section(&mut lines, width, "共通", "スクロール（PgUp/PgDn）\n終了（Ctrl+C ×2）");
+                append_section(&mut lines, width, "予定", "分岐 / Note / agent-diff\nprop-review / Git");
+                let height = usize::from(inner.height);
+                home_top = home_top.min(lines.len().saturating_sub(height));
+                let visible: Vec<_> = lines.into_iter().skip(home_top).take(height).collect();
+                frame.render_widget(Paragraph::new(visible).block(block), workspace);
+            } else if workspace_view == Workspace::Sessions {
+                let status = if busy {
+                    "セッション · 読み込み中".to_owned()
+                } else if confirm_switch {
+                    "入力・コメントを破棄（Enter）".to_owned()
+                } else {
+                    "セッション（↑↓ / Enter / Esc）".to_owned()
+                };
+                let block = workspace_panel(status);
+                let inner = block.inner(workspace);
+                let height = usize::from(inner.height);
+                let mut lines = vec![Line::raw("新規会話")];
+                lines.extend(sessions.iter().map(|session| {
+                    let active = if session.id == current_session { "● " } else { "  " };
+                    Line::raw(format!("{active}{}", session.title))
+                }));
+                if let Some(error) = &session_error {
+                    lines.extend(panel_lines(error, usize::from(inner.width).max(1)));
+                }
+                if let Some(line) = lines.get_mut(session_index) {
+                    line.style = Style::default().bg(FOCUS_BG);
+                }
+                let top = session_index.saturating_sub(height.saturating_sub(1));
+                let visible: Vec<_> = lines.into_iter().skip(top).take(height).collect();
+                frame.render_widget(Paragraph::new(visible).block(block), workspace);
+            } else if let Some((log, diagnostics)) = &diagnostics {
                 let block = workspace_panel("アクティビティ");
                 let inner = block.inner(workspace);
                 let width = usize::from(inner.width).max(1);
@@ -972,7 +1212,7 @@ fn screen_loop(
                     .skip(first_row)
                     .take(visible_rows)
                     .map(|(row, text)| {
-                        if row < range.start().0 || row > range.end().0 {
+                        if composing || row < range.start().0 || row > range.end().0 {
                             return Line::raw(text.as_str());
                         } 
 
@@ -1068,7 +1308,7 @@ fn screen_loop(
             frame.render_widget(list, area);
         })?;
         
-        if busy || activity_open {
+        if busy || workspace_view == Workspace::Activity {
             let delay = if busy { 30 } else { 250 };
             if !event::poll(Duration::from_millis(delay))? {
                 continue;
@@ -1111,26 +1351,89 @@ fn screen_loop(
             }
         }
 
+        if workspace_view == Workspace::Sessions {
+            if !busy && key.modifiers.is_empty() {
+                match key.code {
+                    KeyCode::Esc => {
+                        workspace_view = Workspace::Home;
+                        confirm_switch = false;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp => {
+                        let step = if key.code == KeyCode::PageUp { 10 } else { 1 };
+                        session_index = session_index.saturating_sub(step);
+                        confirm_switch = false;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
+                        let step = if key.code == KeyCode::PageDown { 10 } else { 1 };
+                        session_index = session_index.saturating_add(step).min(sessions.len());
+                        confirm_switch = false;
+                    }
+                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                        let target = session_index.checked_sub(1).and_then(|index| sessions.get(index));
+                        if target.is_some_and(|session| session.id == current_session) {
+                            workspace_view = Workspace::Home;
+                        } else if !confirm_switch && (!input.text.is_empty() || !comments.is_empty() || quote_preview.is_some()) {
+                            confirm_switch = true;
+                        } else if let Some(chat) = &chat {
+                            let id = target.map(|session| session.id.clone());
+                            chat.requests.send(ChatRequest::SwitchSession(id)).map_err(io::Error::other)?;
+                            confirm_switch = false;
+                            session_error = None;
+                            busy = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
         match key.code {
+            KeyCode::F(5) if !busy && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                if let Some(chat) = &chat {
+                    chat.requests.send(ChatRequest::ListSessions).map_err(io::Error::other)?;
+                    workspace_view = Workspace::Sessions;
+                    sessions.clear();
+                    session_index = 0;
+                    session_error = None;
+                    confirm_switch = false;
+                    busy = true;
+                }
+                continue;
+            }
             KeyCode::F(4) if chat.is_some() && !busy && draft.is_none()
                 && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
             {
                 send_preview = comment_prompt(&message, &comments);
                 if send_preview.is_some() {
-                    activity_open = false;
+                    workspace_view = Workspace::Comments;
                     comments_top = 0;
                 }
                 continue;
             }
-            KeyCode::F(3) if chat.is_some() && key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
-                activity_open = !activity_open;
+            KeyCode::F(2) if draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                workspace_view = if workspace_view == Workspace::Home { Workspace::Comments } else { Workspace::Home };
                 continue;
             }
-            KeyCode::PageUp if activity_open => {
+            KeyCode::F(3) if chat.is_some() && draft.is_none()
+                && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+            {
+                workspace_view = if workspace_view == Workspace::Activity { Workspace::Comments } else { Workspace::Activity };
+                continue;
+            }
+            KeyCode::PageUp if workspace_view == Workspace::Home => {
+                home_top = home_top.saturating_sub(10);
+                continue;
+            }
+            KeyCode::PageDown if workspace_view == Workspace::Home => {
+                home_top = home_top.saturating_add(10);
+                continue;
+            }
+            KeyCode::PageUp if workspace_view == Workspace::Activity => {
                 activity_top = activity_top.saturating_sub(10);
                 continue;
             }
-            KeyCode::PageDown if activity_open => {
+            KeyCode::PageDown if workspace_view == Workspace::Activity => {
                 activity_top = activity_top.saturating_add(10);
                 continue;
             }
@@ -1175,21 +1478,17 @@ fn screen_loop(
             if let Some(chat) = &chat {
                 match key.code {
                     KeyCode::Esc => composing = false,
-                    KeyCode::Enter if !busy && !input.trim().is_empty() => {
-                        let text = std::mem::take(&mut input);
-                        selected = chat.send(&mut message, text)?;
-                        follow_tail = true;
-                        busy = true;
+                    KeyCode::Enter if key.modifiers.is_empty() => {
+                        if !busy && !input.text.trim().is_empty() {
+                            let text = std::mem::take(&mut input).text;
+                            selected = chat.send(&mut message, text)?;
+                            opened = None;
+                            selection_anchor = None;
+                            follow_tail = true;
+                            busy = true;
+                        }
                     }
-                    KeyCode::Backspace => {
-                        input.pop();
-                    }
-                    KeyCode::Char(ch)
-                        if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                    {
-                        input.push(ch);
-                    }
-                    _ => {}
+                    _ => input.edit(key, composer_width),
                 }
             }
             continue;
@@ -1200,9 +1499,6 @@ fn screen_loop(
                 if chat.is_some() && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
             {
                 composing = true;
-                opened = None;
-                selection_anchor = None;
-                follow_tail = true;
             }
 
             (None, KeyCode::Char('j')) if !message.is_empty() => {
@@ -1238,7 +1534,7 @@ fn screen_loop(
             }
 
             (Some(_), KeyCode::Char('c')) if quote_preview.is_some() => {
-                activity_open = false;
+                workspace_view = Workspace::Comments;
                 comments_top = 0;
                 draft = Some(String::new());
             }
@@ -1258,7 +1554,7 @@ fn screen_loop(
                         byte_range,
                     });
                     if quote_preview.is_some() {
-                        activity_open = false;
+                        workspace_view = Workspace::Comments;
                         comments_top = 0;
                     }
                 }
