@@ -36,19 +36,16 @@ fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
         eprint!("User > ");
         io::stderr().flush()?;
         
-        // 入力終了後はmainへreturn
         let mut message = String::new();
         if io::stdin().read_line(&mut message)? == 0 {
             return Ok(());
         }
 
-        // 空行処理
         let message = message.trim_end_matches(['\r', '\n']);
         if message.trim().is_empty() {
             continue;
         }
 
-        // vecの末尾に追加
         history.push(Message {
             id: history.len(),
             role: Role::User,

@@ -58,7 +58,8 @@ impl FxSession {
             input,
             reader,
             session_id,
-            next_request_id: 3, // 1が初期化、2がセッション作成
+            // 初期化とセッション作成で使った要求 ID 1 と 2 は再利用しない。
+            next_request_id: 3,
         })
     }
 
@@ -95,13 +96,11 @@ impl FxSession {
     }
 }
 
-// パイプを一時的に借りて、fx と ACP v1 で通信できるか確認する。
 fn initialize(
     input: &mut ChildStdin,
     reader: &mut BufReader<ChildStdout>,
     ) -> Result<(), Box<dyn Error>> {
 
-    // id は応答との照合用。今回は追加のクライアント機能を宣言しない。
     let request = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -112,18 +111,16 @@ fn initialize(
         }
     });
 
-    // ACP メッセージを改行つきで送り、flush で出力を送り出す。
+    // ACP の標準入出力トランスポートでは、メッセージを改行で区切る。
     writeln!(input, "{request}")?;
     input.flush()?;
 
     let mut line = String::new();
     
-    // 0 バイトなら出力が閉じており、初期化の応答は受け取れなかった。
     if reader.read_line(&mut line)? == 0 {
         return Err("fxが応答せずに終了しました".into());
     }
 
-    // 受け取った行を JSON として読み、要求 ID と ACP バージョンを照合する。
     let response: Value = serde_json::from_str(&line)?;
 
     if response["id"].as_u64() != Some(1)
@@ -134,17 +131,14 @@ fn initialize(
     Ok(())
 }
 
-// 初期化済みの fx に新しい会話セッションの作成を依頼する。
 fn new_session(
     input: &mut ChildStdin,
     reader: &mut BufReader<ChildStdout>,
 ) -> Result<String, Box<dyn Error>> {
     
-    // 現在の作業ディレクトリを取得し、JSON に渡せる UTF-8 の文字列にする。
     let cwd = std::env::current_dir()?;
     let cwd = cwd.to_str().ok_or("現在のディレクトリをUTF-8に変換できない")?;
 
-    // 初期化とは別の要求 ID を使い、追加の MCP サーバーは指定しない。
     let request = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -155,12 +149,11 @@ fn new_session(
         }
     });
 
-    // 初期化と同じパイプでセッション作成の要求を送る。
     writeln!(input,"{request}")?;
     
     input.flush()?;
 
-    // 応答の前に通知が届くことがあるため、メッセージを一行ずつ読む。
+    // セッション作成の応答より先に、通知が届くことがある。
     loop {
         let mut line = String::new();
 
@@ -170,17 +163,14 @@ fn new_session(
 
         let message: Value = serde_json::from_str(&line)?;
 
-        // method があり id がないメッセージは通知なので、次の行へ進む。
         if message["method"].is_string() && message.get("id").is_none() {
             continue;
         }
 
-        // ここでは id が 2 の応答だけを受け付け、fx 側からの要求とは区別する。
         if message ["id"].as_u64() != Some(2) || message.get("method").is_some() {
             return Err(format!("予期しない ACPメッセージ: {message}").into());
         }
 
-        // JSON を破棄した後も ID を使えるよう、文字列を所有する String にして返す。
         return match message["result"]["sessionId"].as_str() {
             Some(id) => Ok(id.to_owned()),
             None => Err(format!("session/new でセッションを作成できませんでした: {message}").into()),
@@ -257,7 +247,6 @@ fn send_prompt(
             }
 
             Some(_) if frame.get("id").is_none() => {
-                // 表示対象外の通知はpass
             }
 
             None if frame["id"].as_u64() == Some(request_id) => {
