@@ -958,8 +958,6 @@ fn screen_loop(
 
             let title = if busy { "< AGENT-DESK > · fx の返答待ち" } else { "< AGENT-DESK >" };
             let list = Paragraph::new(visible).block(Block::default().title(title));
-            frame.render_widget(list, area);
-
             let start = selected_start.max(top_row);
             let end = selected_end.min(top_row + height);
 
@@ -976,6 +974,7 @@ fn screen_loop(
                     Style::default().bg(Color::Rgb(44, 67, 63)),
                 );
             }
+            frame.render_widget(list, area);
         })?;
         
         if busy || activity_open {
