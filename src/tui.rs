@@ -3,7 +3,7 @@ use crate::{Message, Role};
 use crossterm::{cursor::SetCursorStyle, execute};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Modifier, Style, Color};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::text::{Line, Span, Text};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use std::collections::VecDeque;
@@ -454,40 +454,62 @@ fn wrap_lines(text: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
-fn quote_lines<'a>(
-    text: &'a str,
-    width: usize,
-    quote: Option<&Range<usize>>,
-) -> (Vec<Line<'a>>, Option<usize>) {
-    let mut marker_row = None;
-    let highlight = Style::default().bg(Color::Rgb(66, 101, 87));
-
-    let lines = wrap_glyphs(text, width)
-        .into_iter()
-        .enumerate()
-        .map(|(row, glyphs)| {
-            let spans: Vec<_> = glyphs
-                .into_iter()
-                .map(|glyphs| {
-                    let marked = quote.is_some_and(|range| {
-                        glyphs.start < range.end && range.start < glyphs.end
-                    });
-                    let symbol = &text[glyphs];
-
-                    if marked {
-                        marker_row.get_or_insert(row);
-                        Span::styled(symbol, highlight)
-                    } else {
-                        Span::raw(symbol)
-                    }
-                })
-                .collect();
-
-            Line::from(spans)
-        })
+fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment]) -> Vec<Line<'a>> {
+    let mut ranges: Vec<_> = comments.iter().enumerate()
+        .filter(|(_, comment)| comment.quote.message_id == entry.id)
+        .map(|(index, comment)| (index + 1, &comment.quote.byte_range, false))
         .collect();
+    let highlight = Style::default().bg(Color::Rgb(66, 101, 87));
+    let mut lines = Vec::new();
 
-    (lines, marker_row)
+    for glyphs in wrap_glyphs(&entry.text, width) {
+        let mut labels = Vec::new();
+        let spans: Vec<_> = glyphs.into_iter().map(|glyph| {
+            let mut style = Style::default();
+            for (number, range, seen) in &mut ranges {
+                if glyph.start < range.end && range.start < glyph.end {
+                    style = highlight;
+                    if !*seen {
+                        labels.push(*number);
+                        *seen = true;
+                    }
+                }
+            }
+            Span::styled(&entry.text[glyph], style)
+        }).collect();
+
+        if !labels.is_empty() {
+            // 番号を別の行に置き、複数の引用が同じ行にあっても本文の折り返しを変えない。
+            let label = labels.iter().map(|number| format!("#{number}")).collect::<Vec<_>>().join(" ");
+            lines.extend(wrap_lines(&label, width).into_iter().map(Line::raw));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+#[test]
+fn multiple_comment_labels_follow_quotes_when_rewrapped() {
+    let entry = Message { id: 7, role: Role::Agent, text: "あいうえ".into() };
+    let comments = [
+        Comment { quote: Quote { message_id: 7, byte_range: 3..9 }, text: "最初".into() },
+        Comment { quote: Quote { message_id: 7, byte_range: 6..12 }, text: "次".into() },
+        Comment { quote: Quote { message_id: 8, byte_range: 0..3 }, text: "別の発言".into() },
+    ];
+    let wide = quote_lines(&entry, 8, &comments);
+    assert_eq!(wide[0].spans[0].content, "#1 #2");
+    let narrow = quote_lines(&entry, 4, &comments);
+    assert_eq!(narrow[0].spans[0].content, "#1");
+    assert_eq!(narrow[2].spans[0].content, "#2");
+    for lines in [&wide, &narrow] {
+        let marked: String = lines.iter().flat_map(|line| &line.spans)
+            .filter(|span| span.style.bg.is_some()).map(|span| span.content.as_ref()).collect();
+        assert_eq!(marked, "いうえ");
+    }
+}
+
+fn quote_text<'a>(messages: &'a [Message], quote: &Quote) -> Option<&'a str> {
+    messages.iter().find(|entry| entry.id == quote.message_id)?.text.get(quote.byte_range.clone())
 }
 
 fn selected_range(
@@ -680,7 +702,8 @@ fn screen_loop(
 
     let mut quote_preview: Option<Quote> = None;
 
-    let mut comment: Option<Comment> = None;
+    let mut comments: Vec<Comment> = Vec::new();
+    let mut comments_top: usize = 0;
     let mut draft: Option<String> = None;
 
     let mut viewport_width = 0;
@@ -803,31 +826,30 @@ fn screen_loop(
                 let visible: Vec<_> = lines.into_iter().skip(activity_top).take(height).map(Line::raw).collect();
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
             } else {
-                let (quote, saved_text) = match (&quote_preview, &comment) {
-                    (Some(quote), _) => (Some(quote), None),
-                    (None, Some(comment)) => (Some(&comment.quote), Some(comment.text.as_str())),
-                    (None, None) => (None, None),
-                };
-
-                let quote_text = quote.and_then(|quote| {
-                    let entry = message.iter().find(|entry| entry.id == quote.message_id)?;
-                    entry.text.get(quote.byte_range.clone())
-                });
-
-                let panel_text = match (quote_text, draft.as_deref(), saved_text) {
-                    (Some(quote), Some(text), _) => {
-                        format!("{quote}\n\nコメント入力\n> {text}▏")
+                let mut panel_text = String::new();
+                if let Some(quote) = quote_preview.as_ref().and_then(|quote| quote_text(&message, quote)) {
+                    if let Some(text) = &draft {
+                        panel_text.push_str(&format!("コメント入力\n> {text}▏\n\n"));
+                    } else {
+                        panel_text.push_str("c: コメント記入\n");
                     }
-                    (Some(quote), None, Some(text)) => format!("{quote}\n\nコメント: {text}"),
-                    (Some(quote), None, None) => format!("{quote}\n\nc: コメント記入"),
-                    (None, _, _) => "v -> Enterで引用確定".to_owned(),
-                };
+                    panel_text.push_str(&format!("引用: {quote}\n\n"));
+                }
+                for (index, comment) in comments.iter().enumerate().rev() {
+                    let quote = quote_text(&message, &comment.quote).unwrap_or("（引用を表示できません）");
+                    panel_text.push_str(&format!("#{} 引用: {quote}\nコメント: {}\n\n", index + 1, comment.text));
+                }
+                if panel_text.is_empty() {
+                    panel_text.push_str("v -> Enterで引用確定");
+                }
 
-                let preview = Paragraph::new(panel_text)
-                    .block(Block::default().borders(Borders::LEFT).title("< QUOTE >"))
-                    .wrap(Wrap { trim: false });
-
-                frame.render_widget(preview, workspace);
+                let block = Block::default().borders(Borders::LEFT).title(" コメント ");
+                let inner = block.inner(workspace);
+                let lines = wrap_lines(panel_text.trim_end_matches('\n'), usize::from(inner.width).max(1));
+                let height = usize::from(inner.height);
+                comments_top = comments_top.min(lines.len().saturating_sub(height));
+                let visible: Vec<_> = lines.into_iter().skip(comments_top).take(height).map(Line::raw).collect();
+                frame.render_widget(Paragraph::new(visible).block(block), workspace);
             }
 
             if viewport_width != area.width {
@@ -906,26 +928,9 @@ fn screen_loop(
             for (index, entry) in message.iter().enumerate() {
                 let before = rows.len();
                 
-                let quote = comment
-                    .as_ref()
-                    .filter(|comment| comment.quote.message_id == entry.id)
-                    .map(|comment| &comment.quote.byte_range);
-
-                let (lines, marker_row) = quote_lines(
-                    &entry.text,
-                    text_width(&entry.role, area.width),
-                    quote,
-                );
-
+                let lines = quote_lines(entry, text_width(&entry.role, area.width), &comments);
                 let block_width = lines.iter().map(Line::width).max().unwrap_or(0).max(1);
-                let mut display = place_message(lines, &entry.role, area.width, block_width);
- 
-                if let Some(row) = marker_row {
-                    let prefix = &mut display.lines[row].spans[0];
-                    prefix.content = prefix.content.replacen('▌', "1", 1).into();
-                }
-
-                rows.extend(display.lines);
+                rows.extend(place_message(lines, &entry.role, area.width, block_width).lines);
 
                 if index == selected {
                     selected_start = before;
@@ -1006,6 +1011,14 @@ fn screen_loop(
                 activity_top = activity_top.saturating_add(10);
                 continue;
             }
+            KeyCode::PageUp => {
+                comments_top = comments_top.saturating_sub(10);
+                continue;
+            }
+            KeyCode::PageDown => {
+                comments_top = comments_top.saturating_add(10);
+                continue;
+            }
             _ => {}
         }
 
@@ -1015,10 +1028,12 @@ fn screen_loop(
                 
                 KeyCode::Enter if !text.trim().is_empty() => {
                     if let Some(quote) = quote_preview.take() {
-                        comment = Some(Comment {
+                        comments.push(Comment {
                             quote,
                             text: std::mem::take(text),
                         });
+                        selection_anchor = None;
+                        comments_top = 0;
                         draft = None;
                     }
                 }
@@ -1102,6 +1117,8 @@ fn screen_loop(
             }
 
             (Some(_), KeyCode::Char('c')) if quote_preview.is_some() => {
+                activity_open = false;
+                comments_top = 0;
                 draft = Some(String::new());
             }
 
@@ -1114,12 +1131,15 @@ fn screen_loop(
                         anchor,
                         (cursor.row, cursor.col),
                     )
-                    .filter(|range| !range.is_empty())
+                    .filter(|range| entry.text.get(range.clone()).is_some_and(|text| text.chars().any(|ch| !ch.is_control())))
                     .map(|byte_range| Quote {
                         message_id: entry.id,
                         byte_range,
                     });
-
+                    if quote_preview.is_some() {
+                        activity_open = false;
+                        comments_top = 0;
+                    }
                 }
             }
 
