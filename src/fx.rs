@@ -5,7 +5,98 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 pub enum PromptEvent<'a> {
     Text(&'a str),
-    PermissionRequired,
+}
+
+#[derive(Clone)]
+pub struct PermissionRequest {
+    description: String,
+    options: Vec<(String, String)>,
+}
+
+impl PermissionRequest {
+    fn parse(params: &Value) -> Option<Self> {
+        let tool = &params["toolCall"];
+        let tool_id = tool["toolCallId"].as_str().filter(|id| !id.is_empty())?;
+        let title = tool["title"].as_str().filter(|title| !title.trim().is_empty())
+            .or_else(|| tool["name"].as_str())
+            .unwrap_or(tool_id);
+        let mut description = terminal_text(title);
+        for (key, label) in [("rawInput", "入力"), ("locations", "対象"), ("content", "詳細")] {
+            if let Some(value) = tool.get(key).filter(|value| !value.is_null()) {
+                let detail = serde_json::to_string_pretty(value).ok()?;
+                let detail = detail.lines().map(terminal_text).collect::<Vec<_>>().join("\n");
+                description.push_str(&format!("\n{label}: {detail}"));
+            }
+        }
+
+        let mut options = Vec::new();
+        for option in params["options"].as_array()? {
+            let id = option["optionId"].as_str()?;
+            let name = option["name"].as_str()?;
+            let kind = match option["kind"].as_str()? {
+                "allow_once" => "今回だけ許可",
+                "allow_always" => "今後も許可",
+                "reject_once" => "今回だけ拒否",
+                "reject_always" => "今後も拒否",
+                _ => return None,
+            };
+            if id.is_empty() || options.iter().any(|(known, _)| known == id) {
+                return None;
+            }
+            options.push((id.to_owned(), format!("{kind}: {}", terminal_text(name))));
+        }
+        (!options.is_empty()).then_some(Self { description, options })
+    }
+
+    pub fn display(&self) -> String {
+        let mut display = format!("{}\n\n選択肢:", self.description);
+        for (index, (_, label)) in self.options.iter().enumerate() {
+            display.push_str(&format!("\n{}: {label}", index + 1));
+        }
+        display
+    }
+
+    pub fn choice(&self, input: &str) -> Option<usize> {
+        let index = input.trim().parse::<usize>().ok()?.checked_sub(1)?;
+        (index < self.options.len()).then_some(index)
+    }
+
+    fn selected_id(&self, index: usize) -> Option<&str> {
+        self.options.get(index).map(|(id, _)| id.as_str())
+    }
+}
+
+fn terminal_text(text: &str) -> String {
+    let mut safe = String::new();
+    for ch in text.chars() {
+        if ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            safe.extend(ch.escape_default());
+        } else {
+            safe.push(ch);
+        }
+    }
+    safe
+}
+
+#[test]
+fn permission_requires_a_valid_explicit_choice() {
+    let mut params = json!({
+        "toolCall": { "toolCallId": "tool", "title": "操作\u{1b}[2J", "rawInput": { "path": "example.txt" } },
+        "options": [
+            { "optionId": "accept", "kind": "allow_once", "name": "承認" },
+            { "optionId": "deny", "kind": "reject_once", "name": "拒否" }
+        ]
+    });
+    let request = PermissionRequest::parse(&params).unwrap();
+    assert!(request.display().contains("example.txt"));
+    assert!(!request.display().contains('\u{1b}'));
+    assert_eq!(request.choice(""), None);
+    assert_eq!(request.choice("0"), None);
+    assert_eq!(request.choice("3"), None);
+    assert_eq!(request.selected_id(request.choice("2").unwrap()), Some("deny"));
+
+    params["options"][1]["optionId"] = json!("accept");
+    assert!(PermissionRequest::parse(&params).is_none());
 }
 
 pub struct FxSession {
@@ -67,6 +158,7 @@ impl FxSession {
         &mut self,
         message: &str,
         on_event: impl FnMut(PromptEvent<'_>) -> std::io::Result<()>,
+        on_permission: impl FnMut(&PermissionRequest) -> std::io::Result<Option<usize>>,
     ) -> Result<(), Box<dyn Error>> {
         
         let request_id = self.next_request_id;
@@ -79,6 +171,7 @@ impl FxSession {
             request_id,
             message,
             on_event,
+            on_permission,
         )
     }
 
@@ -186,6 +279,7 @@ fn send_prompt(
     request_id: u64,
     message: &str,
     mut on_event: impl FnMut(PromptEvent<'_>) -> std::io::Result<()>,
+    mut on_permission: impl FnMut(&PermissionRequest) -> std::io::Result<Option<usize>>,
 ) -> Result<(), Box<dyn Error>> {
     
     let request = json!({
@@ -226,24 +320,42 @@ fn send_prompt(
             }
 
             Some("session/request_permission") => {
-                let id = frame.get("id").ok_or("権限要求にidなし")?;
+                let id = frame.get("id").filter(|id| id.is_string() || id.is_number())
+                    .ok_or("権限要求に有効な id がありません")?;
+                let params = &frame["params"];
+                if params["sessionId"].as_str() != Some(session_id) {
+                    return Err("別セッションの権限要求を受信しました".into());
+                }
 
-                let cancel = json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/cancel",
-                    "params": { "sessionId": session_id }
-                });
-
+                let permission = PermissionRequest::parse(params);
+                let decision = match &permission {
+                    Some(permission) => on_permission(permission),
+                    None => Ok(None),
+                };
+                let selected = match (&permission, &decision) {
+                    (Some(permission), Ok(Some(index))) => permission.selected_id(*index),
+                    _ => None,
+                };
+                let outcome = if let Some(option_id) = selected {
+                    json!({ "outcome": "selected", "optionId": option_id })
+                } else {
+                    // 明示的な選択がなければ、ACP の規約に沿ってターンを中止する。
+                    let cancel = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": session_id }
+                    });
+                    writeln!(input, "{cancel}")?;
+                    json!({ "outcome": "cancelled" })
+                };
                 let reply = json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": { "outcome": {"outcome":"cancelled" } }
+                    "result": { "outcome": outcome }
                 });
-
-                writeln!(input, "{cancel}")?;
                 writeln!(input, "{reply}")?;
                 input.flush()?;
-                on_event(PromptEvent::PermissionRequired)?;
+                decision?;
             }
 
             Some(_) if frame.get("id").is_none() => {

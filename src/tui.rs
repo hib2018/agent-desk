@@ -1,4 +1,4 @@
-use crate::fx::{FxSession, PromptEvent};
+use crate::fx::{FxSession, PermissionRequest, PromptEvent};
 use crate::{Message, Role};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::style::{Modifier, Style, Color};
@@ -16,7 +16,7 @@ pub fn run_demo() -> io::Result<()> {
 
 enum ChatEvent {
     Text(String),
-    PermissionDenied,
+    Permission(PermissionRequest, mpsc::Sender<Option<usize>>),
     Done(Result<(), String>),
 }
 
@@ -33,13 +33,20 @@ pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
     // ACP の応答待ちで画面操作を止めないよう、通信は別スレッドに任せる。
     let worker = std::thread::spawn(move || {
         for message in incoming {
-            let result = session.prompt(&message, |event| {
-                let event = match event {
-                    PromptEvent::Text(text) => ChatEvent::Text(text.to_owned()),
-                    PromptEvent::PermissionRequired => ChatEvent::PermissionDenied,
-                };
-                outgoing.send(event).map_err(io::Error::other)
-            });
+            let result = session.prompt(
+                &message,
+                |event| {
+                    let PromptEvent::Text(text) = event;
+                    outgoing.send(ChatEvent::Text(text.to_owned())).map_err(io::Error::other)
+                },
+                |request| {
+                    let (answer, response) = mpsc::channel();
+                    if outgoing.send(ChatEvent::Permission(request.clone(), answer)).is_err() {
+                        return Ok(None);
+                    }
+                    Ok(response.recv().unwrap_or(None))
+                },
+            );
             let failed = result.is_err();
             if outgoing.send(ChatEvent::Done(result.map_err(|e| e.to_string()))).is_err() || failed {
                 break;
@@ -59,6 +66,51 @@ fn run_screen(messages: Vec<Message>, chat: Option<ChatConnection>) -> io::Resul
     let result = screen_loop(&mut terminal, messages, chat);
     let restored = ratatui::try_restore();
     result.and(restored)
+}
+
+fn confirm_permission(
+    terminal: &mut ratatui::DefaultTerminal,
+    request: &PermissionRequest,
+) -> io::Result<Option<usize>> {
+    let details = request.display();
+    let mut top: usize = 0;
+    let mut input = String::new();
+    loop {
+        terminal.draw(|frame| {
+            let [body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(2)])
+                .areas(frame.area());
+            let block = Block::bordered().title(" 権限確認 ");
+            let inner = block.inner(body);
+            let lines = wrap_lines(&details, usize::from(inner.width).max(1));
+            let height = usize::from(inner.height);
+            top = top.min(lines.len().saturating_sub(height));
+            let visible: Vec<_> = lines.into_iter().skip(top).take(height).map(Line::raw).collect();
+            frame.render_widget(Paragraph::new(visible).block(block), body);
+
+            let choice = if input.is_empty() || request.choice(&input).is_some() { "" } else { "（無効な番号）" };
+            frame.render_widget(
+                Paragraph::new(format!("↑/↓: スクロール  番号 + Enter: 確定  Esc: ターン中止\n番号 > {input}{choice}")),
+                footer,
+            );
+        })?;
+        let Event::Key(key) = event::read()? else { continue };
+        if key.kind == KeyEventKind::Release || !key.modifiers.is_empty() {
+            continue;
+        }
+        match key.code {
+            KeyCode::Up => top = top.saturating_sub(1),
+            KeyCode::Down => top = top.saturating_add(1),
+            KeyCode::Esc => return Ok(None),
+            KeyCode::Char(ch @ '0'..='9') if input.len() < 20 => input.push(ch),
+            KeyCode::Backspace => { input.pop(); }
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                if let Some(index) = request.choice(&input) {
+                    return Ok(Some(index));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Default)]
@@ -333,7 +385,6 @@ fn screen_loop(
     let mut busy = false;
     let mut reply_index = None;
     let mut follow_tail = true;
-    let mut permission_denied = false;
     let mut selected = 0;
     let mut top_row = 0;
     let mut reveal_selection = false;
@@ -367,7 +418,10 @@ fn screen_loop(
                         message[index].text.push_str(&text);
                     }
                     Ok(ChatEvent::Text(_)) => {}
-                    Ok(ChatEvent::PermissionDenied) => permission_denied = true,
+                    Ok(ChatEvent::Permission(request, answer)) => {
+                        let choice = confirm_permission(terminal, &request)?;
+                        answer.send(choice).map_err(io::Error::other)?;
+                    }
                     Ok(ChatEvent::Done(result)) => {
                         busy = false;
                         reply_index = None;
@@ -392,14 +446,11 @@ fn screen_loop(
                     Constraint::Length(3),
                 ])
                 .areas(area);
-                let title = if busy && permission_denied {
-                    " 権限未承認 · 応答を中止中 "
-                } else if busy {
+                let title = if busy {
                     " fx の返答待ち "
                 } else if composing {
                     " Enter: 送信 / Esc: 戻る "
-                } else if permission_denied {
-                    " 権限未承認で中止 · i: 入力 "
+
                 } else {
                     " i: 入力 / q: 終了 "
                 };
@@ -626,7 +677,6 @@ fn screen_loop(
                         selected = message.len();
                         message.push(Message { id: selected, role: Role::User, text });
                         follow_tail = true;
-                        permission_denied = false;
                         composing = false;
                         busy = true;
                     }

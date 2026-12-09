@@ -1,7 +1,7 @@
 mod fx;
 mod tui;
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 
 enum Role {
     User,
@@ -56,26 +56,20 @@ fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
         let mut received_text = false;
         let mut reply = String::new();
 
-        session.prompt(message, |event| {
-            match event {
-                fx::PromptEvent::Text(text) => {
-                    if !received_text {
-                        eprintln!("agent(fx) > ");
-                        received_text = true;
-                    }
-
-                    reply.push_str(text);
-
-                    print!("{text}");
-                    io::stdout().flush()?;
+        session.prompt(
+            message,
+            |event| {
+                let fx::PromptEvent::Text(text) = event;
+                if !received_text {
+                    eprintln!("agent(fx) > ");
+                    received_text = true;
                 }
-
-                fx::PromptEvent::PermissionRequired => {
-                    eprintln!("\n権限が必要な操作");
-                }
-            }
-            Ok(())
-        })?;
+                reply.push_str(text);
+                print!("{text}");
+                io::stdout().flush()
+            },
+            confirm_permission,
+        )?;
 
         if received_text {
             println!();
@@ -85,5 +79,26 @@ fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
                 text: reply,
             });
         }
+    }
+}
+
+fn confirm_permission(request: &fx::PermissionRequest) -> io::Result<Option<usize>> {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        eprintln!("権限確認には端末が必要です。ターンを中止します。");
+        return Ok(None);
+    }
+
+    eprintln!("\n[権限確認]\n{}", request.display());
+    loop {
+        eprint!("選択肢の番号を入力（空行でターン中止）> ");
+        io::stderr().flush()?;
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input)? == 0 || input.trim().is_empty() {
+            return Ok(None);
+        }
+        if let Some(index) = request.choice(&input) {
+            return Ok(Some(index));
+        }
+        eprintln!("表示されている番号を入力してください。");
     }
 }
