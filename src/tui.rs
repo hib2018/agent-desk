@@ -83,22 +83,25 @@ impl BodyCursor {
     }
 }
 
-fn wrap_lines(text: &str, width: usize) -> Vec<String> {
+fn wrap_glyphs(text: &str, width: usize) -> Vec<Vec<Range<usize>>> {
     let mut lines = Vec::new();
 
     for source in text.split('\n') {
         let span = Span::raw(source);
-        let mut line = String::new();
+        let mut line = Vec::new();
         let mut used = 0;
 
         for grapheme in span.styled_graphemes(Style::default()) {
-            let cells =  Span::raw(grapheme.symbol).width();
+            let symbol = grapheme.symbol;
+            let cells = Span::raw(symbol).width();
+            
             if !line.is_empty() && used + cells > width {
                 lines.push(std::mem::take(&mut line));
                 used = 0;
             }
-            
-            line.push_str(grapheme.symbol);
+
+            let start = text.substr_range(symbol).unwrap().start;
+            line.push(start..start + symbol.len());
             used += cells;
         }
 
@@ -106,6 +109,49 @@ fn wrap_lines(text: &str, width: usize) -> Vec<String> {
     }
 
     lines
+}
+
+fn wrap_lines(text: &str, width: usize) -> Vec<String> {
+    wrap_glyphs(text, width)
+        .into_iter()
+        .map(|line| line.into_iter().map(|range| &text[range]).collect())
+        .collect()
+}
+
+fn quote_lines<'a>(
+    text: &'a str,
+    width: usize,
+    quote: Option<&Range<usize>>,
+) -> (Vec<Line<'a>>, Option<usize>) {
+    let mut marker_row = None;
+    let highlight = Style::default().bg(Color::Rgb(66, 101, 87));
+
+    let lines = wrap_glyphs(text, width)
+        .into_iter()
+        .enumerate()
+        .map(|(row, glyphs)| {
+            let spans: Vec<_> = glyphs
+                .into_iter()
+                .map(|glyphs| {
+                    let marked = quote.is_some_and(|range| {
+                        glyphs.start < range.end && range.start < glyphs.end
+                    });
+                    let symbol = &text[glyphs];
+
+                    if marked {
+                        marker_row.get_or_insert(row);
+                        Span::styled(symbol, highlight)
+                    } else {
+                        Span::raw(symbol)
+                    }
+                })
+                .collect();
+
+            Line::from(spans)
+        })
+        .collect();
+
+    (lines, marker_row)
 }
 
 fn selected_range(
@@ -356,20 +402,27 @@ for (index, message) in messages.iter().enumerate() {
 
             for (index, entry) in message.iter().enumerate() {
                 let before = rows.len();
+                
+                let quote = comment
+                    .as_ref()
+                    .filter(|comment| comment.quote.message_id == entry.id)
+                    .map(|comment| &comment.quote.byte_range);
 
-                let lines: Vec<_> = wrap_lines(&entry.text, text_width(&entry.role, area.width))
-                    .into_iter()
-                    .map(Line::raw)
-                    .collect();
+                let (lines, marker_row) = quote_lines(
+                    &entry.text,
+                    text_width(&entry.role, area.width),
+                    quote,
+                );
 
-                let block_width = lines
-                    .iter()
-                    .map(Line::width)
-                    .max()
-                    .unwrap_or(0)
-                    .max(1);
+                let block_width = lines.iter().map(Line::width).max().unwrap_or(0).max(1);
+                let mut display = place_message(lines, &entry.role, area.width, block_width);
+ 
+                if let Some(row) = marker_row {
+                    let prefix = &mut display.lines[row].spans[0];
+                    prefix.content = prefix.content.replacen('▌', "1", 1).into();
+                }
 
-                rows.extend(place_message(lines, &entry.role, area.width, block_width).lines);
+                rows.extend(display.lines);
 
                 if index == selected {
                     selected_start = before;
