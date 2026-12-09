@@ -1,17 +1,18 @@
 use crate::fx::{FxSession, PermissionRequest, PromptEvent};
 use crate::{Message, Role};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::{cursor::SetCursorStyle, execute};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Modifier, Style, Color};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::text::{Line, Span, Text};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use std::io;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn run_demo() -> io::Result<()> {
-    run_screen(demo_messages(), None)
+    run_screen(demo_messages(), None).map(|_| ())
 }
 
 enum ChatEvent {
@@ -27,6 +28,7 @@ struct ChatConnection {
 
 pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
     let mut session = FxSession::connect()?;
+    let abort = session.abort_handle();
     let (requests, incoming) = mpsc::channel::<String>();
     let (outgoing, events) = mpsc::channel();
 
@@ -52,26 +54,80 @@ pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
         }
-        session.close().map_err(|e| e.to_string())
+        session
     });
 
     let result = run_screen(Vec::new(), Some(ChatConnection { requests, events }));
+    // 応答待ちで終了するときは、通信スレッドを待つ前に子プロセスを止める。
+    let interrupted = !matches!(result, Ok(false));
+    if interrupted {
+        abort()?;
+    }
+    let closed = worker.join().map_err(|_| "fx 通信スレッドが異常終了しました")?.close();
     result?;
-    worker.join().map_err(|_| "fx 通信スレッドが異常終了しました")??;
+    if !interrupted {
+        closed?;
+    }
     Ok(())
 }
 
-fn run_screen(messages: Vec<Message>, chat: Option<ChatConnection>) -> io::Result<()> {
+fn run_screen(messages: Vec<Message>, chat: Option<ChatConnection>) -> io::Result<bool> {
     let mut terminal = ratatui::try_init()?;
-    let result = screen_loop(&mut terminal, messages, chat);
+    let live = chat.is_some();
+    let result = (|| {
+        if live {
+            execute!(io::stdout(), SetCursorStyle::BlinkingBar)?;
+        }
+        screen_loop(&mut terminal, messages, chat)
+    })();
+    let cursor_reset = if live {
+        execute!(io::stdout(), SetCursorStyle::DefaultUserShape)
+    } else {
+        Ok(())
+    };
     let restored = ratatui::try_restore();
-    result.and(restored)
+    result.and_then(|busy| cursor_reset.and(restored).map(|()| busy))
+}
+
+#[derive(Default)]
+struct QuitKeys(Option<Instant>);
+
+impl QuitKeys {
+    fn handle(&mut self, key: KeyEvent, now: Instant) -> Option<bool> {
+        let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
+        if key.kind != KeyEventKind::Press {
+            return ctrl_c.then_some(false);
+        }
+        if ctrl_c {
+            let previous = self.0.replace(now);
+            Some(previous.is_some_and(|first| now.duration_since(first) <= Duration::from_secs(1)))
+        } else {
+            self.0 = None;
+            None
+        }
+    }
+}
+
+#[test]
+fn quit_requires_two_consecutive_ctrl_c_presses() {
+    let mut keys = QuitKeys::default();
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let now = Instant::now();
+    assert_eq!(keys.handle(ctrl_c, now), Some(false));
+    let later = now + Duration::from_secs(2);
+    assert_eq!(keys.handle(ctrl_c, later), Some(false));
+    assert_eq!(keys.handle(KeyEvent::from(KeyCode::Esc), later), None);
+    assert_eq!(keys.handle(ctrl_c, later), Some(false));
+    let repeat = KeyEvent::new_with_kind(KeyCode::Char('c'), KeyModifiers::CONTROL, KeyEventKind::Repeat);
+    assert_eq!(keys.handle(repeat, later), Some(false));
+    assert_eq!(keys.handle(ctrl_c, later + Duration::from_millis(100)), Some(true));
 }
 
 fn confirm_permission(
     terminal: &mut ratatui::DefaultTerminal,
     request: &PermissionRequest,
-) -> io::Result<Option<usize>> {
+    quit_keys: &mut QuitKeys,
+) -> io::Result<ControlFlow<(), Option<usize>>> {
     let details = request.display();
     let mut top: usize = 0;
     let mut input = String::new();
@@ -94,18 +150,24 @@ fn confirm_permission(
             );
         })?;
         let Event::Key(key) = event::read()? else { continue };
+        if let Some(quit) = quit_keys.handle(key, Instant::now()) {
+            if quit {
+                return Ok(ControlFlow::Break(()));
+            }
+            continue;
+        }
         if key.kind == KeyEventKind::Release || !key.modifiers.is_empty() {
             continue;
         }
         match key.code {
             KeyCode::Up => top = top.saturating_sub(1),
             KeyCode::Down => top = top.saturating_add(1),
-            KeyCode::Esc => return Ok(None),
+            KeyCode::Esc => return Ok(ControlFlow::Continue(None)),
             KeyCode::Char(ch @ '0'..='9') if input.len() < 20 => input.push(ch),
             KeyCode::Backspace => { input.pop(); }
             KeyCode::Enter if key.kind == KeyEventKind::Press => {
                 if let Some(index) = request.choice(&input) {
-                    return Ok(Some(index));
+                    return Ok(ControlFlow::Continue(Some(index)));
                 }
             }
             _ => {}
@@ -375,13 +437,54 @@ for (index, message) in messages.iter().enumerate() {
     ]
 }
 
+fn composer_preview(input: &str, width: u16) -> (Line<'static>, u16) {
+    let prompt = Span::raw("› ");
+    let prompt_width = prompt.width() as u16;
+    let mut line = Line::from(prompt);
+    // 目印とカーソルの分を除いた幅で、本文だけを折り返す。
+    let available = usize::from(width.saturating_sub(prompt_width + 1));
+    let mut column = prompt_width;
+    if input.is_empty() {
+        line.spans.push(Span::styled(
+            "メッセージを入力",
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    } else if available > 0 {
+        let preview = wrap_lines(input, available).pop().unwrap_or_default();
+        let cells = Span::raw(preview.as_str()).width();
+        if cells <= available {
+            column += cells as u16;
+            line.spans.push(Span::raw(preview));
+        }
+    }
+    (line, column)
+}
+
+#[test]
+fn composer_reserves_space_for_prompt_and_cursor() {
+    let (empty, column) = composer_preview("", 7);
+    assert_eq!(empty.spans[0].content, "› ");
+    assert_eq!(empty.spans[1].content, "メッセージを入力");
+    assert_eq!(column, 2);
+
+    let (typed, column) = composer_preview("あい", 7);
+    assert_eq!(typed.spans[1].content, "あい");
+    assert_eq!(column, 6);
+
+    let (wrapped, column) = composer_preview("あいx", 7);
+    assert_eq!(wrapped.spans[1].content, "x");
+    assert_eq!(column, 3);
+    assert_eq!(composer_preview("あ", 4).0.spans.len(), 1);
+}
+
 fn screen_loop(
     terminal: &mut ratatui::DefaultTerminal,
     mut message: Vec<Message>,
     chat: Option<ChatConnection>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
+    let mut quit_keys = QuitKeys::default();
     let mut input = String::new();
-    let mut composing = false;
+    let mut composing = chat.is_some();
     let mut busy = false;
     let mut reply_index = None;
     let mut follow_tail = true;
@@ -419,7 +522,9 @@ fn screen_loop(
                     }
                     Ok(ChatEvent::Text(_)) => {}
                     Ok(ChatEvent::Permission(request, answer)) => {
-                        let choice = confirm_permission(terminal, &request)?;
+                        let ControlFlow::Continue(choice) = confirm_permission(terminal, &request, &mut quit_keys)? else {
+                            return Ok(busy);
+                        };
                         answer.send(choice).map_err(io::Error::other)?;
                     }
                     Ok(ChatEvent::Done(result)) => {
@@ -443,21 +548,19 @@ fn screen_loop(
             let area = if chat.is_some() {
                 let [history, composer] = Layout::vertical([
                     Constraint::Min(0),
-                    Constraint::Length(3),
+                    Constraint::Length(1),
                 ])
                 .areas(area);
-                let title = if busy {
-                    " fx の返答待ち "
-                } else if composing {
-                    " Enter: 送信 / Esc: 戻る "
-
+                let (preview, column) = composer_preview(&input, composer.width);
+                let style = if composing {
+                    Style::default().bg(Color::Rgb(44, 67, 63))
                 } else {
-                    " i: 入力 / q: 終了 "
+                    Style::default()
                 };
-                let block = Block::bordered().title(title);
-                let width = usize::from(block.inner(composer).width);
-                let preview = wrap_lines(&input, width.max(1)).pop().unwrap_or_default();
-                frame.render_widget(Paragraph::new(preview).block(block), composer);
+                frame.render_widget(Paragraph::new(preview).style(style), composer);
+                if composing && column < composer.width && composer.height > 0 {
+                    frame.set_cursor_position((composer.x + column, composer.y));
+                }
                 history
             } else {
                 area
@@ -610,14 +713,14 @@ fn screen_loop(
             };
             let visible: Vec<_> = rows.into_iter().skip(top_row).take(height).collect();
 
-            let list = Paragraph::new(visible)
-                .block(Block::default().title("< AGENT-DESK >"));
+            let title = if busy { "< AGENT-DESK > · fx の返答待ち" } else { "< AGENT-DESK >" };
+            let list = Paragraph::new(visible).block(Block::default().title(title));
             frame.render_widget(list, area);
 
             let start = selected_start.max(top_row);
             let end = selected_end.min(top_row + height);
 
-            if start < end {
+            if !composing && start < end {
                 let highlight_area = Rect::new(
                     area.x,
                     area.y + 1 + (start - top_row) as u16,
@@ -639,6 +742,12 @@ fn screen_loop(
             continue;
         };
         
+        if let Some(quit) = quit_keys.handle(key, Instant::now()) {
+            if quit {
+                return Ok(busy);
+            }
+            continue;
+        }
         if key.kind == KeyEventKind::Release {
             continue;
         }
@@ -671,13 +780,12 @@ fn screen_loop(
             if let Some(chat) = &chat {
                 match key.code {
                     KeyCode::Esc => composing = false,
-                    KeyCode::Enter if !input.trim().is_empty() => {
+                    KeyCode::Enter if !busy && !input.trim().is_empty() => {
                         let text = std::mem::take(&mut input);
                         chat.requests.send(text.clone()).map_err(io::Error::other)?;
                         selected = message.len();
                         message.push(Message { id: selected, role: Role::User, text });
                         follow_tail = true;
-                        composing = false;
                         busy = true;
                     }
                     KeyCode::Backspace => {
@@ -695,8 +803,14 @@ fn screen_loop(
         }
 
         match (opened, key.code) {
-            (_, KeyCode::Char('q')) if !busy => return Ok(()),
-            (None, KeyCode::Char('i')) if chat.is_some() && !busy => composing = true,
+            (_, KeyCode::Char('i'))
+                if chat.is_some() && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+            {
+                composing = true;
+                opened = None;
+                selection_anchor = None;
+                follow_tail = true;
+            }
 
             (None, KeyCode::Char('j')) if !message.is_empty() => {
                 follow_tail = false;
