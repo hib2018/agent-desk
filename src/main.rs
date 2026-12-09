@@ -15,9 +15,10 @@ struct Message {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().nth(1).as_deref() == Some("--demo") {
-        tui::run_demo()?;
-        return Ok(());
+    match std::env::args().nth(1).as_deref() {
+        Some("--demo") => return Ok(tui::run_demo()?),
+        Some("--tui") => return tui::run_chat(),
+        _ => {}
     }
 
     let mut session = fx::FxSession::connect()?;

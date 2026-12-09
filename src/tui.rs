@@ -1,18 +1,64 @@
+use crate::fx::{FxSession, PromptEvent};
 use crate::{Message, Role};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::style::{Modifier, Style, Color};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::text::{Line, Span, Text};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use std::io;
 use std::ops::Range;
+use std::sync::mpsc;
+use std::time::Duration;
 
 pub fn run_demo() -> io::Result<()> {
-    let mut terminal = ratatui::init();
-    let result = demo_loop(&mut terminal);
+    run_screen(demo_messages(), None)
+}
 
-    ratatui::restore();
-    result
+enum ChatEvent {
+    Text(String),
+    PermissionDenied,
+    Done(Result<(), String>),
+}
+
+struct ChatConnection {
+    requests: mpsc::Sender<String>,
+    events: mpsc::Receiver<ChatEvent>,
+}
+
+pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = FxSession::connect()?;
+    let (requests, incoming) = mpsc::channel::<String>();
+    let (outgoing, events) = mpsc::channel();
+
+    // ACP の応答待ちで画面操作を止めないよう、通信は別スレッドに任せる。
+    let worker = std::thread::spawn(move || {
+        for message in incoming {
+            let result = session.prompt(&message, |event| {
+                let event = match event {
+                    PromptEvent::Text(text) => ChatEvent::Text(text.to_owned()),
+                    PromptEvent::PermissionRequired => ChatEvent::PermissionDenied,
+                };
+                outgoing.send(event).map_err(io::Error::other)
+            });
+            let failed = result.is_err();
+            if outgoing.send(ChatEvent::Done(result.map_err(|e| e.to_string()))).is_err() || failed {
+                break;
+            }
+        }
+        session.close().map_err(|e| e.to_string())
+    });
+
+    let result = run_screen(Vec::new(), Some(ChatConnection { requests, events }));
+    result?;
+    worker.join().map_err(|_| "fx 通信スレッドが異常終了しました")??;
+    Ok(())
+}
+
+fn run_screen(messages: Vec<Message>, chat: Option<ChatConnection>) -> io::Result<()> {
+    let mut terminal = ratatui::try_init()?;
+    let result = screen_loop(&mut terminal, messages, chat);
+    let restored = ratatui::try_restore();
+    result.and(restored)
 }
 
 #[derive(Default)]
@@ -219,8 +265,8 @@ fn quote_range_survives_rewrap() {
     assert_eq!(&text[narrow], "いう\nXY");
 }
 
-fn demo_loop(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
-    let message = [
+fn demo_messages() -> Vec<Message> {
+    vec![
         Message {
             id: 0,
             role: Role::User,
@@ -274,8 +320,20 @@ for (index, message) in messages.iter().enumerate() {
             role: Role::Agent,
             text: "日本語：こんにちは、世界。\n絵文字：猫🐈と犬🐕、開発者👩‍💻、旗🇯🇵。\n結合文字：cafe\u{301} と café は似て見えます。\n\n以上です。".into(),
         },
-    ];
-    
+    ]
+}
+
+fn screen_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    mut message: Vec<Message>,
+    chat: Option<ChatConnection>,
+) -> io::Result<()> {
+    let mut input = String::new();
+    let mut composing = false;
+    let mut busy = false;
+    let mut reply_index = None;
+    let mut follow_tail = true;
+    let mut permission_denied = false;
     let mut selected = 0;
     let mut top_row = 0;
     let mut reveal_selection = false;
@@ -294,12 +352,65 @@ for (index, message) in messages.iter().enumerate() {
     let mut viewport_width = 0;
 
     loop {
+        if let Some(chat) = &chat {
+            while busy {
+                match chat.events.try_recv() {
+                    Ok(ChatEvent::Text(text)) if !text.is_empty() => {
+                        let index = *reply_index.get_or_insert_with(|| {
+                            let id = message.len();
+                            message.push(Message { id, role: Role::Agent, text: String::new() });
+                            if follow_tail {
+                                selected = id;
+                            }
+                            id
+                        });
+                        message[index].text.push_str(&text);
+                    }
+                    Ok(ChatEvent::Text(_)) => {}
+                    Ok(ChatEvent::PermissionDenied) => permission_denied = true,
+                    Ok(ChatEvent::Done(result)) => {
+                        busy = false;
+                        reply_index = None;
+                        result.map_err(io::Error::other)?;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(err) => return Err(io::Error::other(err)),
+                }
+            }
+        }
+
         terminal.draw(|frame| {
             let [area, workspace] = Layout::horizontal([
                 Constraint::Percentage(50),
                 Constraint::Percentage(50),
             ])
             .areas(frame.area());
+
+            let area = if chat.is_some() {
+                let [history, composer] = Layout::vertical([
+                    Constraint::Min(0),
+                    Constraint::Length(3),
+                ])
+                .areas(area);
+                let title = if busy && permission_denied {
+                    " 権限未承認 · 応答を中止中 "
+                } else if busy {
+                    " fx の返答待ち "
+                } else if composing {
+                    " Enter: 送信 / Esc: 戻る "
+                } else if permission_denied {
+                    " 権限未承認で中止 · i: 入力 "
+                } else {
+                    " i: 入力 / q: 終了 "
+                };
+                let block = Block::bordered().title(title);
+                let width = usize::from(block.inner(composer).width);
+                let preview = wrap_lines(&input, width.max(1)).pop().unwrap_or_default();
+                frame.render_widget(Paragraph::new(preview).block(block), composer);
+                history
+            } else {
+                area
+            };
 
             let (quote, saved_text) = match (&quote_preview, &comment) {
                 (Some(quote), _) => (Some(quote), None),
@@ -440,7 +551,12 @@ for (index, message) in messages.iter().enumerate() {
                 reveal_selection = false;
             }
 
-            top_row = top_row.min(rows.len().saturating_sub(height));
+            let last_top = rows.len().saturating_sub(height);
+            top_row = if chat.is_some() && follow_tail {
+                last_top
+            } else {
+                top_row.min(last_top)
+            };
             let visible: Vec<_> = rows.into_iter().skip(top_row).take(height).collect();
 
             let list = Paragraph::new(visible)
@@ -465,6 +581,9 @@ for (index, message) in messages.iter().enumerate() {
             }
         })?;
         
+        if busy && !event::poll(Duration::from_millis(30))? {
+            continue;
+        }
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -497,24 +616,60 @@ for (index, message) in messages.iter().enumerate() {
             continue;
         }
 
-        match (opened, key.code) {
-            (_, KeyCode::Char('q')) => return Ok(()),
+        if composing {
+            if let Some(chat) = &chat {
+                match key.code {
+                    KeyCode::Esc => composing = false,
+                    KeyCode::Enter if !input.trim().is_empty() => {
+                        let text = std::mem::take(&mut input);
+                        chat.requests.send(text.clone()).map_err(io::Error::other)?;
+                        selected = message.len();
+                        message.push(Message { id: selected, role: Role::User, text });
+                        follow_tail = true;
+                        permission_denied = false;
+                        composing = false;
+                        busy = true;
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                    }
+                    KeyCode::Char(ch)
+                        if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        input.push(ch);
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
 
-            (None, KeyCode::Char('j')) => {
+        match (opened, key.code) {
+            (_, KeyCode::Char('q')) if !busy => return Ok(()),
+            (None, KeyCode::Char('i')) if chat.is_some() && !busy => composing = true,
+
+            (None, KeyCode::Char('j')) if !message.is_empty() => {
+                follow_tail = false;
                 selected = (selected + 1).min(message.len() - 1);
                 reveal_selection = true;
             }
 
-            (None, KeyCode::Char('k')) => {
+            (None, KeyCode::Char('k')) if !message.is_empty() => {
+                follow_tail = false;
                 selected = selected.saturating_sub(1);
                 reveal_selection = true;
             }
 
-            (None, KeyCode::Down) => top_row += 1,
+            (None, KeyCode::Down) => {
+                follow_tail = false;
+                top_row += 1;
+            }
+            (None, KeyCode::Up) => {
+                follow_tail = false;
+                top_row = top_row.saturating_sub(1);
+            }
 
-            (None, KeyCode::Up) => top_row = top_row.saturating_sub(1),
-
-            (None, KeyCode::Enter) => {
+            (None, KeyCode::Enter) if !message.is_empty() && reply_index != Some(selected) => {
                 opened = Some(selected);
                 cursor = BodyCursor::default();
             }
