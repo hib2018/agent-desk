@@ -1,4 +1,4 @@
-use crate::fx::{FxSession, PermissionRequest, PromptEvent};
+use crate::fx::{FxSession, PermissionRequest, PromptEvent, ToolUpdate, terminal_text};
 use crate::{Message, Role};
 use crossterm::{cursor::SetCursorStyle, execute};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -6,10 +6,13 @@ use ratatui::style::{Modifier, Style, Color};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::text::{Line, Span, Text};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use std::io;
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::{ControlFlow, Range};
+use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn run_demo() -> io::Result<()> {
     run_screen(demo_messages(), None).map(|_| ())
@@ -17,17 +20,183 @@ pub fn run_demo() -> io::Result<()> {
 
 enum ChatEvent {
     Text(String),
+    Notice(String),
+    Tool(ToolUpdate),
     Permission(PermissionRequest, mpsc::Sender<Option<usize>>),
     Done(Result<(), String>),
+}
+
+const SKILL_WARNING: &str = "skill discovery warning: candidate ";
+const CONTEXT_NOTICE: &str = "[context] skill descriptions shortened: ";
+
+#[derive(Default)]
+struct ReplyFilter {
+    pending: String,
+    passthrough: bool,
+}
+
+impl ReplyFilter {
+    fn push(&mut self, text: &str, mut emit: impl FnMut(ChatEvent) -> io::Result<()>) -> io::Result<()> {
+        for piece in text.split_inclusive('\n') {
+            let ends_line = piece.ends_with('\n');
+            if self.passthrough {
+                emit(ChatEvent::Text(piece.to_owned()))?;
+            } else {
+                self.pending.push_str(piece);
+                let start = self.pending.trim_start_matches([' ', '\t']);
+                // 本文は診断の接頭辞と一致する可能性がなくなった時点で描画へ渡す。
+                let possible = [SKILL_WARNING, CONTEXT_NOTICE]
+                    .iter()
+                    .any(|prefix| prefix.starts_with(start) || start.starts_with(prefix));
+                if !possible || self.pending.len() > 64 * 1024 {
+                    emit(ChatEvent::Text(std::mem::take(&mut self.pending)))?;
+                    self.passthrough = true;
+                } else if ends_line {
+                    if let Some(event) = self.finish() {
+                        emit(event)?;
+                    }
+                }
+            }
+            if ends_line {
+                self.passthrough = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Option<ChatEvent> {
+        let line = std::mem::take(&mut self.pending);
+        if line.is_empty() {
+            return None;
+        }
+        let trimmed = line.trim_matches([' ', '\t', '\r', '\n']);
+        let skill_warning = trimmed.starts_with(SKILL_WARNING)
+            && trimmed.contains("was skipped because its linked skill directory could not be resolved to an authorized readable directory");
+        let context_notice = trimmed.strip_prefix(CONTEXT_NOTICE)
+            .and_then(|detail| detail.split_once("; source="))
+            .is_some_and(|(count, source)| count.parse::<usize>().is_ok() && !source.is_empty());
+        Some(if skill_warning || context_notice {
+            ChatEvent::Notice(terminal_text(trimmed))
+        } else {
+            ChatEvent::Text(line)
+        })
+    }
+}
+
+#[test]
+fn reply_filter_routes_only_known_diagnostics_across_chunks() {
+    let mut filter = ReplyFilter::default();
+    let mut reply = String::new();
+    let mut notices = Vec::new();
+    let mut collect = |event| {
+        match event {
+            ChatEvent::Text(text) => reply.push_str(&text),
+            ChatEvent::Notice(text) => notices.push(text),
+            _ => panic!("予期しないイベント"),
+        }
+        Ok(())
+    };
+    for part in [
+        " skill disco",
+        r#"very warning: candidate "terminal-browser" was skipped because its linked skill directory could not be resolved to an authorized readable directory"#,
+        "\n[context] ordinary reply\n本文",
+        "です。\n[context] skill descriptions shor",
+        "tened: 2; source=compiled default",
+    ] {
+        filter.push(part, &mut collect).unwrap();
+    }
+    collect(filter.finish().unwrap()).unwrap();
+    assert_eq!(reply, "[context] ordinary reply\n本文です。\n");
+    assert_eq!(notices.len(), 2);
+    assert!(notices[0].starts_with(SKILL_WARNING));
+    assert_eq!(notices[1], "[context] skill descriptions shortened: 2; source=compiled default");
 }
 
 struct ChatConnection {
     requests: mpsc::Sender<String>,
     events: mpsc::Receiver<ChatEvent>,
+    diagnostics: Diagnostics,
+}
+
+struct Diagnostics {
+    path: PathBuf,
+    reader: File,
+    start: u64,
+}
+
+impl Diagnostics {
+    fn open() -> io::Result<(Self, File)> {
+        let configured = std::env::var_os("AGENT_DESK_FX_LOG");
+        let path = configured.as_ref().map_or_else(
+            || {
+                let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+                std::env::temp_dir().join(format!("agent-desk-fx-{}-{stamp}.log", std::process::id()))
+            },
+            PathBuf::from,
+        );
+        let mut options = OpenOptions::new();
+        options.append(true).create(true).create_new(configured.is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let writer = options.open(&path)?;
+        let start = writer.metadata()?.len();
+        let reader = File::open(&path)?;
+        Ok((Self { path, reader, start }, writer))
+    }
+
+    fn recent(&mut self) -> io::Result<String> {
+        const LIMIT: u64 = 16 * 1024;
+        let end = self.reader.metadata()?.len();
+        let start = end.saturating_sub(LIMIT).max(self.start.min(end));
+        self.reader.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        self.reader.by_ref().take(end - start).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).lines().map(terminal_text).collect::<Vec<_>>().join("\n"))
+    }
+}
+
+fn record_tool(tools: &mut Vec<ToolUpdate>, update: ToolUpdate) {
+    if let Some(tool) = tools.iter_mut().find(|tool| tool.id == update.id) {
+        if update.title.is_some() {
+            tool.title = update.title;
+        }
+        if update.kind.is_some() {
+            tool.kind = update.kind;
+        }
+        if update.status.is_some() {
+            tool.status = update.status;
+        }
+    } else {
+        if tools.len() == 100 {
+            tools.remove(0);
+        }
+        tools.push(update);
+    }
+}
+
+#[test]
+fn tool_status_updates_one_row_without_erasing_title() {
+    let mut tools = Vec::new();
+    record_tool(&mut tools, ToolUpdate {
+        id: "one".into(), title: Some("ファイルを読む".into()),
+        kind: Some("read".into()), status: Some("in_progress".into()),
+    });
+    record_tool(&mut tools, ToolUpdate {
+        id: "one".into(), title: None, kind: None, status: Some("completed".into()),
+    });
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].title.as_deref(), Some("ファイルを読む"));
+    assert_eq!(tools[0].status.as_deref(), Some("completed"));
 }
 
 pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
-    let mut session = FxSession::connect()?;
+    let (diagnostics, log) = Diagnostics::open()?;
+    let mut session = FxSession::connect(Some(log)).map_err(|err| {
+        io::Error::other(format!("{err}（fx の診断ログ: {:?}）", diagnostics.path))
+    })?;
     let abort = session.abort_handle();
     let (requests, incoming) = mpsc::channel::<String>();
     let (outgoing, events) = mpsc::channel();
@@ -35,11 +204,13 @@ pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
     // ACP の応答待ちで画面操作を止めないよう、通信は別スレッドに任せる。
     let worker = std::thread::spawn(move || {
         for message in incoming {
+            let mut filter = ReplyFilter::default();
+            let emit = |event| outgoing.send(event).map_err(io::Error::other);
             let result = session.prompt(
                 &message,
-                |event| {
-                    let PromptEvent::Text(text) = event;
-                    outgoing.send(ChatEvent::Text(text.to_owned())).map_err(io::Error::other)
+                |event| match event {
+                    PromptEvent::Text(text) => filter.push(text, emit),
+                    PromptEvent::Tool(tool) => emit(ChatEvent::Tool(tool)),
                 },
                 |request| {
                     let (answer, response) = mpsc::channel();
@@ -49,6 +220,11 @@ pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(response.recv().unwrap_or(None))
                 },
             );
+            if let Some(event) = filter.finish() {
+                if emit(event).is_err() {
+                    break;
+                }
+            }
             let failed = result.is_err();
             if outgoing.send(ChatEvent::Done(result.map_err(|e| e.to_string()))).is_err() || failed {
                 break;
@@ -57,7 +233,7 @@ pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
         session
     });
 
-    let result = run_screen(Vec::new(), Some(ChatConnection { requests, events }));
+    let result = run_screen(Vec::new(), Some(ChatConnection { requests, events, diagnostics }));
     // 応答待ちで終了するときは、通信スレッドを待つ前に子プロセスを止める。
     let interrupted = !matches!(result, Ok(false));
     if interrupted {
@@ -480,8 +656,12 @@ fn composer_reserves_space_for_prompt_and_cursor() {
 fn screen_loop(
     terminal: &mut ratatui::DefaultTerminal,
     mut message: Vec<Message>,
-    chat: Option<ChatConnection>,
+    mut chat: Option<ChatConnection>,
 ) -> io::Result<bool> {
+    let mut activity_open = false;
+    let mut activity_top: usize = 0;
+    let mut tools = Vec::new();
+    let mut notices = VecDeque::new();
     let mut quit_keys = QuitKeys::default();
     let mut input = String::new();
     let mut composing = chat.is_some();
@@ -521,6 +701,13 @@ fn screen_loop(
                         message[index].text.push_str(&text);
                     }
                     Ok(ChatEvent::Text(_)) => {}
+                    Ok(ChatEvent::Tool(tool)) => record_tool(&mut tools, tool),
+                    Ok(ChatEvent::Notice(notice)) => {
+                        if notices.len() == 20 {
+                            notices.pop_front();
+                        }
+                        notices.push_back(notice);
+                    }
                     Ok(ChatEvent::Permission(request, answer)) => {
                         let ControlFlow::Continue(choice) = confirm_permission(terminal, &request, &mut quit_keys)? else {
                             return Ok(busy);
@@ -538,6 +725,14 @@ fn screen_loop(
             }
         }
 
+        let diagnostics = if activity_open {
+            chat.as_mut().map(|chat| {
+                let text = chat.diagnostics.recent().unwrap_or_else(|err| format!("診断ログを読めません: {err}"));
+                (chat.diagnostics.path.clone(), text)
+            })
+        } else {
+            None
+        };
         terminal.draw(|frame| {
             let [area, workspace] = Layout::horizontal([
                 Constraint::Percentage(50),
@@ -566,31 +761,74 @@ fn screen_loop(
                 area
             };
 
-            let (quote, saved_text) = match (&quote_preview, &comment) {
-                (Some(quote), _) => (Some(quote), None),
-                (None, Some(comment)) => (Some(&comment.quote), Some(comment.text.as_str())),
-                (None, None) => (None, None),
-            };
-
-            let quote_text = quote.and_then(|quote| {
-                let entry = message.iter().find(|entry| entry.id == quote.message_id)?;
-                entry.text.get(quote.byte_range.clone())
-            });
-
-            let panel_text = match (quote_text, draft.as_deref(), saved_text) {
-                (Some(quote), Some(text), _) => {
-                    format!("{quote}\n\nコメント入力\n> {text}▏")
+            if let Some((log, diagnostics)) = &diagnostics {
+                let block = Block::default().borders(Borders::LEFT).title(" アクティビティ ");
+                let inner = block.inner(workspace);
+                let mut content = String::new();
+                if !notices.is_empty() {
+                    content.push_str("fx の通知\n");
+                    for notice in notices.iter().rev() {
+                        content.push_str(notice);
+                        content.push('\n');
+                    }
+                    content.push('\n');
                 }
-                (Some(quote), None, Some(text)) => format!("{quote}\n\nコメント: {text}"),
-                (Some(quote), None, None) => format!("{quote}\n\nc: コメント記入"),
-                (None, _, _) => "v -> Enterで引用確定".to_owned(),
-            };
+                content.push_str("ツール操作\n");
+                for tool in tools.iter().rev() {
+                    let kind = match tool.kind.as_deref() {
+                        Some("execute") => "run",
+                        Some(kind) => kind,
+                        None => "tool",
+                    };
+                    let status = match tool.status.as_deref() {
+                        Some("pending") => "待機",
+                        Some("in_progress") => "実行中",
+                        Some("completed") => "完了",
+                        Some("failed") => "失敗",
+                        Some(status) => status,
+                        None => "状態不明",
+                    };
+                    let title = tool.title.as_deref().unwrap_or("操作名なし");
+                    content.push_str(&format!("[{kind}] {status} · {title}\n"));
+                }
+                if tools.is_empty() {
+                    content.push_str("ツール通知なし\n");
+                }
+                content.push_str(&format!("\nfx の診断ログ · 最新 16 KiB\n{log:?}\n"));
+                content.push_str(if diagnostics.is_empty() { "このセッションの診断なし" } else { diagnostics });
 
-            let preview = Paragraph::new(panel_text)
-                .block(Block::default().borders(Borders::LEFT).title("< QUOTE >"))
-                .wrap(Wrap { trim: false });
-            
-            frame.render_widget(preview, workspace);
+                let lines = wrap_lines(&content, usize::from(inner.width).max(1));
+                let height = usize::from(inner.height);
+                activity_top = activity_top.min(lines.len().saturating_sub(height));
+                let visible: Vec<_> = lines.into_iter().skip(activity_top).take(height).map(Line::raw).collect();
+                frame.render_widget(Paragraph::new(visible).block(block), workspace);
+            } else {
+                let (quote, saved_text) = match (&quote_preview, &comment) {
+                    (Some(quote), _) => (Some(quote), None),
+                    (None, Some(comment)) => (Some(&comment.quote), Some(comment.text.as_str())),
+                    (None, None) => (None, None),
+                };
+
+                let quote_text = quote.and_then(|quote| {
+                    let entry = message.iter().find(|entry| entry.id == quote.message_id)?;
+                    entry.text.get(quote.byte_range.clone())
+                });
+
+                let panel_text = match (quote_text, draft.as_deref(), saved_text) {
+                    (Some(quote), Some(text), _) => {
+                        format!("{quote}\n\nコメント入力\n> {text}▏")
+                    }
+                    (Some(quote), None, Some(text)) => format!("{quote}\n\nコメント: {text}"),
+                    (Some(quote), None, None) => format!("{quote}\n\nc: コメント記入"),
+                    (None, _, _) => "v -> Enterで引用確定".to_owned(),
+                };
+
+                let preview = Paragraph::new(panel_text)
+                    .block(Block::default().borders(Borders::LEFT).title("< QUOTE >"))
+                    .wrap(Wrap { trim: false });
+
+                frame.render_widget(preview, workspace);
+            }
 
             if viewport_width != area.width {
                 selection_anchor = None;
@@ -735,8 +973,11 @@ fn screen_loop(
             }
         })?;
         
-        if busy && !event::poll(Duration::from_millis(30))? {
-            continue;
+        if busy || activity_open {
+            let delay = if busy { 30 } else { 250 };
+            if !event::poll(Duration::from_millis(delay))? {
+                continue;
+            }
         }
         let Event::Key(key) = event::read()? else {
             continue;
@@ -750,6 +991,22 @@ fn screen_loop(
         }
         if key.kind == KeyEventKind::Release {
             continue;
+        }
+
+        match key.code {
+            KeyCode::F(3) if chat.is_some() && key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                activity_open = !activity_open;
+                continue;
+            }
+            KeyCode::PageUp if activity_open => {
+                activity_top = activity_top.saturating_sub(10);
+                continue;
+            }
+            KeyCode::PageDown if activity_open => {
+                activity_top = activity_top.saturating_add(10);
+                continue;
+            }
+            _ => {}
         }
 
         if let Some(text) = draft.as_mut() {

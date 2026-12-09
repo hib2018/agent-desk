@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
-    let mut session = fx::FxSession::connect()?;
+    let mut session = fx::FxSession::connect(None)?;
 
     let result = chat(&mut session);
     let closed = session.close();
@@ -59,7 +59,7 @@ fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
         session.prompt(
             message,
             |event| {
-                let fx::PromptEvent::Text(text) = event;
+                let fx::PromptEvent::Text(text) = event else { return Ok(()) };
                 if !received_text {
                     eprintln!("agent(fx) > ");
                     received_text = true;

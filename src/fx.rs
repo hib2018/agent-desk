@@ -6,6 +6,27 @@ use std::sync::{Arc, Mutex};
 
 pub enum PromptEvent<'a> {
     Text(&'a str),
+    Tool(ToolUpdate),
+}
+
+pub struct ToolUpdate {
+    pub id: String,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub status: Option<String>,
+}
+
+impl ToolUpdate {
+    fn parse(update: &Value) -> Option<Self> {
+        let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
+        let field = |key: &str| update[key].as_str().filter(|s| !s.is_empty()).map(terminal_text);
+        Some(Self {
+            id: id.to_owned(),
+            title: field("title"),
+            kind: field("kind"),
+            status: field("status"),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -67,7 +88,7 @@ impl PermissionRequest {
     }
 }
 
-fn terminal_text(text: &str) -> String {
+pub(crate) fn terminal_text(text: &str) -> String {
     let mut safe = String::new();
     for ch in text.chars() {
         if ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
@@ -109,16 +130,17 @@ pub struct FxSession {
 }
 
 impl FxSession {
-    pub fn connect() -> Result<Self, Box<dyn Error>> {
-        let fx_stderr = match std::env::var_os("AGENT_DESK_FX_LOG") {
-            Some(path) => Stdio::from(
+    pub fn connect(log: Option<std::fs::File>) -> Result<Self, Box<dyn Error>> {
+        let fx_stderr = match (log, std::env::var_os("AGENT_DESK_FX_LOG")) {
+            (Some(file), _) => Stdio::from(file),
+            (None, Some(path)) => Stdio::from(
                 std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(path)?,
             ),
 
-            None => Stdio::inherit(),
+            (None, None) => Stdio::inherit(),
         };
 
         let mut child = Command::new("fx")
@@ -321,13 +343,21 @@ fn send_prompt(
                 let params = &frame["params"];
                 let update = &params["update"];
 
-                if params["sessionId"].as_str() == Some(session_id)
-                    && update["sessionUpdate"].as_str() ==Some("agent_message_chunk")
-                    && update["content"]["type"].as_str() == Some("text")
-                {
-                    if let Some(text) =update["content"]["text"].as_str() {
-                        on_event(PromptEvent::Text(text))?;
+                if params["sessionId"].as_str() != Some(session_id) {
+                    continue;
+                }
+                match update["sessionUpdate"].as_str() {
+                    Some("agent_message_chunk") if update["content"]["type"] == "text" => {
+                        if let Some(text) = update["content"]["text"].as_str() {
+                            on_event(PromptEvent::Text(text))?;
+                        }
                     }
+                    Some("tool_call" | "tool_call_update") => {
+                        if let Some(tool) = ToolUpdate::parse(update) {
+                            on_event(PromptEvent::Tool(tool))?;
+                        }
+                    }
+                    _ => {}
                 }
             }
 
