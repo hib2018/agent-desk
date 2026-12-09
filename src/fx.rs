@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 use std::error::Error;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 pub enum PromptEvent<'a> {
     Text(&'a str),
@@ -100,7 +101,7 @@ fn permission_requires_a_valid_explicit_choice() {
 }
 
 pub struct FxSession {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     input: ChildStdin,
     reader: BufReader<ChildStdout>,
     session_id: String,
@@ -145,7 +146,7 @@ impl FxSession {
         };
 
         Ok(Self {
-            child,
+            child: Arc::new(Mutex::new(child)),
             input,
             reader,
             session_id,
@@ -175,12 +176,23 @@ impl FxSession {
         )
     }
 
+    pub fn abort_handle(&self) -> impl FnOnce() -> std::io::Result<()> + use<> {
+        let child = Arc::clone(&self.child);
+        move || {
+            let mut child = child.lock().map_err(|_| std::io::Error::other("fx のプロセスを操作できません"))?;
+            if child.try_wait()?.is_none() {
+                child.kill()?;
+            }
+            Ok(())
+        }
+    }
+
     pub fn close(self) -> Result<(), Box<dyn Error>> {
-        let Self { mut child, input, reader, .. } = self;
+        let Self { child, input, reader, .. } = self;
         drop(input);
         drop(reader);
 
-        let status = child.wait()?;
+        let status = child.lock().map_err(|_| "fx のプロセスを操作できません")?.wait()?;
         if !status.success() {
             return Err(format!("fxが異常終了: {status}").into());
         }
