@@ -597,6 +597,10 @@ impl BodyCursor {
 }
 
 fn wrap_glyphs(text: &str, width: usize) -> Vec<Vec<Range<usize>>> {
+    wrap_glyphs_by(text, width, |range| Span::raw(&text[range.clone()]).width())
+}
+
+fn wrap_glyphs_by(text: &str, width: usize, cells: impl Fn(&Range<usize>) -> usize) -> Vec<Vec<Range<usize>>> {
     let mut lines = Vec::new();
 
     for source in text.split('\n') {
@@ -606,15 +610,16 @@ fn wrap_glyphs(text: &str, width: usize) -> Vec<Vec<Range<usize>>> {
 
         for grapheme in span.styled_graphemes(Style::default()) {
             let symbol = grapheme.symbol;
-            let cells = Span::raw(symbol).width();
-            
-            if !line.is_empty() && used + cells > width {
+            let start = text.substr_range(symbol).unwrap().start;
+            let range = start..start + symbol.len();
+            let cells = cells(&range);
+
+            if !line.is_empty() && cells > 0 && used + cells > width {
                 lines.push(std::mem::take(&mut line));
                 used = 0;
             }
 
-            let start = text.substr_range(symbol).unwrap().start;
-            line.push(start..start + symbol.len());
+            line.push(range);
             used += cells;
         }
 
@@ -654,7 +659,7 @@ impl HistoryLayout {
         // 変更されていない発言は、入力やスクロールだけでは折り返し直さない。
         for entry in &messages[self.messages.len()..] {
             let start = self.rows.len();
-            let lines = quote_lines(entry, text_width(&entry.role, width), comments);
+            let lines = quote_lines(entry, text_width(&entry.role, width), comments, false);
             let block_width = lines.iter().map(Line::width).max().unwrap_or(0);
             for line in place_message(lines, &entry.role, width, block_width).lines {
                 let mut spans: Vec<Span<'static>> = Vec::new();
@@ -710,19 +715,21 @@ fn composer_paste_inserts_multiline_text_at_cursor() {
     assert_eq!(composer.cursor, "前x\ny    ".len());
 }
 
-fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment]) -> Vec<Line<'a>> {
+fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment], show_source: bool) -> Vec<Line<'a>> {
     let mut ranges: Vec<_> = comments.iter().enumerate()
         .filter(|(_, comment)| comment.quote.message_id == entry.id)
         .map(|(index, comment)| (index + 1, &comment.quote.byte_range, false))
         .collect();
     let highlight = Style::default().bg(QUOTE_BG);
-    let styles = match entry.role { Role::Agent => crate::markdown::styles(&entry.text), Role::User => Vec::new() };
+    let markup = match entry.role { Role::Agent => crate::markdown::markup(&entry.text), Role::User => crate::markdown::Markup::default() };
+    let symbol = |range: &Range<usize>| if show_source { &entry.text[range.clone()] } else { markup.symbol(&entry.text, range) };
     let mut lines = Vec::new();
 
-    for glyphs in wrap_glyphs(&entry.text, width) {
+    for glyphs in wrap_glyphs_by(&entry.text, width, |range| Span::raw(symbol(range)).width()) {
+        let empty_row = glyphs.is_empty();
         let mut labels = Vec::new();
-        let spans: Vec<_> = glyphs.into_iter().map(|glyph| {
-            let mut style = crate::markdown::style_at(&styles, glyph.start);
+        let spans: Vec<_> = glyphs.into_iter().filter_map(|glyph| {
+            let mut style = markup.style_at(glyph.start);
             for (number, range, seen) in &mut ranges {
                 if glyph.start < range.end && range.start < glyph.end {
                     style = style.patch(highlight);
@@ -732,7 +739,8 @@ fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment]) -> Ve
                     }
                 }
             }
-            Span::styled(&entry.text[glyph], style)
+            let text = symbol(&glyph);
+            (!text.is_empty()).then(|| Span::styled(text, style))
         }).collect();
 
         if !labels.is_empty() {
@@ -740,9 +748,22 @@ fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment]) -> Ve
             let label = labels.iter().map(|number| format!("#{number}")).collect::<Vec<_>>().join(" ");
             lines.extend(wrap_lines(&label, width).into_iter().map(Line::raw));
         }
-        lines.push(Line::from(spans));
+        if empty_row || !spans.is_empty() {
+            lines.push(Line::from(spans));
+        }
     }
     lines
+}
+
+#[test]
+fn markdown_history_hides_markers_but_details_keep_source() {
+    let text = "## 見出し\n- **太字** と [リンク](https://example.org)\n- [x] 完了\n> 引用\n```rust\nlet n = 42;\n```";
+    let entry = Message { id: 0, role: Role::Agent, text: text.into() };
+    let render = |source| quote_lines(&entry, 80, &[], source).iter().map(Line::to_string).collect::<Vec<_>>();
+    assert_eq!(render(false), ["見出し", "• 太字 と リンク", "☑ 完了", "│ 引用", "▸ rust", "let n = 42;"]);
+    assert_eq!(render(true), text.lines().collect::<Vec<_>>());
+    let narrow = quote_lines(&entry, 9, &[], false);
+    assert!(narrow.iter().all(|line| line.width() <= 9));
 }
 
 #[test]
@@ -753,7 +774,7 @@ fn markdown_quote_keeps_original_bytes_after_wrapping() {
         text: "選択".into(),
     }];
     for width in [4, 20] {
-        let lines = quote_lines(&entry, width, &comments);
+        let lines = quote_lines(&entry, width, &comments, false);
         let marked: String = lines.iter().flat_map(|line| &line.spans)
             .filter(|span| span.style.bg == Some(QUOTE_BG))
             .inspect(|span| assert!(span.style.add_modifier.contains(Modifier::BOLD)))
@@ -770,9 +791,9 @@ fn multiple_comment_labels_follow_quotes_when_rewrapped() {
         Comment { quote: Quote { message_id: 7, byte_range: 6..12 }, text: "次".into() },
         Comment { quote: Quote { message_id: 8, byte_range: 0..3 }, text: "別の発言".into() },
     ];
-    let wide = quote_lines(&entry, 8, &comments);
+    let wide = quote_lines(&entry, 8, &comments, false);
     assert_eq!(wide[0].spans[0].content, "#1 #2");
-    let narrow = quote_lines(&entry, 4, &comments);
+    let narrow = quote_lines(&entry, 4, &comments, false);
     assert_eq!(narrow[0].spans[0].content, "#1");
     assert_eq!(narrow[2].spans[0].content, "#2");
     for lines in [&wide, &narrow] {
@@ -1549,7 +1570,7 @@ fn screen_loop(
                 let anchor = selection_anchor.unwrap_or(current);
                 let range = anchor.min(current)..=anchor.max(current);
 
-                let lines = quote_lines(entry, text_width(&entry.role, area.width), &[]);
+                let lines = quote_lines(entry, text_width(&entry.role, area.width), &[], true);
                 let block_width = lines.iter().map(Line::width).max().unwrap_or(0);
                 let lines = lines.into_iter().enumerate().skip(first_row).take(visible_rows)
                     .map(|(row, mut line)| {
