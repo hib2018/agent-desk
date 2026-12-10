@@ -312,23 +312,35 @@ fn open_editor(
     line: u32,
     column: u32,
 ) -> io::Result<Option<String>> {
+    // ファイル名は Ex コマンドに埋め込まず、作業ツリーのモデル行も無効にする。
+    let mut command = std::process::Command::new("nvim");
+    command.args(["--cmd", "set nomodeline noexrc", "-c", &format!("call cursor({line}, {column})"), "--"]).arg(path);
+    let result = terminal_command(terminal, live, &mut command)?;
+    Ok(command_error("Neovim", result))
+}
+
+fn terminal_command(
+    terminal: &mut ratatui::DefaultTerminal,
+    live: bool,
+    command: &mut std::process::Command,
+) -> io::Result<io::Result<std::process::ExitStatus>> {
     execute!(io::stdout(), SetCursorStyle::DefaultUserShape, DisableMouseCapture, DisableBracketedPaste)?;
     ratatui::try_restore()?;
-    // ファイル名は Ex コマンドに埋め込まず、作業ツリーのモデル行も無効にする。
-    let result = std::process::Command::new("nvim")
-        .args(["--cmd", "set nomodeline noexrc", "-c", &format!("call cursor({line}, {column})"), "--"])
-        .arg(path)
-        .status();
+    let result = command.status();
     *terminal = ratatui::try_init()?;
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     if live {
         execute!(io::stdout(), SetCursorStyle::BlinkingBar)?;
     }
-    Ok(match result {
+    Ok(result)
+}
+
+fn command_error(label: &str, result: io::Result<std::process::ExitStatus>) -> Option<String> {
+    match result {
         Ok(status) if status.success() => None,
-        Ok(status) => Some(format!("Neovim: {status}")),
-        Err(err) => Some(format!("Neovim: {err}")),
-    })
+        Ok(status) => Some(format!("{label}: {status}")),
+        Err(err) => Some(format!("{label}: {err}")),
+    }
 }
 
 #[derive(Default)]
