@@ -1072,31 +1072,11 @@ fn composer_wraps_and_moves_by_display_row_and_grapheme() {
     assert_eq!(input.text, "あいx\n\nz\ny");
 }
 
-#[derive(Clone, Copy)]
-enum GitAction {
-    Commit,
-    Push,
-}
-
-impl GitAction {
-    fn command(self) -> (&'static str, std::process::Command) {
-        match self {
-            Self::Commit => ("fcom", std::process::Command::new("fcom")),
-            Self::Push => {
-                let mut command = std::process::Command::new("git");
-                command.arg("push");
-                ("git push", command)
-            }
-        }
-    }
-}
-
-#[test]
-fn git_commit_launcher_uses_fcom_without_arguments() {
-    let (label, command) = GitAction::Commit.command();
-    assert_eq!(label, "fcom");
-    assert_eq!(command.get_program(), "fcom");
-    assert_eq!(command.get_args().len(), 0);
+enum CommitState {
+    Planning,
+    Review(String),
+    Cancelling,
+    Applying,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1119,7 +1099,10 @@ fn screen_loop(
     let mut home_top: usize = 0;
     let mut extra_top = 0usize;
     let mut git_text = String::new();
-    let mut git_pending: Option<GitAction> = None;
+    let mut push_pending = false;
+    let mut commit_job: Option<crate::fcom::Job> = None;
+    let mut commit_state = CommitState::Planning;
+    let mut commit_enter_at: Option<Instant> = None;
     let mut git_result = None;
     let mut editor_error = None;
     let mut current_session = chat.as_ref().map(|chat| chat.initial_session.clone()).unwrap_or_default();
@@ -1270,6 +1253,28 @@ fn screen_loop(
             }
         }
 
+        if let Some(job) = &commit_job {
+            let result = match job.events.try_recv() {
+                Ok(crate::fcom::Event::Plan(text)) => {
+                    if matches!(commit_state, CommitState::Planning) {
+                        commit_state = CommitState::Review(text);
+                        extra_top = 0;
+                    }
+                    None
+                }
+                Ok(crate::fcom::Event::Done(result)) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(io::Error::other("fcom の接続が切れました"))),
+            };
+            if let Some(result) = result {
+                git_result = Some(result.map(str::to_owned).unwrap_or_else(|err| format!("fcom: {err}")));
+                git_text = workspace::git_status().unwrap_or_else(|err| format!("Git: {err}"));
+                commit_job = None;
+                extra_top = 0;
+            }
+        }
+        let mut commit_plan_visible = false;
+
         let diagnostics = if workspace_view == Workspace::Activity {
             chat.as_mut().map(|chat| {
                 let text = chat.diagnostics.recent().unwrap_or_else(|err| format!("診断ログを読めません: {err}"));
@@ -1372,9 +1377,15 @@ fn screen_loop(
                         ("agent-diff（発言選択: j/k）", text.to_owned())
                     }
                     None => {
-                        let text = if let Some(action) = git_pending {
-                            let (name, _) = action.command();
-                            format!("{name} を実行しますか？\nEnter: 実行 / Esc: 取消\n\n{git_text}")
+                        let text = if commit_job.is_some() {
+                            match &commit_state {
+                                CommitState::Planning => "コミット計画を生成中…（Esc: 取消）".to_owned(),
+                                CommitState::Review(text) => text.clone(),
+                                CommitState::Cancelling => "取消を処理中…（コミットは実行しません）".to_owned(),
+                                CommitState::Applying => "承認した計画を実行中…".to_owned(),
+                            }
+                        } else if push_pending {
+                            format!("git push を実行しますか？\nEnter: 実行 / Esc: 取消\n\n{git_text}")
                         } else if let Some(result) = &git_result {
                             format!("{result}\n\n{git_text}")
                         } else {
@@ -1383,9 +1394,12 @@ fn screen_loop(
                         ("Git（m: fcom / u: push）", text)
                     },
                 };
+                let reviewing_commit = commit_job.is_some() && matches!(commit_state, CommitState::Review(_));
                 let block = workspace_panel(title);
+                let block = if reviewing_commit { block.title_bottom(" Enter: 承認 / Esc: 取消 ") } else { block };
                 let inner = block.inner(workspace);
                 let height = usize::from(inner.height);
+                commit_plan_visible = reviewing_commit && height > 0 && inner.width > 0;
                 let lines: Vec<_> = panel_lines(&text, usize::from(inner.width).max(1)).collect();
                 extra_top = extra_top.min(lines.len().saturating_sub(height));
                 let visible: Vec<_> = lines.into_iter().skip(extra_top).take(height).collect();
@@ -1591,7 +1605,7 @@ fn screen_loop(
             frame.render_widget(list, area);
         })?;
         
-        let timeout = if busy {
+        let timeout = if busy || commit_job.is_some() {
             Some(Duration::from_millis(30))
         } else if matches!(workspace_view, Workspace::Activity | Workspace::Note) {
             Some(Duration::from_millis(250))
@@ -1678,7 +1692,7 @@ fn screen_loop(
         };
 
         if let Some(quit) = quit_keys.handle(key, Instant::now()) {
-            if quit {
+            if quit && !(commit_job.is_some() && matches!(commit_state, CommitState::Applying)) {
                 return Ok(busy);
             }
             continue;
@@ -1751,19 +1765,40 @@ fn screen_loop(
             continue;
         }
 
-        if let Some(action) = git_pending {
+        if let Some(job) = &mut commit_job {
             match key.code {
-                KeyCode::Esc => git_pending = None,
+                KeyCode::Esc if !matches!(commit_state, CommitState::Applying) => {
+                    job.approval.take();
+                    commit_state = CommitState::Cancelling;
+                    extra_top = 0;
+                }
+                KeyCode::Enter => {
+                    let now = Instant::now();
+                    let repeated = commit_enter_at.replace(now).is_some_and(|last| now.duration_since(last) < Duration::from_millis(200));
+                    if !repeated && commit_plan_visible && key.kind == KeyEventKind::Press && key.modifiers.is_empty()
+                        && let Some(approval) = job.approval.take()
+                        && approval.send(()).is_ok()
+                    {
+                        commit_state = CommitState::Applying;
+                        extra_top = 0;
+                    }
+                }
+                KeyCode::PageUp => extra_top = extra_top.saturating_sub(10),
+                KeyCode::PageDown => extra_top = extra_top.saturating_add(10),
+                _ => {}
+            }
+            continue;
+        }
+
+        if push_pending {
+            match key.code {
+                KeyCode::Esc => push_pending = false,
                 KeyCode::Enter if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
-                    git_pending = None;
-                    let (label, mut command) = action.command();
+                    push_pending = false;
+                    let mut command = std::process::Command::new("git");
+                    command.arg("push");
                     let result = terminal_command(terminal, chat.is_some(), &mut command)?;
-                    git_result = Some(match result {
-                        Err(err) if matches!(action, GitAction::Commit) && err.kind() == io::ErrorKind::NotFound => {
-                            "fcom が PATH に見つかりません。".to_owned()
-                        }
-                        result => command_error(label, result).unwrap_or_else(|| format!("{label}: 完了")),
-                    });
+                    git_result = Some(command_error("git push", result).unwrap_or_else(|| "git push: 完了".into()));
                     git_text = workspace::git_status().unwrap_or_else(|err| format!("Git: {err}"));
                     extra_top = 0;
                 }
@@ -1774,8 +1809,23 @@ fn screen_loop(
 
         let shortcut = !composing && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         match key.code {
-            KeyCode::Char('m' | 'u') if shortcut && !busy && workspace_view == Workspace::Git => {
-                git_pending = Some(if key.code == KeyCode::Char('m') { GitAction::Commit } else { GitAction::Push });
+            KeyCode::Char('m') if shortcut && !busy && workspace_view == Workspace::Git => {
+                match crate::fcom::Job::start() {
+                    Ok(job) => {
+                        commit_job = Some(job);
+                        commit_state = CommitState::Planning;
+                        commit_enter_at = None;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        git_result = Some("fcom が PATH に見つかりません。".into());
+                    }
+                    Err(err) => git_result = Some(format!("fcom: {err}")),
+                }
+                extra_top = 0;
+                continue;
+            }
+            KeyCode::Char('u') if shortcut && !busy && workspace_view == Workspace::Git => {
+                push_pending = true;
                 extra_top = 0;
                 continue;
             }

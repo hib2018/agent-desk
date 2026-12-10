@@ -1,3 +1,4 @@
+mod fcom;
 mod fx;
 mod markdown;
 mod tui;
