@@ -1,12 +1,13 @@
+use crate::workspace::{self, NOTE_PATH};
 use crate::fx::{FxSession, HistoryMessage, PermissionRequest, PromptEvent, SessionInfo, ToolUpdate, terminal_text};
 use crate::{Message, Role};
 use crossterm::{cursor::SetCursorStyle, execute};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::style::{Modifier, Style, Color};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use ratatui::text::{Line, Span, Text};
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::{ControlFlow, Range};
@@ -288,6 +289,7 @@ fn run_screen(messages: Vec<Message>, chat: Option<ChatConnection>) -> io::Resul
     let mut terminal = ratatui::try_init()?;
     let live = chat.is_some();
     let result = (|| {
+        execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
         if live {
             execute!(io::stdout(), SetCursorStyle::BlinkingBar)?;
         }
@@ -298,8 +300,35 @@ fn run_screen(messages: Vec<Message>, chat: Option<ChatConnection>) -> io::Resul
     } else {
         Ok(())
     };
+    let input_reset = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
     let restored = ratatui::try_restore();
-    result.and_then(|busy| cursor_reset.and(restored).map(|()| busy))
+    result.and_then(|busy| cursor_reset.and(input_reset).and(restored).map(|()| busy))
+}
+
+fn open_editor(
+    terminal: &mut ratatui::DefaultTerminal,
+    live: bool,
+    path: &std::path::Path,
+    line: u32,
+    column: u32,
+) -> io::Result<Option<String>> {
+    execute!(io::stdout(), SetCursorStyle::DefaultUserShape, DisableMouseCapture, DisableBracketedPaste)?;
+    ratatui::try_restore()?;
+    // ファイル名は Ex コマンドに埋め込まず、作業ツリーのモデル行も無効にする。
+    let result = std::process::Command::new("nvim")
+        .args(["--cmd", "set nomodeline noexrc", "-c", &format!("call cursor({line}, {column})"), "--"])
+        .arg(path)
+        .status();
+    *terminal = ratatui::try_init()?;
+    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    if live {
+        execute!(io::stdout(), SetCursorStyle::BlinkingBar)?;
+    }
+    Ok(match result {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(format!("Neovim: {status}")),
+        Err(err) => Some(format!("Neovim: {err}")),
+    })
 }
 
 #[derive(Default)]
@@ -586,21 +615,101 @@ fn wrap_lines(text: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
+#[derive(Default)]
+struct HistoryLayout {
+    width: u16,
+    rows: Vec<Line<'static>>,
+    messages: Vec<Range<usize>>,
+}
+
+impl HistoryLayout {
+    fn invalidate_from(&mut self, index: usize) {
+        if let Some(range) = self.messages.get(index) {
+            self.rows.truncate(range.start);
+            self.messages.truncate(index);
+        }
+    }
+
+    fn update(&mut self, messages: &[Message], width: u16, comments: &[Comment]) {
+        if self.width != width {
+            self.invalidate_from(0);
+            self.width = width;
+        }
+        // 変更されていない発言は、入力やスクロールだけでは折り返し直さない。
+        for entry in &messages[self.messages.len()..] {
+            let start = self.rows.len();
+            let lines = quote_lines(entry, text_width(&entry.role, width), comments);
+            let block_width = lines.iter().map(Line::width).max().unwrap_or(0);
+            for line in place_message(lines, &entry.role, width, block_width).lines {
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                for span in line.spans {
+                    if let Some(last) = spans.last_mut().filter(|last| last.style == span.style) {
+                        last.content.to_mut().push_str(&span.content);
+                    } else {
+                        spans.push(Span::styled(span.content.into_owned(), span.style));
+                    }
+                }
+                self.rows.push(Line::from(spans));
+            }
+            self.messages.push(start..self.rows.len());
+            self.rows.push(Line::raw(""));
+        }
+    }
+
+    fn rows(&self) -> &[Line<'static>] {
+        &self.rows[..self.rows.len().saturating_sub(1)]
+    }
+}
+
+#[test]
+fn history_layout_reuses_rows_and_rebuilds_after_changes() {
+    let mut messages = vec![
+        Message { id: 0, role: Role::Agent, text: "**first**".into() },
+        Message { id: 1, role: Role::Agent, text: "last".into() },
+    ];
+    let mut layout = HistoryLayout::default();
+    layout.update(&messages, 20, &[]);
+    let first_span = layout.rows()[0].spans[1].content.as_ptr();
+    layout.update(&messages, 20, &[]);
+    assert_eq!(layout.rows()[0].spans[1].content.as_ptr(), first_span);
+    assert_eq!(layout.messages, [0..1, 2..3]);
+    messages[1].text.push_str("\nmore");
+    layout.invalidate_from(1);
+    layout.update(&messages, 20, &[]);
+    assert_eq!(layout.rows()[0].spans[1].content.as_ptr(), first_span);
+    assert_eq!(layout.rows()[3].to_string(), "│ more");
+    let comments = [Comment { quote: Quote { message_id: 0, byte_range: 2..7 }, text: "確認".into() }];
+    layout.invalidate_from(0);
+    layout.update(&messages, 20, &comments);
+    assert_eq!(layout.rows()[0].to_string(), "│ #1");
+    layout.update(&messages, 3, &comments);
+    assert!(layout.messages[0].len() > 2);
+}
+
+#[test]
+fn composer_paste_inserts_multiline_text_at_cursor() {
+    let mut composer = Composer { text: "前後".into(), cursor: "前".len(), ..Composer::default() };
+    composer.paste("x\r\ny\t\u{1b}");
+    assert_eq!(composer.text, "前x\ny    後");
+    assert_eq!(composer.cursor, "前x\ny    ".len());
+}
+
 fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment]) -> Vec<Line<'a>> {
     let mut ranges: Vec<_> = comments.iter().enumerate()
         .filter(|(_, comment)| comment.quote.message_id == entry.id)
         .map(|(index, comment)| (index + 1, &comment.quote.byte_range, false))
         .collect();
     let highlight = Style::default().bg(QUOTE_BG);
+    let styles = match entry.role { Role::Agent => crate::markdown::styles(&entry.text), Role::User => Vec::new() };
     let mut lines = Vec::new();
 
     for glyphs in wrap_glyphs(&entry.text, width) {
         let mut labels = Vec::new();
         let spans: Vec<_> = glyphs.into_iter().map(|glyph| {
-            let mut style = Style::default();
+            let mut style = crate::markdown::style_at(&styles, glyph.start);
             for (number, range, seen) in &mut ranges {
                 if glyph.start < range.end && range.start < glyph.end {
-                    style = highlight;
+                    style = style.patch(highlight);
                     if !*seen {
                         labels.push(*number);
                         *seen = true;
@@ -618,6 +727,23 @@ fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment]) -> Ve
         lines.push(Line::from(spans));
     }
     lines
+}
+
+#[test]
+fn markdown_quote_keeps_original_bytes_after_wrapping() {
+    let entry = Message { id: 1, role: Role::Agent, text: "**太字** `x`".into() };
+    let comments = [Comment {
+        quote: Quote { message_id: 1, byte_range: 2..8 },
+        text: "選択".into(),
+    }];
+    for width in [4, 20] {
+        let lines = quote_lines(&entry, width, &comments);
+        let marked: String = lines.iter().flat_map(|line| &line.spans)
+            .filter(|span| span.style.bg == Some(QUOTE_BG))
+            .inspect(|span| assert!(span.style.add_modifier.contains(Modifier::BOLD)))
+            .map(|span| span.content.as_ref()).collect();
+        assert_eq!(marked, "太字");
+    }
 }
 
 #[test]
@@ -771,7 +897,7 @@ fn demo_messages() -> Vec<Message> {
             role: Role::Agent,
             text: r#"### Rust の例
 
-次のコードは、発言を順番に表示します。
+次のコードは、**発言**を `println!` で順番に表示します。
 
 ```rust
 let messages = ["こんにちは", "また明日"];
@@ -851,6 +977,14 @@ impl Composer {
         let (at, column) = rows[row].stops[stop];
         self.cursor = at;
         (row, column)
+    }
+
+    fn paste(&mut self, text: &str) {
+        let text: String = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ")
+            .chars().filter(|ch| *ch == '\n' || !ch.is_control()).collect();
+        self.text.insert_str(self.cursor, &text);
+        self.cursor += text.len();
+        self.preferred_column = None;
     }
 
     fn edit(&mut self, key: KeyEvent, width: u16) {
@@ -933,6 +1067,9 @@ enum Workspace {
     Comments,
     Activity,
     Sessions,
+    Note,
+    Git,
+    AgentDiff,
 }
 
 fn screen_loop(
@@ -942,6 +1079,9 @@ fn screen_loop(
 ) -> io::Result<bool> {
     let mut workspace_view = Workspace::Home;
     let mut home_top: usize = 0;
+    let mut extra_top = 0usize;
+    let mut git_text = String::new();
+    let mut editor_error = None;
     let mut current_session = chat.as_ref().map(|chat| chat.initial_session.clone()).unwrap_or_default();
     let mut sessions = Vec::<SessionInfo>::new();
     let mut session_index: usize = 0;
@@ -957,6 +1097,9 @@ fn screen_loop(
     let mut busy = false;
     let mut reply_index = None;
     let mut turn_started: Option<Instant> = None;
+    let mut turn_message = 0;
+    let mut pending_diffs: BTreeMap<String, (bool, String)> = BTreeMap::new();
+    let mut turn_diffs: BTreeMap<usize, String> = BTreeMap::new();
     let mut follow_tail = true;
     let mut selected = 0;
     let mut top_row = 0;
@@ -976,6 +1119,11 @@ fn screen_loop(
     let mut draft: Option<String> = None;
 
     let mut viewport_width = 0;
+    let mut history_layout = HistoryLayout::default();
+    let mut history_area = Rect::default();
+    let mut right_area = Rect::default();
+    let mut detail_top: Option<usize> = None;
+    let mut pending_event = None;
 
     loop {
         if let Some(chat) = &chat {
@@ -991,9 +1139,27 @@ fn screen_loop(
                             id
                         });
                         message[index].text.push_str(&text);
+                        history_layout.invalidate_from(index);
                     }
                     Ok(ChatEvent::Text(_)) => {}
-                    Ok(ChatEvent::Tool(tool)) => record_tool(&mut tools, tool),
+                    Ok(ChatEvent::Tool(mut tool)) => {
+                        let id = tool.id.clone();
+                        let diffs = tool.diffs.take();
+                        record_tool(&mut tools, tool);
+                        let completed = tools.iter().find(|tool| tool.id == id)
+                            .is_some_and(|tool| tool.status.as_deref() == Some("completed"));
+                        if let Some(diffs) = diffs {
+                            if diffs.is_empty() {
+                                pending_diffs.remove(&id);
+                            } else if pending_diffs.len() < 20 || pending_diffs.contains_key(&id) {
+                                let mut text = diffs.iter().take(8).map(workspace::diff_excerpt).collect::<Vec<_>>().join("\n");
+                                if diffs.len() > 8 { text.push_str("\n… 残りのファイルは省略\n"); }
+                                pending_diffs.insert(id, (completed, text));
+                            }
+                        } else if let Some((status, _)) = pending_diffs.get_mut(&id) {
+                            *status = completed;
+                        }
+                    }
                     Ok(ChatEvent::Notice(notice)) => {
                         if notices.len() == 20 {
                             notices.pop_front();
@@ -1033,8 +1199,12 @@ fn screen_loop(
                                 selection_anchor = None;
                                 quote_preview = None;
                                 comments.clear();
+                                history_layout.invalidate_from(0);
+                                detail_top = None;
                                 comments_top = 0;
                                 tools.clear();
+                                pending_diffs.clear();
+                                turn_diffs.clear();
                                 draft = None;
                                 input = Composer::default();
                                 composing = true;
@@ -1046,6 +1216,11 @@ fn screen_loop(
                     Ok(ChatEvent::Done(result)) => {
                         busy = false;
                         turn_started = None;
+                        let diff = std::mem::take(&mut pending_diffs).into_values()
+                            .filter_map(|(completed, text)| completed.then_some(text))
+                            .collect::<Vec<_>>().join("\n");
+                        turn_diffs.insert(turn_message, diff);
+                        if turn_diffs.len() > 10 { turn_diffs.pop_first(); }
                         reply_index = None;
                         result.map_err(io::Error::other)?;
                     }
@@ -1063,6 +1238,7 @@ fn screen_loop(
         } else {
             None
         };
+        let note = (workspace_view == Workspace::Note).then(workspace::read_note);
         terminal.draw(|frame| {
             let [area, workspace] = Layout::horizontal([
                 Constraint::Percentage(60),
@@ -1108,7 +1284,7 @@ fn screen_loop(
             };
 
             let workspace = if send_preview.is_none() {
-                let keys = if chat.is_some() { "ホーム/コメント（F2） ログ（F3） セッション（F5）" } else { "ホーム/コメント（F2）" };
+                let keys = if chat.is_some() { "ホーム/コメント（F2） ログ（F3） セッション（F5）\nNote（F6） Git（F7） 差分（F8）" } else { "ホーム/コメント（F2）\nNote（F6） Git（F7）" };
                 let lines: Vec<_> = panel_lines(keys, usize::from(workspace.width).max(1)).collect();
                 let [bar, body] = Layout::vertical([
                     Constraint::Length(lines.len() as u16), Constraint::Min(0),
@@ -1119,6 +1295,8 @@ fn screen_loop(
                 workspace
             };
 
+            history_area = area;
+            right_area = workspace;
             if workspace_view == Workspace::Home {
                 let block = workspace_panel("ホーム");
                 let inner = block.inner(workspace);
@@ -1132,10 +1310,35 @@ fn screen_loop(
                     append_section(&mut lines, width, "作業スペース", "ログ（F3） / 一括送信（F4）\nセッション（F5）");
                 }
                 append_section(&mut lines, width, "共通", "スクロール（PgUp/PgDn）\n終了（Ctrl+C ×2）");
-                append_section(&mut lines, width, "予定", "分岐 / Note / agent-diff\nprop-review / Git");
+                append_section(&mut lines, width, "作業ツール", "Note（F6） / Git（F7）\n差分（F8） / コードを開く（g）");
+                append_section(&mut lines, width, "予定", "分岐 / prop-review");
                 let height = usize::from(inner.height);
                 home_top = home_top.min(lines.len().saturating_sub(height));
                 let visible: Vec<_> = lines.into_iter().skip(home_top).take(height).collect();
+                frame.render_widget(Paragraph::new(visible).block(block), workspace);
+            } else if matches!(workspace_view, Workspace::Note | Workspace::Git | Workspace::AgentDiff) {
+                let (title, text) = match &note {
+                    Some(Ok(note)) if note.is_empty() => ("Note（F9: 編集）", format!("{NOTE_PATH}\n\nまだメモはありません。")),
+                    Some(Ok(note)) => ("Note（F9: 編集）", note.clone()),
+                    Some(Err(err)) => ("Note（F9: 編集）", format!("{NOTE_PATH}: {err}")),
+                    None if workspace_view == Workspace::AgentDiff => {
+                        let selected_turn = message.get(..=selected).and_then(|items| items.iter().rev().find(|entry| matches!(entry.role, Role::User)));
+                        let text = selected_turn.and_then(|entry| turn_diffs.get(&entry.id)).map(String::as_str);
+                        let text = match text {
+                            Some("") => "このターンで完了したツールから差分通知はありません。",
+                            Some(diff) => diff,
+                            None => "このターンの差分は保持されていません。",
+                        };
+                        ("agent-diff（発言選択: j/k）", text.to_owned())
+                    }
+                    None => ("Git（F7: 更新）", git_text.clone()),
+                };
+                let block = workspace_panel(title);
+                let inner = block.inner(workspace);
+                let height = usize::from(inner.height);
+                let lines: Vec<_> = panel_lines(&text, usize::from(inner.width).max(1)).collect();
+                extra_top = extra_top.min(lines.len().saturating_sub(height));
+                let visible: Vec<_> = lines.into_iter().skip(extra_top).take(height).collect();
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
             } else if workspace_view == Workspace::Sessions {
                 let status = if busy {
@@ -1246,10 +1449,14 @@ fn screen_loop(
 
             if viewport_width != area.width {
                 selection_anchor = None;
+                detail_top = None;
             }
             viewport_width = area.width;
             
-            let title = chat_title(turn_started.map(|started| started.elapsed()), opened.is_some());
+            let title = editor_error.as_ref().map_or_else(
+                || chat_title(turn_started.map(|started| started.elapsed()), opened.is_some()),
+                |err: &String| Line::raw(terminal_text(err)),
+            );
             if let Some(index) = opened {
                 let entry = &message[index];
                 
@@ -1257,51 +1464,36 @@ fn screen_loop(
                 cursor.clamp(&wrapped);
 
                 let visible_rows = usize::from(area.height.saturating_sub(1));
-                let first_row = cursor.row.saturating_sub(visible_rows.saturating_sub(1));
+                let max_top = wrapped.len().saturating_sub(visible_rows);
+                let first_row = if let Some(top) = &mut detail_top {
+                    *top = (*top).min(max_top);
+                    *top
+                } else {
+                    cursor.row.saturating_sub(visible_rows.saturating_sub(1))
+                };
                 let highlight = Style::default().add_modifier(Modifier::REVERSED);
 
                 let current = (cursor.row, cursor.col);
                 let anchor = selection_anchor.unwrap_or(current);
                 let range = anchor.min(current)..=anchor.max(current);
 
-                let lines: Vec<_> = wrapped
-                    .iter()
-                    .enumerate()
-                    .skip(first_row)
-                    .take(visible_rows)
-                    .map(|(row, text)| {
-                        if composing || row < range.start().0 || row > range.end().0 {
-                            return Line::raw(text.as_str());
-                        } 
-
-                        if text.is_empty() {
-                            return Line::from(Span::styled(".", highlight));
-                        }
-
-                        let spans: Vec<_> = Span::raw(text.as_str())
-                            .styled_graphemes(Style::default())
-                            .enumerate()
-                            .map(|(col, grapheme)| {
-                                let symbol = grapheme.symbol.to_owned();
+                let lines = quote_lines(entry, text_width(&entry.role, area.width), &[]);
+                let block_width = lines.iter().map(Line::width).max().unwrap_or(0);
+                let lines = lines.into_iter().enumerate().skip(first_row).take(visible_rows)
+                    .map(|(row, mut line)| {
+                        if !composing && (range.start().0..=range.end().0).contains(&row) {
+                            if line.spans.is_empty() {
+                                line.spans.push(Span::styled(".", highlight));
+                            }
+                            for (col, span) in line.spans.iter_mut().enumerate() {
                                 if range.contains(&(row, col)) {
-                                    Span::styled(symbol, highlight)
-                                } else {
-                                    Span::raw(symbol)
+                                    span.style = span.style.patch(highlight);
                                 }
-                            })
-                            .collect();
+                            }
+                        }
+                        line
+                    }).collect();
 
-                        Line::from(spans)
-                    })
-                    .collect();
-
-                let block_width = wrapped
-                    .iter()
-                    .map(|line| Span::raw(line.as_str()).width())
-                    .max()
-                    .unwrap_or(0)
-                    .max(1);
-                
                 let body = Paragraph::new(place_message(lines, &entry.role, area.width, block_width))
                     .block(pane_header(title));
                 
@@ -1310,26 +1502,10 @@ fn screen_loop(
             }
             
             let height = usize::from(area.height.saturating_sub(1));
-            let mut rows = Vec::new();
-            let mut selected_start = 0;
-            let mut selected_end = 0;
-
-            for (index, entry) in message.iter().enumerate() {
-                let before = rows.len();
-                
-                let lines = quote_lines(entry, text_width(&entry.role, area.width), &comments);
-                let block_width = lines.iter().map(Line::width).max().unwrap_or(0).max(1);
-                rows.extend(place_message(lines, &entry.role, area.width, block_width).lines);
-
-                if index == selected {
-                    selected_start = before;
-                    selected_end = rows.len();
-                }
-
-                if index + 1 < message.len() {
-                    rows.push(Line::raw(""));
-                }
-            }
+            history_layout.update(&message, area.width, &comments);
+            let rows = history_layout.rows();
+            let selection = history_layout.messages.get(selected).cloned().unwrap_or(0..0);
+            let (selected_start, selected_end) = (selection.start, selection.end);
 
             if reveal_selection && height > 0 {
                 let end = selected_end.min(selected_start + height);
@@ -1343,7 +1519,7 @@ fn screen_loop(
             } else {
                 top_row.min(last_top)
             };
-            let visible: Vec<_> = rows.into_iter().skip(top_row).take(height).collect();
+            let visible = rows[top_row..rows.len().min(top_row + height)].to_vec();
 
             let list = Paragraph::new(visible).block(pane_header(title));
             let start = selected_start.max(top_row);
@@ -1365,16 +1541,92 @@ fn screen_loop(
             frame.render_widget(list, area);
         })?;
         
-        if busy || workspace_view == Workspace::Activity {
-            let delay = if busy { 30 } else { 250 };
-            if !event::poll(Duration::from_millis(delay))? {
+        let timeout = if busy {
+            Some(Duration::from_millis(30))
+        } else if matches!(workspace_view, Workspace::Activity | Workspace::Note) {
+            Some(Duration::from_millis(250))
+        } else {
+            None
+        };
+        let deadline = timeout.map(|delay| Instant::now() + delay);
+        let next = loop {
+            if let Some(next) = pending_event.take() { break Some(next); }
+            if let Some(deadline) = deadline {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break None; };
+                if !event::poll(remaining)? { break None; }
+            }
+            let next = event::read()?;
+            if !matches!(&next, Event::Mouse(mouse) if !matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)) {
+                break Some(next);
+            }
+        };
+        let key = match next {
+            Some(Event::Key(key)) => key,
+            Some(Event::Paste(text)) if draft.is_some() => {
+                if let Some(draft) = &mut draft {
+                    draft.extend(text.chars().map(|ch| if matches!(ch, '\n' | '\t') { ' ' } else { ch })
+                        .filter(|ch| !ch.is_control()));
+                }
                 continue;
             }
-        }
-        let Event::Key(key) = event::read()? else {
-            continue;
+            Some(Event::Paste(text)) if composing && send_preview.is_none() && draft.is_none()
+                && workspace_view != Workspace::Sessions =>
+            {
+                input.paste(&text);
+                continue;
+            }
+            Some(Event::Mouse(mouse)) => {
+                let pane = |mouse: crossterm::event::MouseEvent| {
+                    let point = (mouse.column, mouse.row).into();
+                    if history_area.contains(point) { 1 } else if right_area.contains(point) { 2 } else { 0 }
+                };
+                let target = pane(mouse);
+                let mut count = 1usize;
+                // 同じ方向の連続イベントをまとめ、途中のキーや別ペインの操作は順番を保つ。
+                for _ in 0..31 {
+                    if !event::poll(Duration::ZERO)? { break; }
+                    match event::read()? {
+                        Event::Mouse(next) if next.kind == mouse.kind && pane(next) == target => count += 1,
+                        Event::Mouse(next) if !matches!(next.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) => {},
+                        next => { pending_event = Some(next); break; }
+                    }
+                }
+                let scroll = |offset: &mut usize, step: usize| {
+                    *offset = if mouse.kind == MouseEventKind::ScrollUp {
+                        offset.saturating_sub(step)
+                    } else {
+                        offset.saturating_add(step)
+                    };
+                };
+                if target == 1 && send_preview.is_none() && workspace_view != Workspace::Sessions {
+                    if opened.is_some() {
+                        let top = detail_top.get_or_insert_with(|| cursor.row.saturating_sub(usize::from(history_area.height.saturating_sub(2))));
+                        scroll(top, 3 * count);
+                    } else {
+                        follow_tail = false;
+                        scroll(&mut top_row, 3 * count);
+                    }
+                } else if target == 2 {
+                    let offset = match workspace_view {
+                        Workspace::Home => &mut home_top,
+                        Workspace::Activity => &mut activity_top,
+                        Workspace::Comments => &mut comments_top,
+                        Workspace::Sessions if !busy => {
+                            scroll(&mut session_index, count);
+                            session_index = session_index.min(sessions.len());
+                            confirm_switch = false;
+                            continue;
+                        }
+                        Workspace::Sessions => continue,
+                        Workspace::Note | Workspace::Git | Workspace::AgentDiff => &mut extra_top,
+                    };
+                    scroll(offset, 3 * count);
+                }
+                continue;
+            }
+            _ => continue,
         };
-        
+
         if let Some(quit) = quit_keys.handle(key, Instant::now()) {
             if quit {
                 return Ok(busy);
@@ -1384,6 +1636,8 @@ fn screen_loop(
         if key.kind == KeyEventKind::Release {
             continue;
         }
+
+        editor_error = None;
 
         if send_preview.is_some() {
             match key.code {
@@ -1399,6 +1653,7 @@ fn screen_loop(
                         selection_anchor = None;
                         follow_tail = true;
                         turn_started = Some(Instant::now());
+                        turn_message = selected;
                         busy = true;
                     }
                     comments_top = 0;
@@ -1447,6 +1702,38 @@ fn screen_loop(
         }
 
         match key.code {
+            KeyCode::F(6) | KeyCode::F(7) | KeyCode::F(8) if draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                let view = match key.code {
+                    KeyCode::F(6) => Workspace::Note,
+                    KeyCode::F(7) => Workspace::Git,
+                    _ => Workspace::AgentDiff,
+                };
+                if workspace_view != view {
+                    extra_top = 0;
+                    workspace_view = view;
+                }
+                if view == Workspace::Git {
+                    git_text = workspace::git_status().unwrap_or_else(|err| format!("Git: {err}"));
+                }
+                continue;
+            }
+            KeyCode::F(9) if workspace_view == Workspace::Note && !busy && draft.is_none()
+                && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+            {
+                let path = std::path::Path::new(NOTE_PATH);
+                match path.symlink_metadata() {
+                    Ok(meta) if meta.is_file() => editor_error = open_editor(terminal, chat.is_some(), path, 1, 1)?,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        editor_error = open_editor(terminal, chat.is_some(), path, 1, 1)?;
+                    }
+                    _ => editor_error = Some("Note の通常ファイルを開けません".into()),
+                }
+                continue;
+            }
+            KeyCode::PageUp | KeyCode::PageDown if matches!(workspace_view, Workspace::Note | Workspace::Git | Workspace::AgentDiff) => {
+                extra_top = if key.code == KeyCode::PageUp { extra_top.saturating_sub(10) } else { extra_top.saturating_add(10) };
+                continue;
+            }
             KeyCode::F(5) if !busy && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
                 if let Some(chat) = &chat {
                     chat.requests.send(ChatRequest::ListSessions).map_err(io::Error::other)?;
@@ -1512,6 +1799,9 @@ fn screen_loop(
                 
                 KeyCode::Enter if !text.trim().is_empty() => {
                     if let Some(quote) = quote_preview.take() {
+                        if let Some(index) = message.iter().position(|entry| entry.id == quote.message_id) {
+                            history_layout.invalidate_from(index);
+                        }
                         comments.push(Comment {
                             quote,
                             text: std::mem::take(text),
@@ -1544,6 +1834,7 @@ fn screen_loop(
                             selection_anchor = None;
                             follow_tail = true;
                             turn_started = Some(Instant::now());
+                            turn_message = selected;
                             busy = true;
                         }
                     }
@@ -1562,12 +1853,14 @@ fn screen_loop(
 
             (None, KeyCode::Char('j')) if !message.is_empty() => {
                 follow_tail = false;
+                if workspace_view == Workspace::AgentDiff { extra_top = 0; }
                 selected = (selected + 1).min(message.len() - 1);
                 reveal_selection = true;
             }
 
             (None, KeyCode::Char('k')) if !message.is_empty() => {
                 follow_tail = false;
+                if workspace_view == Workspace::AgentDiff { extra_top = 0; }
                 selected = selected.saturating_sub(1);
                 reveal_selection = true;
             }
@@ -1584,12 +1877,30 @@ fn screen_loop(
             (None, KeyCode::Enter) if !message.is_empty() && reply_index != Some(selected) => {
                 opened = Some(selected);
                 cursor = BodyCursor::default();
+                detail_top = None;
             }
 
             (Some(index), KeyCode::Char(key @ ('h' | 'j' | 'k' | 'l'))) => {
                 let entry = &message[index];
                 let lines = wrap_lines(&entry.text, text_width(&entry.role, viewport_width));
                 cursor.move_by_key(&lines, key);
+                detail_top = None;
+            }
+
+            (Some(index), KeyCode::Char('g')) if !busy && key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                let entry = &message[index];
+                let range = selection_anchor.and_then(|anchor| selected_range(
+                    &entry.text, text_width(&entry.role, viewport_width), anchor, (cursor.row, cursor.col),
+                ));
+                let location = range.and_then(|range| entry.text.get(range))
+                    .and_then(|text| workspace::code_location(text.trim().trim_matches('`')));
+                editor_error = match location {
+                    Some((path, line, column)) => match workspace::local_file(std::path::Path::new(path)) {
+                        Ok(path) => open_editor(terminal, chat.is_some(), &path, line, column)?,
+                        Err(err) => Some(format!("ファイルを開けません: {err}")),
+                    },
+                    None => Some("path:line[:column] を v で選択してください".into()),
+                };
             }
 
             (Some(_), KeyCode::Char('c')) if quote_preview.is_some() => {

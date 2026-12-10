@@ -1,5 +1,7 @@
 mod fx;
+mod markdown;
 mod tui;
+mod workspace;
 
 use std::io::{self, IsTerminal, Write};
 
