@@ -1072,6 +1072,33 @@ fn composer_wraps_and_moves_by_display_row_and_grapheme() {
     assert_eq!(input.text, "あいx\n\nz\ny");
 }
 
+#[derive(Clone, Copy)]
+enum GitAction {
+    Commit,
+    Push,
+}
+
+impl GitAction {
+    fn command(self) -> (&'static str, std::process::Command) {
+        match self {
+            Self::Commit => ("fcom", std::process::Command::new("fcom")),
+            Self::Push => {
+                let mut command = std::process::Command::new("git");
+                command.arg("push");
+                ("git push", command)
+            }
+        }
+    }
+}
+
+#[test]
+fn git_commit_launcher_uses_fcom_without_arguments() {
+    let (label, command) = GitAction::Commit.command();
+    assert_eq!(label, "fcom");
+    assert_eq!(command.get_program(), "fcom");
+    assert_eq!(command.get_args().len(), 0);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Workspace {
     Home,
@@ -1092,6 +1119,8 @@ fn screen_loop(
     let mut home_top: usize = 0;
     let mut extra_top = 0usize;
     let mut git_text = String::new();
+    let mut git_pending: Option<GitAction> = None;
+    let mut git_result = None;
     let mut editor_error = None;
     let mut current_session = chat.as_ref().map(|chat| chat.initial_session.clone()).unwrap_or_default();
     let mut sessions = Vec::<SessionInfo>::new();
@@ -1295,7 +1324,7 @@ fn screen_loop(
             };
 
             let workspace = if send_preview.is_none() {
-                let keys = if chat.is_some() { "ホーム/コメント（F2） ログ（F3） セッション（F5）\nNote（F6） Git（F7） 差分（F8）" } else { "ホーム/コメント（F2）\nNote（F6） Git（F7）" };
+                let keys = if chat.is_some() { "ホーム（w） コメント（p） ログ（a） セッション（s）\nNote（n） Git（t） 差分（d）" } else { "ホーム（w） コメント（p）\nNote（n） Git（t）" };
                 let lines: Vec<_> = panel_lines(keys, usize::from(workspace.width).max(1)).collect();
                 let [bar, body] = Layout::vertical([
                     Constraint::Length(lines.len() as u16), Constraint::Min(0),
@@ -1318,10 +1347,10 @@ fn screen_loop(
                 }
                 append_section(&mut lines, width, "コメント", "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 選択（v）\n引用（Enter） / コメント（c）");
                 if chat.is_some() {
-                    append_section(&mut lines, width, "作業スペース", "ログ（F3） / 一括送信（F4）\nセッション（F5）");
+                    append_section(&mut lines, width, "作業スペース", "ログ（a） / 一括送信（b）\nセッション（s）");
                 }
                 append_section(&mut lines, width, "共通", "スクロール（PgUp/PgDn）\n終了（Ctrl+C ×2）");
-                append_section(&mut lines, width, "作業ツール", "Note（F6） / Git（F7）\n差分（F8） / コードを開く（g）");
+                append_section(&mut lines, width, "作業ツール", "Note（n） / Git（t）\n差分（d） / コードを開く（g）");
                 append_section(&mut lines, width, "予定", "分岐 / prop-review");
                 let height = usize::from(inner.height);
                 home_top = home_top.min(lines.len().saturating_sub(height));
@@ -1329,9 +1358,9 @@ fn screen_loop(
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
             } else if matches!(workspace_view, Workspace::Note | Workspace::Git | Workspace::AgentDiff) {
                 let (title, text) = match &note {
-                    Some(Ok(note)) if note.is_empty() => ("Note（F9: 編集）", format!("{NOTE_PATH}\n\nまだメモはありません。")),
-                    Some(Ok(note)) => ("Note（F9: 編集）", note.clone()),
-                    Some(Err(err)) => ("Note（F9: 編集）", format!("{NOTE_PATH}: {err}")),
+                    Some(Ok(note)) if note.is_empty() => ("Note（e: 編集）", format!("{NOTE_PATH}\n\nまだメモはありません。")),
+                    Some(Ok(note)) => ("Note（e: 編集）", note.clone()),
+                    Some(Err(err)) => ("Note（e: 編集）", format!("{NOTE_PATH}: {err}")),
                     None if workspace_view == Workspace::AgentDiff => {
                         let selected_turn = message.get(..=selected).and_then(|items| items.iter().rev().find(|entry| matches!(entry.role, Role::User)));
                         let text = selected_turn.and_then(|entry| turn_diffs.get(&entry.id)).map(String::as_str);
@@ -1342,7 +1371,17 @@ fn screen_loop(
                         };
                         ("agent-diff（発言選択: j/k）", text.to_owned())
                     }
-                    None => ("Git（F7: 更新）", git_text.clone()),
+                    None => {
+                        let text = if let Some(action) = git_pending {
+                            let (name, _) = action.command();
+                            format!("{name} を実行しますか？\nEnter: 実行 / Esc: 取消\n\n{git_text}")
+                        } else if let Some(result) = &git_result {
+                            format!("{result}\n\n{git_text}")
+                        } else {
+                            git_text.clone()
+                        };
+                        ("Git（m: fcom / u: push）", text)
+                    },
                 };
                 let block = workspace_panel(title);
                 let inner = block.inner(workspace);
@@ -1422,7 +1461,7 @@ fn screen_loop(
                 let title = if send_preview.is_some() {
                     "送信内容の確認".to_owned()
                 } else if chat.is_some() && !busy && draft.is_none() && !comments.is_empty() {
-                    format!("コメント {}件 · F4: 一括送信", comments.len())
+                    format!("コメント {}件 · b: 一括送信", comments.len())
                 } else {
                     format!("コメント {}件", comments.len())
                 };
@@ -1712,11 +1751,38 @@ fn screen_loop(
             continue;
         }
 
+        if let Some(action) = git_pending {
+            match key.code {
+                KeyCode::Esc => git_pending = None,
+                KeyCode::Enter if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                    git_pending = None;
+                    let (label, mut command) = action.command();
+                    let result = terminal_command(terminal, chat.is_some(), &mut command)?;
+                    git_result = Some(match result {
+                        Err(err) if matches!(action, GitAction::Commit) && err.kind() == io::ErrorKind::NotFound => {
+                            "fcom が PATH に見つかりません。".to_owned()
+                        }
+                        result => command_error(label, result).unwrap_or_else(|| format!("{label}: 完了")),
+                    });
+                    git_text = workspace::git_status().unwrap_or_else(|err| format!("Git: {err}"));
+                    extra_top = 0;
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        let shortcut = !composing && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         match key.code {
-            KeyCode::F(6) | KeyCode::F(7) | KeyCode::F(8) if draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+            KeyCode::Char('m' | 'u') if shortcut && !busy && workspace_view == Workspace::Git => {
+                git_pending = Some(if key.code == KeyCode::Char('m') { GitAction::Commit } else { GitAction::Push });
+                extra_top = 0;
+                continue;
+            }
+            KeyCode::Char('n') | KeyCode::Char('t') | KeyCode::Char('d') if shortcut => {
                 let view = match key.code {
-                    KeyCode::F(6) => Workspace::Note,
-                    KeyCode::F(7) => Workspace::Git,
+                    KeyCode::Char('n') => Workspace::Note,
+                    KeyCode::Char('t') => Workspace::Git,
                     _ => Workspace::AgentDiff,
                 };
                 if workspace_view != view {
@@ -1728,8 +1794,7 @@ fn screen_loop(
                 }
                 continue;
             }
-            KeyCode::F(9) if workspace_view == Workspace::Note && !busy && draft.is_none()
-                && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+            KeyCode::Char('e') if shortcut && workspace_view == Workspace::Note && !busy =>
             {
                 let path = std::path::Path::new(NOTE_PATH);
                 match path.symlink_metadata() {
@@ -1745,7 +1810,7 @@ fn screen_loop(
                 extra_top = if key.code == KeyCode::PageUp { extra_top.saturating_sub(10) } else { extra_top.saturating_add(10) };
                 continue;
             }
-            KeyCode::F(5) if !busy && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+            KeyCode::Char('s') if shortcut && !busy => {
                 if let Some(chat) = &chat {
                     chat.requests.send(ChatRequest::ListSessions).map_err(io::Error::other)?;
                     workspace_view = Workspace::Sessions;
@@ -1757,8 +1822,7 @@ fn screen_loop(
                 }
                 continue;
             }
-            KeyCode::F(4) if chat.is_some() && !busy && draft.is_none()
-                && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+            KeyCode::Char('b') if shortcut && chat.is_some() && !busy =>
             {
                 send_preview = comment_prompt(&message, &comments);
                 if send_preview.is_some() {
@@ -1767,14 +1831,13 @@ fn screen_loop(
                 }
                 continue;
             }
-            KeyCode::F(2) if draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
-                workspace_view = if workspace_view == Workspace::Home { Workspace::Comments } else { Workspace::Home };
+            KeyCode::Char('w' | 'p') if shortcut => {
+                workspace_view = if key.code == KeyCode::Char('w') { Workspace::Home } else { Workspace::Comments };
                 continue;
             }
-            KeyCode::F(3) if chat.is_some() && draft.is_none()
-                && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+            KeyCode::Char('a') if shortcut && chat.is_some() =>
             {
-                workspace_view = if workspace_view == Workspace::Activity { Workspace::Comments } else { Workspace::Activity };
+                workspace_view = Workspace::Activity;
                 continue;
             }
             KeyCode::PageUp if workspace_view == Workspace::Home => {
