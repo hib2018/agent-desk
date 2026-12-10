@@ -545,6 +545,7 @@ fn place_message<'a>(
                     line.spans.insert(0, Span::raw(padding.clone()));
                     line.spans.push(Span::raw(format!("{}┃", " ".repeat(free + 1))));
                 }
+                lines.push(Line::raw(format!("{padding}{}┛", "━".repeat(block_width + 1))));
             }
         }
     }
@@ -557,7 +558,7 @@ fn chat_marks_the_speaker_on_the_outside_of_each_line() {
     let render = |role, width| place_message(vec![Line::raw("xy"), Line::raw("x")], role, width, 2).lines
         .into_iter().map(|line| line.to_string()).collect::<Vec<_>>();
     assert_eq!(render(&Role::Agent, 6), ["┃ xy", "┃ x"]);
-    assert_eq!(render(&Role::User, 6), ["  xy ┃", "  x  ┃"]);
+    assert_eq!(render(&Role::User, 6), ["  xy ┃", "  x  ┃", "  ━━━┛"]);
     assert_eq!(render(&Role::Agent, 2), ["xy", "x"]);
     assert_eq!(text_width(&Role::Agent, 2), 2);
 }
