@@ -514,12 +514,11 @@ fn place_message<'a>(
     area_width: u16,
     block_width: usize,
 ) -> Text<'a> {
-    let marker = Style::default().fg(Color::DarkGray);
     if area_width >= 3 {
         match role {
             Role::Agent => {
                 for line in &mut lines {
-                    line.spans.insert(0, Span::styled("│ ", marker));
+                    line.spans.insert(0, Span::raw("┃ "));
                 }
             }
             Role::User => {
@@ -527,7 +526,7 @@ fn place_message<'a>(
                 for line in &mut lines {
                     let free = block_width.saturating_sub(line.width());
                     line.spans.insert(0, Span::raw(padding.clone()));
-                    line.spans.push(Span::styled(format!("{}│", " ".repeat(free + 1)), marker));
+                    line.spans.push(Span::raw(format!("{}┃", " ".repeat(free + 1))));
                 }
             }
         }
@@ -540,8 +539,8 @@ fn place_message<'a>(
 fn chat_marks_the_speaker_on_the_outside_of_each_line() {
     let render = |role, width| place_message(vec![Line::raw("xy"), Line::raw("x")], role, width, 2).lines
         .into_iter().map(|line| line.to_string()).collect::<Vec<_>>();
-    assert_eq!(render(&Role::Agent, 6), ["│ xy", "│ x"]);
-    assert_eq!(render(&Role::User, 6), ["  xy │", "  x  │"]);
+    assert_eq!(render(&Role::Agent, 6), ["┃ xy", "┃ x"]);
+    assert_eq!(render(&Role::User, 6), ["  xy ┃", "  x  ┃"]);
     assert_eq!(render(&Role::Agent, 2), ["xy", "x"]);
     assert_eq!(text_width(&Role::Agent, 2), 2);
 }
@@ -677,11 +676,11 @@ fn history_layout_reuses_rows_and_rebuilds_after_changes() {
     layout.invalidate_from(1);
     layout.update(&messages, 20, &[]);
     assert_eq!(layout.rows()[0].spans[1].content.as_ptr(), first_span);
-    assert_eq!(layout.rows()[3].to_string(), "│ more");
+    assert_eq!(layout.rows()[3].to_string(), "┃ more");
     let comments = [Comment { quote: Quote { message_id: 0, byte_range: 2..7 }, text: "確認".into() }];
     layout.invalidate_from(0);
     layout.update(&messages, 20, &comments);
-    assert_eq!(layout.rows()[0].to_string(), "│ #1");
+    assert_eq!(layout.rows()[0].to_string(), "┃ #1");
     layout.update(&messages, 3, &comments);
     assert!(layout.messages[0].len() > 2);
 }
