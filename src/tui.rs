@@ -485,28 +485,41 @@ fn place_message<'a>(
     area_width: u16,
     block_width: usize,
 ) -> Text<'a> {
-    let padding = match role {
-        Role::Agent => 0,
-        Role::User => usize::from(area_width).saturating_sub(block_width + 2),
-    };
-
-    let padding = " ".repeat(padding);
-    let marker = match role {
-        Role::User => Style::default().fg(Color::Cyan),
-        Role::Agent => Style::default().fg(Color::Gray),
-    };
-    for line in &mut lines {
-        line.spans.insert(0, Span::styled("▌ ", marker));
-        if !padding.is_empty() {
-            line.spans.insert(0, Span::raw(padding.clone()));
+    let marker = Style::default().fg(Color::DarkGray);
+    if area_width >= 3 {
+        match role {
+            Role::Agent => {
+                for line in &mut lines {
+                    line.spans.insert(0, Span::styled("│ ", marker));
+                }
+            }
+            Role::User => {
+                let padding = " ".repeat(usize::from(area_width).saturating_sub(block_width + 2));
+                for line in &mut lines {
+                    let free = block_width.saturating_sub(line.width());
+                    line.spans.insert(0, Span::raw(padding.clone()));
+                    line.spans.push(Span::styled(format!("{}│", " ".repeat(free + 1)), marker));
+                }
+            }
         }
     }
 
     Text::from(lines).alignment(Alignment::Left)
 }
 
+#[test]
+fn chat_marks_the_speaker_on_the_outside_of_each_line() {
+    let render = |role, width| place_message(vec![Line::raw("xy"), Line::raw("x")], role, width, 2).lines
+        .into_iter().map(|line| line.to_string()).collect::<Vec<_>>();
+    assert_eq!(render(&Role::Agent, 6), ["│ xy", "│ x"]);
+    assert_eq!(render(&Role::User, 6), ["  xy │", "  x  │"]);
+    assert_eq!(render(&Role::Agent, 2), ["xy", "x"]);
+    assert_eq!(text_width(&Role::Agent, 2), 2);
+}
+
 fn text_width(role: &Role, area_width: u16) -> usize {
     let width = usize::from(area_width);
+    if width < 3 { return width.max(1); }
     let width = match role {
         Role::Agent => width,
         Role::User => (width * 2).div_ceil(3),
