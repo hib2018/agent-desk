@@ -200,11 +200,11 @@ fn record_tool(tools: &mut Vec<ToolUpdate>, update: ToolUpdate) {
 fn tool_status_updates_one_row_without_erasing_title() {
     let mut tools = Vec::new();
     record_tool(&mut tools, ToolUpdate {
-        id: "one".into(), title: Some("ファイルを読む".into()),
+        id: "one".into(), starts_call: true, title: Some("ファイルを読む".into()),
         kind: Some("read".into()), status: Some("in_progress".into()), diffs: None,
     });
     record_tool(&mut tools, ToolUpdate {
-        id: "one".into(), title: None, kind: None, status: Some("completed".into()), diffs: None,
+        id: "one".into(), starts_call: false, title: None, kind: None, status: Some("completed".into()), diffs: None,
     });
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].title.as_deref(), Some("ファイルを読む"));
@@ -248,7 +248,12 @@ pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
                 &message,
                 |event| match event {
                     PromptEvent::Text(text) => filter.push(text, emit),
-                    PromptEvent::Tool(tool) => emit(ChatEvent::Tool(tool)),
+                    PromptEvent::Tool(tool) => {
+                        if tool.starts_call && let Some(event) = std::mem::take(&mut filter).finish() {
+                            emit(event)?;
+                        }
+                        emit(ChatEvent::Tool(tool))
+                    }
                 },
                 |request| {
                     let (answer, response) = mpsc::channel();
@@ -1119,6 +1124,7 @@ fn screen_loop(
     let mut composing = chat.is_some();
     let mut busy = false;
     let mut reply_index = None;
+    let mut after_tool = false;
     let mut turn_started: Option<Instant> = None;
     let mut turn_message = 0;
     let mut pending_diffs: BTreeMap<String, (bool, String)> = BTreeMap::new();
@@ -1161,11 +1167,12 @@ fn screen_loop(
                             }
                             id
                         });
-                        message[index].text.push_str(&text);
+                        crate::fx::append_reply(&mut message[index].text, &text, &mut after_tool);
                         history_layout.invalidate_from(index);
                     }
                     Ok(ChatEvent::Text(_)) => {}
                     Ok(ChatEvent::Tool(mut tool)) => {
+                        after_tool |= tool.starts_call;
                         let id = tool.id.clone();
                         let diffs = tool.diffs.take();
                         record_tool(&mut tools, tool);
@@ -1245,6 +1252,7 @@ fn screen_loop(
                         turn_diffs.insert(turn_message, diff);
                         if turn_diffs.len() > 10 { turn_diffs.pop_first(); }
                         reply_index = None;
+                        after_tool = false;
                         result.map_err(io::Error::other)?;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,

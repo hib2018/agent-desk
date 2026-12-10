@@ -12,6 +12,7 @@ pub enum PromptEvent<'a> {
 
 pub struct ToolUpdate {
     pub id: String,
+    pub starts_call: bool,
     pub title: Option<String>,
     pub kind: Option<String>,
     pub status: Option<String>,
@@ -40,6 +41,7 @@ impl ToolUpdate {
         let field = |key: &str| update[key].as_str().filter(|s| !s.is_empty()).map(terminal_text);
         Some(Self {
             id: id.to_owned(),
+            starts_call: update["sessionUpdate"] == "tool_call",
             title: field("title"),
             kind: field("kind"),
             status: field("status"),
@@ -310,12 +312,13 @@ impl FxSession {
     pub fn switch_session(&mut self, target: Option<String>) -> Result<Vec<HistoryMessage>, Box<dyn Error>> {
         let request_id = self.take_request_id();
         let mut history = Vec::new();
+        let mut after_tool = false;
         let id = match target {
             None => new_session(&mut self.input, &mut self.reader, request_id)?,
             Some(id) => {
                 let params = json!({ "sessionId": id, "cwd": current_cwd()?, "mcpServers": [] });
                 session_request(&mut self.input, &mut self.reader, request_id,
-                    "session/load", params, |update| replay_message(&mut history, &id, update))?;
+                    "session/load", params, |update| replay_message(&mut history, &mut after_tool, &id, update))?;
                 id
             }
         };
@@ -466,17 +469,53 @@ fn session_request(
     }
 }
 
-fn replay_message(history: &mut Vec<HistoryMessage>, session_id: &str, params: &Value) {
+pub(crate) fn append_reply(reply: &mut String, text: &str, after_tool: &mut bool) {
+    if text.is_empty() {
+        return;
+    }
+    // 改行だけの断片では区切りを確定せず、次の本文までに届いた空行も数える。
+    if *after_tool && !text.trim_matches(['\r', '\n']).is_empty() {
+        *after_tool = false;
+        if !reply.trim().is_empty() {
+            let trailing = &reply[reply.trim_end().len()..];
+            let leading = &text[..text.len() - text.trim_start().len()];
+            let breaks = trailing.bytes().chain(leading.bytes()).filter(|&b| b == b'\n').count();
+            for _ in breaks..2 {
+                reply.push('\n');
+            }
+        }
+    }
+    reply.push_str(text);
+}
+
+fn replay_message(history: &mut Vec<HistoryMessage>, after_tool: &mut bool, session_id: &str, params: &Value) {
+    if params["sessionId"].as_str() != Some(session_id) {
+        return;
+    }
     let update = &params["update"];
-    if params["sessionId"].as_str() != Some(session_id) || update["content"]["type"] != "text" {
+    let kind = update["sessionUpdate"].as_str();
+    if kind == Some("tool_call") {
+        *after_tool = true;
+        return;
+    }
+    if update["content"]["type"] != "text" {
         return;
     }
     let Some(text) = update["content"]["text"].as_str().filter(|text| !text.is_empty()) else { return };
-    match (update["sessionUpdate"].as_str(), history.last_mut()) {
-        (Some("user_message_chunk"), Some(HistoryMessage::User(message)))
-        | (Some("agent_message_chunk"), Some(HistoryMessage::Agent(message))) => message.push_str(text),
-        (Some("user_message_chunk"), _) => history.push(HistoryMessage::User(text.to_owned())),
-        (Some("agent_message_chunk"), _) => history.push(HistoryMessage::Agent(text.to_owned())),
+    match (kind, history.last_mut()) {
+        (Some("user_message_chunk"), last) => {
+            *after_tool = false;
+            if let Some(HistoryMessage::User(message)) = last {
+                message.push_str(text);
+            } else {
+                history.push(HistoryMessage::User(text.to_owned()));
+            }
+        }
+        (Some("agent_message_chunk"), Some(HistoryMessage::Agent(message))) => append_reply(message, text, after_tool),
+        (Some("agent_message_chunk"), _) => {
+            *after_tool = false;
+            history.push(HistoryMessage::Agent(text.to_owned()));
+        }
         _ => {}
     }
 }
@@ -484,14 +523,37 @@ fn replay_message(history: &mut Vec<HistoryMessage>, session_id: &str, params: &
 #[test]
 fn history_only_replays_messages_for_requested_session() {
     let mut history = Vec::new();
+    let mut after_tool = false;
     for (id, kind, text) in [("other", "user_message_chunk", "x"), ("s", "user_message_chunk", "問"),
-        ("s", "agent_message_chunk", "返"), ("s", "agent_message_chunk", "答")] {
-        replay_message(&mut history, "s", &json!({ "sessionId": id, "update": {
+        ("s", "agent_message_chunk", "前"), ("s", "tool_call", ""), ("s", "tool_call", ""),
+        ("s", "agent_message_chunk", "返"), ("s", "tool_call_update", ""), ("s", "agent_message_chunk", "答")] {
+        replay_message(&mut history, &mut after_tool, "s", &json!({ "sessionId": id, "update": {
             "sessionUpdate": kind, "content": { "type": "text", "text": text }
         }}));
     }
     assert!(matches!(history.as_slice(), [HistoryMessage::User(user), HistoryMessage::Agent(agent)]
-        if user == "問" && agent == "返答"));
+        if user == "問" && agent == "前\n\n返答"));
+}
+
+#[test]
+fn tool_boundary_does_not_duplicate_existing_line_breaks() {
+    for (before, chunks, expected) in [
+        ("前\n", &["後"][..], "前\n\n後"),
+        ("前", &["\n後"][..], "前\n\n後"),
+        ("", &["後"][..], "後"),
+        ("前", &["後"][..], "前\n\n後"),
+        ("前", &["\n", "\n", "後"][..], "前\n\n後"),
+        ("前\r\n", &["\r\n後"][..], "前\r\n\r\n後"),
+    ] {
+        let mut reply = before.to_owned();
+        let mut after_tool = true;
+        append_reply(&mut reply, "", &mut after_tool);
+        for chunk in chunks {
+            append_reply(&mut reply, chunk, &mut after_tool);
+        }
+        append_reply(&mut reply, "続き", &mut after_tool);
+        assert_eq!(reply, format!("{expected}続き"));
+    }
 }
 
 fn send_prompt(
