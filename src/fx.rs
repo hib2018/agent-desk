@@ -15,6 +15,23 @@ pub struct ToolUpdate {
     pub title: Option<String>,
     pub kind: Option<String>,
     pub status: Option<String>,
+    pub diffs: Option<Vec<FileDiff>>,
+}
+
+pub struct FileDiff {
+    pub path: String,
+    pub before: Option<String>,
+    pub after: String,
+}
+
+impl FileDiff {
+    fn parse(content: &Value) -> Option<Self> {
+        if content["type"].as_str()? != "diff" { return None; }
+        let path = content["path"].as_str()?;
+        let after = content["newText"].as_str()?;
+        let before = content["oldText"].as_str();
+        Some(Self { path: terminal_text(path), before: before.map(str::to_owned), after: after.to_owned() })
+    }
 }
 
 impl ToolUpdate {
@@ -26,6 +43,7 @@ impl ToolUpdate {
             title: field("title"),
             kind: field("kind"),
             status: field("status"),
+            diffs: update["content"].as_array().map(|content| content.iter().filter_map(FileDiff::parse).collect()),
         })
     }
 }

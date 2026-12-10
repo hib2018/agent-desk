@@ -200,10 +200,10 @@ fn tool_status_updates_one_row_without_erasing_title() {
     let mut tools = Vec::new();
     record_tool(&mut tools, ToolUpdate {
         id: "one".into(), title: Some("ファイルを読む".into()),
-        kind: Some("read".into()), status: Some("in_progress".into()),
+        kind: Some("read".into()), status: Some("in_progress".into()), diffs: None,
     });
     record_tool(&mut tools, ToolUpdate {
-        id: "one".into(), title: None, kind: None, status: Some("completed".into()),
+        id: "one".into(), title: None, kind: None, status: Some("completed".into()), diffs: None,
     });
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].title.as_deref(), Some("ファイルを読む"));
