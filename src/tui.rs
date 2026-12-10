@@ -7,7 +7,7 @@ use ratatui::style::{Modifier, Style, Color};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use ratatui::text::{Line, Span, Text};
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::{ControlFlow, Range};
@@ -457,21 +457,59 @@ fn pane_header(title: impl Into<Line<'static>>) -> Block<'static> {
     Block::default().title(title).title_style(Style::default().add_modifier(Modifier::BOLD))
 }
 
-fn chat_title(elapsed: Option<Duration>, opened: bool) -> Line<'static> {
-    if let Some(elapsed) = elapsed {
-        let spinner = ['⠦', '⠧', '⠇', '⠏', '⠋', '⠙', '⠹', '⠸', '⠼', '⠴'];
-        let frame = (elapsed.as_millis() / 100 % spinner.len() as u128) as usize;
-        return Line::raw(format!("{} Generating response...", spinner[frame]));
-    }
-    Line::raw(if opened { "agent-desk · 発言" } else { "agent-desk · Ready" })
+fn active_tool<'a>(tools: &'a [ToolUpdate], turn_tools: &BTreeSet<String>) -> Option<&'a str> {
+    tools.iter().rev().find(|tool| {
+        turn_tools.contains(&tool.id) && matches!(tool.status.as_deref(), None | Some("pending" | "in_progress"))
+    }).map(|tool| match tool.kind.as_deref() {
+        Some("execute") => "run",
+        Some(kind) if kind != "other" => kind,
+        _ => tool.title.as_deref().unwrap_or("tool"),
+    })
+}
+
+fn chat_separator(status: &str, width: usize, elapsed: Option<Duration>) -> Line<'static> {
+    let label: String = Span::raw(status).styled_graphemes(Style::default())
+        .scan(width.saturating_sub(3), |remaining, glyph| {
+            let cells = Span::raw(glyph.symbol).width();
+            *remaining = remaining.checked_sub(cells)?;
+            Some(glyph.symbol)
+        }).collect();
+    let label = if label.is_empty() { String::new() } else { format!(" {label} ") };
+    let remaining = width.saturating_sub(Span::raw(&label).width());
+    let (rule, color) = if let Some(elapsed) = elapsed {
+        let wave = ['▁', '▂', '▃', '▄', '▅', '▄', '▃', '▂'];
+        let phase = (elapsed.as_millis() / 90 % wave.len() as u128) as usize;
+        ((0..remaining).map(|i| wave[(i + wave.len() - phase) % wave.len()]).collect(), Color::Cyan)
+    } else {
+        ("─".repeat(remaining), Color::DarkGray)
+    };
+    Line::from(vec![Span::raw(label), Span::styled(rule, Style::default().fg(color))])
 }
 
 #[test]
-fn chat_title_animates_only_during_a_turn() {
-    assert_eq!(chat_title(None, false).to_string(), "agent-desk · Ready");
-    assert_eq!(chat_title(None, true).to_string(), "agent-desk · 発言");
-    assert_eq!(chat_title(Some(Duration::ZERO), false).to_string(), "⠦ Generating response...");
-    assert_eq!(chat_title(Some(Duration::from_millis(100)), true).to_string(), "⠧ Generating response...");
+fn chat_separator_is_one_row_and_animates_only_during_output() {
+    let idle = chat_separator("Ready", 15, None);
+    assert_eq!(idle.to_string(), " Ready ────────");
+    let a = chat_separator("writing", 15, Some(Duration::ZERO));
+    let b = chat_separator("writing", 15, Some(Duration::from_millis(90)));
+    assert_eq!(a.width(), 15);
+    assert_eq!(b.width(), 15);
+    assert_ne!(a.to_string(), b.to_string());
+    assert_eq!(chat_separator("長い操作名", 6, None).width(), 6);
+}
+
+#[test]
+fn chat_shows_only_tools_that_are_active_in_the_current_turn() {
+    let mut tools = Vec::new();
+    for (id, kind, status) in [("stale", "edit", "in_progress"), ("one", "read", "in_progress"), ("two", "search", "pending")] {
+        tools.push(ToolUpdate { id: id.into(), starts_call: true, title: None, kind: Some(kind.into()), status: Some(status.into()), diffs: None });
+    }
+    let turn_tools = BTreeSet::from(["one".into(), "two".into()]);
+    assert_eq!(active_tool(&tools, &turn_tools), Some("search"));
+    tools[2].status = Some("completed".into());
+    assert_eq!(active_tool(&tools, &turn_tools), Some("read"));
+    tools[1].status = Some("failed".into());
+    assert_eq!(active_tool(&tools, &turn_tools), None);
 }
 
 fn session_age(now: i64, updated_at: i64) -> String {
@@ -599,15 +637,18 @@ impl BodyCursor {
 
 fn wrap_glyphs(text: &str, width: usize) -> Vec<Vec<Range<usize>>> {
     wrap_glyphs_by(text, width, |range| Span::raw(&text[range.clone()]).width())
+        .into_iter().map(|(_, glyphs)| glyphs).collect()
 }
 
-fn wrap_glyphs_by(text: &str, width: usize, cells: impl Fn(&Range<usize>) -> usize) -> Vec<Vec<Range<usize>>> {
+fn wrap_glyphs_by(text: &str, width: usize, cells: impl Fn(&Range<usize>) -> usize) -> Vec<(usize, Vec<Range<usize>>)> {
     let mut lines = Vec::new();
 
+    let mut source_start = 0;
     for source in text.split('\n') {
         let span = Span::raw(source);
         let mut line = Vec::new();
         let mut used = 0;
+        let mut row_start = source_start;
 
         for grapheme in span.styled_graphemes(Style::default()) {
             let symbol = grapheme.symbol;
@@ -616,7 +657,8 @@ fn wrap_glyphs_by(text: &str, width: usize, cells: impl Fn(&Range<usize>) -> usi
             let cells = cells(&range);
 
             if !line.is_empty() && cells > 0 && used + cells > width {
-                lines.push(std::mem::take(&mut line));
+                lines.push((row_start, std::mem::take(&mut line)));
+                row_start = start;
                 used = 0;
             }
 
@@ -624,7 +666,8 @@ fn wrap_glyphs_by(text: &str, width: usize, cells: impl Fn(&Range<usize>) -> usi
             used += cells;
         }
 
-        lines.push(line);
+        lines.push((row_start, line));
+        source_start += source.len() + 1;
     }
 
     lines
@@ -652,7 +695,7 @@ impl HistoryLayout {
         }
     }
 
-    fn update(&mut self, messages: &[Message], width: u16, comments: &[Comment]) {
+    fn update(&mut self, messages: &[Message], width: u16, comments: &[Comment], tool_markers: &BTreeMap<usize, Vec<usize>>) {
         if self.width != width {
             self.invalidate_from(0);
             self.width = width;
@@ -660,7 +703,7 @@ impl HistoryLayout {
         // 変更されていない発言は、入力やスクロールだけでは折り返し直さない。
         for entry in &messages[self.messages.len()..] {
             let start = self.rows.len();
-            let lines = quote_lines(entry, text_width(&entry.role, width), comments, false);
+            let lines = quote_lines(entry, text_width(&entry.role, width), comments, false, tool_markers.get(&entry.id).map_or(&[], Vec::as_slice));
             let block_width = lines.iter().map(Line::width).max().unwrap_or(0);
             for line in place_message(lines, &entry.role, width, block_width).lines {
                 let mut spans: Vec<Span<'static>> = Vec::new();
@@ -671,7 +714,7 @@ impl HistoryLayout {
                         spans.push(Span::styled(span.content.into_owned(), span.style));
                     }
                 }
-                self.rows.push(Line::from(spans));
+                self.rows.push(Line::from(spans).style(line.style));
             }
             self.messages.push(start..self.rows.len());
             self.rows.push(Line::raw(""));
@@ -690,21 +733,21 @@ fn history_layout_reuses_rows_and_rebuilds_after_changes() {
         Message { id: 1, role: Role::Agent, text: "last".into() },
     ];
     let mut layout = HistoryLayout::default();
-    layout.update(&messages, 20, &[]);
+    layout.update(&messages, 20, &[], &BTreeMap::new());
     let first_span = layout.rows()[0].spans[1].content.as_ptr();
-    layout.update(&messages, 20, &[]);
+    layout.update(&messages, 20, &[], &BTreeMap::new());
     assert_eq!(layout.rows()[0].spans[1].content.as_ptr(), first_span);
     assert_eq!(layout.messages, [0..1, 2..3]);
     messages[1].text.push_str("\nmore");
     layout.invalidate_from(1);
-    layout.update(&messages, 20, &[]);
+    layout.update(&messages, 20, &[], &BTreeMap::new());
     assert_eq!(layout.rows()[0].spans[1].content.as_ptr(), first_span);
     assert_eq!(layout.rows()[3].to_string(), "┃ more");
     let comments = [Comment { quote: Quote { message_id: 0, byte_range: 2..7 }, text: "確認".into() }];
     layout.invalidate_from(0);
-    layout.update(&messages, 20, &comments);
+    layout.update(&messages, 20, &comments, &BTreeMap::new());
     assert_eq!(layout.rows()[0].to_string(), "┃ #1");
-    layout.update(&messages, 3, &comments);
+    layout.update(&messages, 3, &comments, &BTreeMap::new());
     assert!(layout.messages[0].len() > 2);
 }
 
@@ -716,7 +759,7 @@ fn composer_paste_inserts_multiline_text_at_cursor() {
     assert_eq!(composer.cursor, "前x\ny    ".len());
 }
 
-fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment], show_source: bool) -> Vec<Line<'a>> {
+fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment], show_source: bool, tool_markers: &[usize]) -> Vec<Line<'a>> {
     let mut ranges: Vec<_> = comments.iter().enumerate()
         .filter(|(_, comment)| comment.quote.message_id == entry.id)
         .map(|(index, comment)| (index + 1, &comment.quote.byte_range, false))
@@ -726,7 +769,11 @@ fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment], show_
     let symbol = |range: &Range<usize>| if show_source { &entry.text[range.clone()] } else { markup.symbol(&entry.text, range) };
     let mut lines = Vec::new();
 
-    for glyphs in wrap_glyphs_by(&entry.text, width, |range| Span::raw(symbol(range)).width()) {
+    for (row_start, glyphs) in wrap_glyphs_by(&entry.text, width, |range| Span::raw(symbol(range)).width()) {
+        if !show_source && tool_markers.binary_search(&row_start).is_ok() {
+            lines.push(Line::styled(&"..."[..width.min(3)], Style::default().add_modifier(Modifier::DIM)));
+            continue;
+        }
         let empty_row = glyphs.is_empty();
         let mut labels = Vec::new();
         let spans: Vec<_> = glyphs.into_iter().filter_map(|glyph| {
@@ -760,11 +807,26 @@ fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment], show_
 fn markdown_history_hides_markers_but_details_keep_source() {
     let text = "## 見出し\n- **太字** と [リンク](https://example.org)\n- [x] 完了\n> 引用\n```rust\nlet n = 42;\n```";
     let entry = Message { id: 0, role: Role::Agent, text: text.into() };
-    let render = |source| quote_lines(&entry, 80, &[], source).iter().map(Line::to_string).collect::<Vec<_>>();
+    let render = |source| quote_lines(&entry, 80, &[], source, &[]).iter().map(Line::to_string).collect::<Vec<_>>();
     assert_eq!(render(false), ["見出し", "• 太字 と リンク", "☑ 完了", "│ 引用", "▸ rust", "let n = 42;"]);
     assert_eq!(render(true), text.lines().collect::<Vec<_>>());
-    let narrow = quote_lines(&entry, 9, &[], false);
+    let narrow = quote_lines(&entry, 9, &[], false, &[]);
     assert!(narrow.iter().all(|line| line.width() <= 9));
+}
+
+#[test]
+fn tool_marker_is_dim_and_only_in_the_history_view() {
+    let entry = Message { id: 0, role: Role::Agent, text: "前\n\n後".into() };
+    let marker = ["前\n".len()];
+    let preview = quote_lines(&entry, 3, &[], false, &marker);
+    assert_eq!(preview[1].to_string(), "...");
+    assert!(preview[1].style.add_modifier.contains(Modifier::DIM));
+    let mut layout = HistoryLayout::default();
+    layout.update(std::slice::from_ref(&entry), 8, &[], &BTreeMap::from([(0, marker.to_vec())]));
+    assert_eq!(layout.rows()[1].to_string(), "┃ ...");
+    assert!(layout.rows()[1].style.add_modifier.contains(Modifier::DIM));
+    assert_eq!(quote_lines(&entry, 3, &[], true, &marker)[1].to_string(), "");
+    assert_eq!(entry.text, "前\n\n後");
 }
 
 #[test]
@@ -775,7 +837,7 @@ fn markdown_quote_keeps_original_bytes_after_wrapping() {
         text: "選択".into(),
     }];
     for width in [4, 20] {
-        let lines = quote_lines(&entry, width, &comments, false);
+        let lines = quote_lines(&entry, width, &comments, false, &[]);
         let marked: String = lines.iter().flat_map(|line| &line.spans)
             .filter(|span| span.style.bg == Some(QUOTE_BG))
             .inspect(|span| assert!(span.style.add_modifier.contains(Modifier::BOLD)))
@@ -792,9 +854,9 @@ fn multiple_comment_labels_follow_quotes_when_rewrapped() {
         Comment { quote: Quote { message_id: 7, byte_range: 6..12 }, text: "次".into() },
         Comment { quote: Quote { message_id: 8, byte_range: 0..3 }, text: "別の発言".into() },
     ];
-    let wide = quote_lines(&entry, 8, &comments, false);
+    let wide = quote_lines(&entry, 8, &comments, false, &[]);
     assert_eq!(wide[0].spans[0].content, "#1 #2");
-    let narrow = quote_lines(&entry, 4, &comments, false);
+    let narrow = quote_lines(&entry, 4, &comments, false, &[]);
     assert_eq!(narrow[0].spans[0].content, "#1");
     assert_eq!(narrow[2].spans[0].content, "#2");
     for lines in [&wide, &narrow] {
@@ -1131,7 +1193,7 @@ fn screen_loop(
     let mut commit_state = CommitState::Planning;
     let mut commit_enter_at: Option<Instant> = None;
     let mut git_result = None;
-    let mut editor_error = None;
+    let mut editor_error: Option<String> = None;
     let mut current_session = chat.as_ref().map(|chat| chat.initial_session.clone()).unwrap_or_default();
     let mut sessions = Vec::<SessionInfo>::new();
     let mut session_index: usize = 0;
@@ -1147,7 +1209,10 @@ fn screen_loop(
     let mut busy = false;
     let mut reply_index = None;
     let mut after_tool = false;
-    let mut turn_started: Option<Instant> = None;
+    let mut tool_markers = BTreeMap::<usize, Vec<usize>>::new();
+    let mut turn_active = false;
+    let mut output_started: Option<Instant> = None;
+    let mut turn_tools = BTreeSet::new();
     let mut turn_message = 0;
     let mut pending_diffs: BTreeMap<String, (bool, String)> = BTreeMap::new();
     let mut turn_diffs: BTreeMap<usize, String> = BTreeMap::new();
@@ -1174,6 +1239,7 @@ fn screen_loop(
     let mut history_area = Rect::default();
     let mut right_area = Rect::default();
     let mut detail_top: Option<usize> = None;
+    let mut detail_first_row = 0;
     let mut pending_event = None;
 
     loop {
@@ -1181,6 +1247,7 @@ fn screen_loop(
             while busy {
                 match chat.events.try_recv() {
                     Ok(ChatEvent::Text(text)) if !text.is_empty() => {
+                        output_started.get_or_insert_with(Instant::now);
                         let index = *reply_index.get_or_insert_with(|| {
                             let id = message.len();
                             message.push(Message { id, role: Role::Agent, text: String::new() });
@@ -1189,12 +1256,18 @@ fn screen_loop(
                             }
                             id
                         });
-                        crate::fx::append_reply(&mut message[index].text, &text, &mut after_tool);
+                        if let Some(at) = crate::fx::append_reply(&mut message[index].text, &text, &mut after_tool) {
+                            tool_markers.entry(message[index].id).or_default().push(at);
+                        }
                         history_layout.invalidate_from(index);
                     }
                     Ok(ChatEvent::Text(_)) => {}
                     Ok(ChatEvent::Tool(mut tool)) => {
                         after_tool |= tool.starts_call;
+                        if tool.starts_call {
+                            output_started = None;
+                        }
+                        turn_tools.insert(tool.id.clone());
                         let id = tool.id.clone();
                         let diffs = tool.diffs.take();
                         record_tool(&mut tools, tool);
@@ -1236,10 +1309,16 @@ fn screen_loop(
                         match result {
                             Ok((id, history)) => {
                                 current_session = id;
+                                tool_markers.clear();
                                 message = history.into_iter().enumerate().map(|(id, item)| {
                                     let (role, text) = match item {
                                         HistoryMessage::User(text) => (Role::User, text),
-                                        HistoryMessage::Agent(text) => (Role::Agent, text),
+                                        HistoryMessage::Agent(text, markers) => {
+                                            if !markers.is_empty() {
+                                                tool_markers.insert(id, markers);
+                                            }
+                                            (Role::Agent, text)
+                                        }
                                     };
                                     Message { id, role, text }
                                 }).collect();
@@ -1267,7 +1346,9 @@ fn screen_loop(
                     }
                     Ok(ChatEvent::Done(result)) => {
                         busy = false;
-                        turn_started = None;
+                        turn_active = false;
+                        output_started = None;
+                        turn_tools.clear();
                         let diff = std::mem::take(&mut pending_diffs).into_values()
                             .filter_map(|(completed, text)| completed.then_some(text))
                             .collect::<Vec<_>>().join("\n");
@@ -1357,6 +1438,19 @@ fn screen_loop(
             } else {
                 area
             };
+
+            let [area, status_area] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+            let elapsed = output_started.map(|started| started.elapsed());
+            let status: std::borrow::Cow<'_, str> = if let Some(err) = &editor_error {
+                terminal_text(err).into()
+            } else if turn_active {
+                active_tool(&tools, &turn_tools).unwrap_or(if elapsed.is_some() { "writing" } else { "thinking" }).into()
+            } else if busy {
+                "sessions".into()
+            } else {
+                "Ready".into()
+            };
+            frame.render_widget(chat_separator(&status, usize::from(status_area.width), elapsed), status_area);
 
             let workspace = if send_preview.is_none() {
                 let keys = if chat.is_some() { "ホーム（w） コメント（p） ログ（a） セッション（s）\nNote（n） Git（t） 差分（d）" } else { "ホーム（w） コメント（p）\nNote（n） Git（t）" };
@@ -1547,17 +1641,14 @@ fn screen_loop(
             }
             viewport_width = area.width;
             
-            let title = editor_error.as_ref().map_or_else(
-                || chat_title(turn_started.map(|started| started.elapsed()), opened.is_some()),
-                |err: &String| Line::raw(terminal_text(err)),
-            );
             if let Some(index) = opened {
                 let entry = &message[index];
                 
                 let wrapped = wrap_lines(&entry.text, text_width(&entry.role, area.width)); 
                 cursor.clamp(&wrapped);
 
-                let visible_rows = usize::from(area.height.saturating_sub(1));
+                let bordered = matches!(entry.role, Role::User) && area.width >= 3;
+                let visible_rows = usize::from(area.height.saturating_sub(u16::from(bordered && area.height >= 2)));
                 let max_top = wrapped.len().saturating_sub(visible_rows);
                 let first_row = if let Some(top) = &mut detail_top {
                     *top = (*top).min(max_top);
@@ -1565,13 +1656,14 @@ fn screen_loop(
                 } else {
                     cursor.row.saturating_sub(visible_rows.saturating_sub(1))
                 };
+                detail_first_row = first_row;
                 let highlight = Style::default().add_modifier(Modifier::REVERSED);
 
                 let current = (cursor.row, cursor.col);
                 let anchor = selection_anchor.unwrap_or(current);
                 let range = anchor.min(current)..=anchor.max(current);
 
-                let lines = quote_lines(entry, text_width(&entry.role, area.width), &[], true);
+                let lines = quote_lines(entry, text_width(&entry.role, area.width), &[], true, &[]);
                 let block_width = lines.iter().map(Line::width).max().unwrap_or(0);
                 let lines = lines.into_iter().enumerate().skip(first_row).take(visible_rows)
                     .map(|(row, mut line)| {
@@ -1588,15 +1680,18 @@ fn screen_loop(
                         line
                     }).collect();
 
-                let body = Paragraph::new(place_message(lines, &entry.role, area.width, block_width))
-                    .block(pane_header(title));
+                let mut text = place_message(lines, &entry.role, area.width, block_width);
+                if bordered && first_row + visible_rows < wrapped.len() {
+                    text.lines.pop();
+                }
+                let body = Paragraph::new(text);
                 
                 frame.render_widget(body, area);
                 return;
             }
             
-            let height = usize::from(area.height.saturating_sub(1));
-            history_layout.update(&message, area.width, &comments);
+            let height = usize::from(area.height);
+            history_layout.update(&message, area.width, &comments, &tool_markers);
             let rows = history_layout.rows();
             let selection = history_layout.messages.get(selected).cloned().unwrap_or(0..0);
             let (selected_start, selected_end) = (selection.start, selection.end);
@@ -1615,14 +1710,14 @@ fn screen_loop(
             };
             let visible = rows[top_row..rows.len().min(top_row + height)].to_vec();
 
-            let list = Paragraph::new(visible).block(pane_header(title));
+            let list = Paragraph::new(visible);
             let start = selected_start.max(top_row);
             let end = selected_end.min(top_row + height);
 
             if !composing && start < end {
                 let highlight_area = Rect::new(
                     area.x,
-                    area.y + 1 + (start - top_row) as u16,
+                    area.y + (start - top_row) as u16,
                     area.width,
                     (end - start) as u16,
                 );
@@ -1694,7 +1789,7 @@ fn screen_loop(
                 };
                 if target == 1 && send_preview.is_none() && workspace_view != Workspace::Sessions {
                     if opened.is_some() {
-                        let top = detail_top.get_or_insert_with(|| cursor.row.saturating_sub(usize::from(history_area.height.saturating_sub(2))));
+                        let top = detail_top.get_or_insert(detail_first_row);
                         scroll(top, 3 * count);
                     } else {
                         follow_tail = false;
@@ -1746,7 +1841,7 @@ fn screen_loop(
                         opened = None;
                         selection_anchor = None;
                         follow_tail = true;
-                        turn_started = Some(Instant::now());
+                        turn_active = true;
                         turn_message = selected;
                         busy = true;
                     }
@@ -1987,7 +2082,7 @@ fn screen_loop(
                             opened = None;
                             selection_anchor = None;
                             follow_tail = true;
-                            turn_started = Some(Instant::now());
+                            turn_active = true;
                             turn_message = selected;
                             busy = true;
                         }

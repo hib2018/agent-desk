@@ -206,7 +206,7 @@ fn parses_session_updates_with_timezones() {
 
 pub enum HistoryMessage {
     User(String),
-    Agent(String),
+    Agent(String, Vec<usize>),
 }
 
 pub struct FxSession {
@@ -469,23 +469,27 @@ fn session_request(
     }
 }
 
-pub(crate) fn append_reply(reply: &mut String, text: &str, after_tool: &mut bool) {
+pub(crate) fn append_reply(reply: &mut String, text: &str, after_tool: &mut bool) -> Option<usize> {
     if text.is_empty() {
-        return;
+        return None;
     }
+    let mut boundary = None;
     // 改行だけの断片では区切りを確定せず、次の本文までに届いた空行も数える。
     if *after_tool && !text.trim_matches(['\r', '\n']).is_empty() {
         *after_tool = false;
-        if !reply.trim().is_empty() {
-            let trailing = &reply[reply.trim_end().len()..];
+        let previous_end = reply.trim_end().len();
+        if previous_end > 0 {
+            let trailing = &reply[previous_end..];
             let leading = &text[..text.len() - text.trim_start().len()];
             let breaks = trailing.bytes().chain(leading.bytes()).filter(|&b| b == b'\n').count();
             for _ in breaks..2 {
                 reply.push('\n');
             }
+            boundary = Some(previous_end);
         }
     }
     reply.push_str(text);
+    boundary.and_then(|end| reply[end..].find('\n').map(|line| end + line + 1))
 }
 
 fn replay_message(history: &mut Vec<HistoryMessage>, after_tool: &mut bool, session_id: &str, params: &Value) {
@@ -511,10 +515,12 @@ fn replay_message(history: &mut Vec<HistoryMessage>, after_tool: &mut bool, sess
                 history.push(HistoryMessage::User(text.to_owned()));
             }
         }
-        (Some("agent_message_chunk"), Some(HistoryMessage::Agent(message))) => append_reply(message, text, after_tool),
+        (Some("agent_message_chunk"), Some(HistoryMessage::Agent(message, markers))) => {
+            markers.extend(append_reply(message, text, after_tool));
+        }
         (Some("agent_message_chunk"), _) => {
             *after_tool = false;
-            history.push(HistoryMessage::Agent(text.to_owned()));
+            history.push(HistoryMessage::Agent(text.to_owned(), Vec::new()));
         }
         _ => {}
     }
@@ -531,8 +537,8 @@ fn history_only_replays_messages_for_requested_session() {
             "sessionUpdate": kind, "content": { "type": "text", "text": text }
         }}));
     }
-    assert!(matches!(history.as_slice(), [HistoryMessage::User(user), HistoryMessage::Agent(agent)]
-        if user == "問" && agent == "前\n\n返答"));
+    assert!(matches!(history.as_slice(), [HistoryMessage::User(user), HistoryMessage::Agent(agent, markers)]
+        if user == "問" && agent == "前\n\n返答" && markers == &["前\n".len()]));
 }
 
 #[test]
@@ -548,9 +554,9 @@ fn tool_boundary_does_not_duplicate_existing_line_breaks() {
         let mut reply = before.to_owned();
         let mut after_tool = true;
         append_reply(&mut reply, "", &mut after_tool);
-        for chunk in chunks {
-            append_reply(&mut reply, chunk, &mut after_tool);
-        }
+        let markers: Vec<_> = chunks.iter().filter_map(|chunk| append_reply(&mut reply, chunk, &mut after_tool)).collect();
+        let expected_marker = expected.find('\n').map(|at| at + 1);
+        assert_eq!(markers, expected_marker.into_iter().collect::<Vec<_>>());
         append_reply(&mut reply, "続き", &mut after_tool);
         assert_eq!(reply, format!("{expected}続き"));
     }
