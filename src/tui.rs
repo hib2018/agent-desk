@@ -1,4 +1,4 @@
-use crate::workspace::{self, NOTE_PATH};
+use crate::workspace::{self, NOTE_PATH, skill_name_char};
 use crate::fx::{FxSession, HistoryMessage, PermissionRequest, PromptEvent, SessionInfo, ToolUpdate, terminal_text};
 use crate::{Message, Role};
 use crossterm::{cursor::SetCursorStyle, execute};
@@ -1094,6 +1094,16 @@ impl Composer {
         (row, column)
     }
 
+    fn select_skill(&mut self, name: &str) -> bool {
+        if name.is_empty() || name.len() > 64 || !name.chars().all(skill_name_char) {
+            return false;
+        }
+        self.text.insert_str(0, &format!("${name} "));
+        self.cursor += name.len() + 2;
+        self.preferred_column = None;
+        true
+    }
+
     fn paste(&mut self, text: &str) {
         let text: String = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ")
             .chars().filter(|ch| *ch == '\n' || !ch.is_control()).collect();
@@ -1157,6 +1167,20 @@ impl Composer {
     }
 }
 
+fn matching_skills<'a>(skills: &'a [workspace::SkillCandidate], query: &str) -> impl Iterator<Item = &'a workspace::SkillCandidate> {
+    let query = query.to_ascii_lowercase();
+    skills.iter().filter(move |skill| skill.name.to_ascii_lowercase().contains(&query))
+}
+
+#[test]
+fn skill_selection_only_edits_the_draft() {
+    let mut input = Composer { text: "本文".into(), cursor: "本".len(), ..Composer::default() };
+    assert!(!input.select_skill("wrong name"));
+    assert!(input.select_skill("review-tests"));
+    assert_eq!(input.text, "$review-tests 本文");
+    assert_eq!(input.cursor, "$review-tests 本".len());
+}
+
 #[test]
 fn composer_wraps_and_moves_by_display_row_and_grapheme() {
     let mut input = Composer { text: "あいx\n\n👩‍💻y".into(), ..Composer::default() };
@@ -1189,6 +1213,7 @@ enum Workspace {
     Comments,
     Activity,
     Sessions,
+    Skills,
     Note,
     Git,
     AgentDiff,
@@ -1201,6 +1226,10 @@ fn screen_loop(
 ) -> io::Result<bool> {
     let mut workspace_view = Workspace::Home;
     let mut home_top: usize = 0;
+    let mut skill_name = String::new();
+    let mut skill_diagnostics: Option<String> = None;
+    let mut skills = Vec::new();
+    let mut skill_selected: usize = 0;
     let mut extra_top = 0usize;
     let mut git_text = String::new();
     let mut push_pending = false;
@@ -1498,7 +1527,7 @@ fn screen_loop(
                 }
                 append_section(&mut lines, width, "コメント", "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 選択（v）\n引用（Enter） / コメント（c）");
                 if chat.is_some() {
-                    append_section(&mut lines, width, "作業スペース", "ログ（a） / 一括送信（b）\nセッション（s）");
+                    append_section(&mut lines, width, "作業スペース", "ログ（a） / 一括送信（b）\nセッション（s） / スキル（$）");
                 }
                 append_section(&mut lines, width, "共通", "スクロール（PgUp/PgDn）\n終了（Ctrl+C ×2）");
                 append_section(&mut lines, width, "作業ツール", "Note（n） / Git（t）\n差分（d） / コードを開く（g）");
@@ -1550,6 +1579,34 @@ fn screen_loop(
                 extra_top = extra_top.min(lines.len().saturating_sub(height));
                 let visible: Vec<_> = lines.into_iter().skip(extra_top).take(height).collect();
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
+            } else if workspace_view == Workspace::Skills {
+                let block = workspace_panel("スキル候補（Tab: 追加 / ?: 診断 / Esc: 戻る）");
+                let inner = block.inner(workspace);
+                let width = usize::from(inner.width).max(1);
+                let height = usize::from(inner.height);
+                let mut lines = Vec::new();
+                if let Some(diagnostics) = &skill_diagnostics {
+                    append_section(&mut lines, width, "fx の読み込み診断", diagnostics);
+                    let top = extra_top.min(lines.len().saturating_sub(height));
+                    lines = lines.into_iter().skip(top).take(height).collect();
+                    extra_top = top;
+                } else {
+                    lines.push(Line::raw(format!("検索: {skill_name}▏")));
+                    let matches: Vec<_> = matching_skills(&skills, &skill_name).collect();
+                    skill_selected = skill_selected.min(matches.len().saturating_sub(1));
+                    if matches.is_empty() {
+                        lines.push(Line::raw(if skill_name.is_empty() { "候補なし · 名前を入力" } else { "候補なし · Tab で手動指定" }));
+                    }
+                    let visible = height.saturating_sub(1);
+                    let top = skill_selected.saturating_sub(visible.saturating_sub(1));
+                    for (index, skill) in matches.into_iter().enumerate().skip(top).take(visible) {
+                        let source = if skill.ambiguous { format!("同名 · {}", skill.source) } else { skill.source.clone() };
+                        let label = format!("${}  {source}  {}", skill.name, skill.description);
+                        let style = if index == skill_selected { Style::default().bg(FOCUS_BG) } else { Style::default() };
+                        lines.push(Line::raw(label).style(style));
+                    }
+                }
+                frame.render_widget(Paragraph::new(lines).block(block), workspace);
             } else if workspace_view == Workspace::Sessions {
                 let status = if busy {
                     "セッション · 読み込み中".to_owned()
@@ -1775,6 +1832,14 @@ fn screen_loop(
         };
         let key = match next {
             Some(Event::Key(key)) => key,
+            Some(Event::Paste(text)) if workspace_view == Workspace::Skills && skill_diagnostics.is_none() => {
+                let name = text.trim().trim_start_matches('$');
+                if !name.is_empty() && name.chars().all(skill_name_char) && skill_name.len() + name.len() <= 64 {
+                    skill_name.push_str(name);
+                    skill_selected = 0;
+                }
+                continue;
+            }
             Some(Event::Paste(text)) if draft.is_some() => {
                 if let Some(draft) = &mut draft {
                     draft.extend(text.chars().map(|ch| if matches!(ch, '\n' | '\t') { ' ' } else { ch })
@@ -1831,7 +1896,11 @@ fn screen_loop(
                             continue;
                         }
                         Workspace::Sessions => continue,
-                        Workspace::Note | Workspace::Git | Workspace::AgentDiff => &mut extra_top,
+                        Workspace::Skills if skill_diagnostics.is_none() => {
+                            scroll(&mut skill_selected, count);
+                            continue;
+                        }
+                        Workspace::Skills | Workspace::Note | Workspace::Git | Workspace::AgentDiff => &mut extra_top,
                     };
                     scroll(offset, 3 * count);
                 }
@@ -1875,6 +1944,46 @@ fn screen_loop(
                 KeyCode::PageUp | KeyCode::PageDown => {}
                 _ => continue,
             }
+        }
+
+        if workspace_view == Workspace::Skills {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('?') if skill_diagnostics.is_some() => {
+                    skill_diagnostics = None;
+                }
+                KeyCode::Esc => workspace_view = Workspace::Home,
+                KeyCode::Char('?') if key.kind == KeyEventKind::Press
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) => {
+                    skill_diagnostics = Some(workspace::skill_diagnostics().unwrap_or_else(|err| format!("診断できません: {err}")));
+                    extra_top = 0;
+                }
+                KeyCode::PageUp | KeyCode::Up if skill_diagnostics.is_some() => extra_top = extra_top.saturating_sub(5),
+                KeyCode::PageDown | KeyCode::Down if skill_diagnostics.is_some() => extra_top = extra_top.saturating_add(5),
+                _ if skill_diagnostics.is_some() => {}
+                KeyCode::Up => skill_selected = skill_selected.saturating_sub(1),
+                KeyCode::Down => skill_selected = skill_selected.saturating_add(1),
+                KeyCode::PageUp => skill_selected = skill_selected.saturating_sub(10),
+                KeyCode::PageDown => skill_selected = skill_selected.saturating_add(10),
+                KeyCode::Tab if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                    let name = match matching_skills(&skills, &skill_name).nth(skill_selected) {
+                        Some(skill) if skill.ambiguous => continue,
+                        Some(skill) => &skill.name,
+                        None => &skill_name,
+                    };
+                    if input.select_skill(name) {
+                        workspace_view = Workspace::Home;
+                        composing = true;
+                    }
+                }
+                KeyCode::Backspace => { skill_name.pop(); skill_selected = 0; }
+                KeyCode::Char(ch) if skill_name_char(ch) && skill_name.len() < 64
+                    && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                    skill_name.push(ch);
+                    skill_selected = 0;
+                }
+                _ => {}
+            }
+            continue;
         }
 
         if workspace_view == Workspace::Sessions {
@@ -1958,6 +2067,16 @@ fn screen_loop(
 
         let shortcut = !composing && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         match key.code {
+            KeyCode::Char('$') if chat.is_some() && !composing && draft.is_none()
+                && key.kind == KeyEventKind::Press && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) => {
+                skill_name.clear();
+                extra_top = 0;
+                skill_selected = 0;
+                skill_diagnostics = None;
+                skills = workspace::skill_candidates().unwrap_or_default();
+                workspace_view = Workspace::Skills;
+                continue;
+            }
             KeyCode::Char('m') if shortcut && !busy && workspace_view == Workspace::Git => {
                 match crate::fcom::Job::start() {
                     Ok(job) => {

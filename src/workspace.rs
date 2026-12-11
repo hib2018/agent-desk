@@ -1,4 +1,4 @@
-use crate::fx::FileDiff;
+use crate::fx::{FileDiff, terminal_text};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -48,6 +48,273 @@ pub fn git_status() -> io::Result<String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub struct SkillCandidate {
+    pub name: String,
+    pub source: String,
+    pub description: String,
+    pub ambiguous: bool,
+}
+
+pub fn skill_name_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')
+}
+
+pub fn skill_candidates() -> io::Result<Vec<SkillCandidate>> {
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|p| p.canonicalize().ok());
+    let fx_home = std::env::var_os("FX_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.as_ref().map(|p| p.join(".fx")));
+    Ok(discover_skills(&cwd, home.as_deref(), fx_home.as_deref()))
+}
+
+fn discover_skills(cwd: &Path, home: Option<&Path>, fx_home: Option<&Path>) -> Vec<SkillCandidate> {
+    const PROJECT: &[&str] = &[
+        ".fx/skills",
+        "skills",
+        ".opencode/skills",
+        ".codex/skills",
+        ".claude/skills",
+        ".agents/skills",
+        ".claw/skills",
+    ];
+    const PERSONAL: &[&str] = &[
+        ".config/opencode/skills",
+        ".codex/skills",
+        ".claude/skills",
+        ".agents/skills",
+        ".claw/skills",
+    ];
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut scan = |root: PathBuf, source: &str, owner: Option<&Path>| {
+        let Ok(canonical_root) = root.canonicalize() else {
+            return;
+        };
+        if owner.is_some_and(|owner| !canonical_root.starts_with(owner))
+            || owner.is_none() && root.symlink_metadata().is_ok_and(|meta| meta.is_symlink())
+        {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&canonical_root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let Ok(directory) = entry.path().canonicalize() else {
+                continue;
+            };
+            // 互換ルートのリンクは、fx が既定で許容する範囲だけを候補にする。
+            if !kind.is_dir()
+                && !(kind.is_symlink() && owner.is_some_and(|owner| directory.starts_with(owner)))
+            {
+                continue;
+            }
+            let file = directory.join("SKILL.md");
+            if !file.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                || !seen.insert(file.clone())
+            {
+                continue;
+            }
+            let Some(fallback) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some((name, description)) = skill_metadata(&file, &fallback) else {
+                continue;
+            };
+            candidates.push(SkillCandidate {
+                name,
+                source: source.to_owned(),
+                description,
+                ambiguous: false,
+            });
+        }
+    };
+    for path in cwd.ancestors().take_while(|path| Some(*path) != home) {
+        for root in PROJECT {
+            scan(path.join(root), &format!("project · {root}"), Some(path));
+        }
+    }
+    if let Some(path) = fx_home {
+        scan(path.join("skills"), "fx · 個人", None);
+    }
+    if let Some(path) = home {
+        for root in PERSONAL {
+            scan(path.join(root), &format!("個人 · {root}"), Some(path));
+        }
+    }
+    candidates.sort_by_key(|item| (item.name.to_ascii_lowercase(), item.source.clone()));
+    let mut counts = std::collections::HashMap::new();
+    for skill in &candidates {
+        *counts.entry(skill.name.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    for skill in &mut candidates {
+        skill.ambiguous = counts[&skill.name.to_ascii_lowercase()] > 1;
+    }
+    candidates
+}
+
+fn skill_metadata(path: &Path, fallback: &str) -> Option<(String, String)> {
+    let mut head = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(16 * 1024)
+        .read_to_end(&mut head)
+        .ok()?;
+    let text = String::from_utf8_lossy(&head);
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    let (name, description) = if lines.next().is_some_and(|line| line.trim() == "---") {
+        let mut name = None;
+        let mut description = "";
+        let mut closed = false;
+        for line in lines {
+            if line.trim() == "---" {
+                closed = true;
+                break;
+            }
+            if let Some((field, value)) = line.split_once(':') {
+                let value = value.trim();
+                let unquote = |quote| {
+                    value
+                        .strip_prefix(quote)
+                        .and_then(|s| s.strip_suffix(quote))
+                };
+                let value = unquote('"').or_else(|| unquote('\'')).unwrap_or(value);
+                match field {
+                    "name" => name = Some(value),
+                    "description" if !value.starts_with(['|', '>']) => description = value,
+                    _ => {}
+                }
+            }
+        }
+        if !closed {
+            return None;
+        }
+        (name?, description)
+    } else {
+        (fallback, "")
+    };
+    if name.is_empty() || name.len() > 64 || !name.chars().all(skill_name_char) {
+        return None;
+    }
+    Some((
+        name.to_owned(),
+        terminal_text(&description.chars().take(100).collect::<String>()),
+    ))
+}
+
+#[test]
+fn skill_candidates_include_fx_and_project_without_ambiguous_selection() {
+    let temp = std::env::temp_dir().join(format!(
+        "agent-desk-skills-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let home = temp.join("home");
+    let cwd = home.join("project");
+    let fx = temp.join("profile");
+    for (root, folder, text) in [
+        (
+            fx.join("skills"),
+            "personal",
+            "---\nname: task\ndescription: Run checks\n---\nbody",
+        ),
+        (cwd.join(".fx/skills"), "task", "# Project task"),
+        (home.join(".codex/skills"), "other", "# Other"),
+        (
+            cwd.join("skills"),
+            "broken",
+            "---\ndescription: no name\n---",
+        ),
+    ] {
+        let folder = root.join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("SKILL.md"), text).unwrap();
+    }
+    let found = discover_skills(
+        &cwd.canonicalize().unwrap(),
+        Some(&home.canonicalize().unwrap()),
+        Some(&fx),
+    );
+    std::fs::remove_dir_all(temp).unwrap();
+    assert_eq!(
+        found
+            .iter()
+            .map(|s| (s.name.as_str(), s.ambiguous))
+            .collect::<Vec<_>>(),
+        [("other", false), ("task", true), ("task", true)]
+    );
+    assert!(
+        found
+            .iter()
+            .any(|s| s.source == "fx · 個人" && s.description == "Run checks")
+    );
+}
+
+pub fn skill_diagnostics() -> io::Result<String> {
+    let output = Command::new("fx")
+        .args(["doctor", "skills", "--json"])
+        .output()?;
+    format_skill_diagnostics(&output.stdout).map_err(|err| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.trim().is_empty() {
+            err
+        } else {
+            io::Error::other(terminal_text(stderr.trim()))
+        }
+    })
+}
+
+fn format_skill_diagnostics(output: &[u8]) -> io::Result<String> {
+    let report: serde_json::Value = serde_json::from_slice(output)?;
+    let checks = report["checks"]
+        .as_array()
+        .filter(|_| report["kind"] == "doctor")
+        .ok_or_else(|| io::Error::other("fx doctor の応答が不正です"))?;
+    let mut issues = Vec::new();
+    for check in checks {
+        if check["area"] != "skills" || check["status"] == "ok" {
+            continue;
+        }
+        let Some(detail) = check["detail"].as_str() else {
+            continue;
+        };
+        let detail = terminal_text(detail);
+        issues.push(if let Some(fix) = check["fix"].as_str() {
+            format!("{detail}\n  対処: {}", terminal_text(fix))
+        } else {
+            detail
+        });
+    }
+    Ok(if issues.is_empty() {
+        "スキルの読み込み警告はありません。".into()
+    } else {
+        issues.join("\n\n")
+    })
+}
+
+#[test]
+fn skill_doctor_formats_only_skill_issues() {
+    let report = serde_json::json!({"kind": "doctor", "checks": [
+        {"area": "skills", "status": "ok", "detail": "healthy"},
+        {"area": "skills", "status": "warn", "detail": "bad\nlink", "fix": "repair"},
+        {"area": "auth", "status": "fail", "detail": "unrelated"},
+    ]});
+    assert_eq!(
+        format_skill_diagnostics(report.to_string().as_bytes()).unwrap(),
+        "bad\\nlink\n  対処: repair"
+    );
+    assert!(format_skill_diagnostics(b"not json").is_err());
 }
 
 pub fn code_location(text: &str) -> Option<(&str, u32, u32)> {
