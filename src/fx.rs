@@ -14,6 +14,7 @@ pub struct ToolUpdate {
     pub id: String,
     pub starts_call: bool,
     pub title: Option<String>,
+    pub target: Option<String>,
     pub kind: Option<String>,
     pub status: Option<String>,
     pub diffs: Option<Vec<FileDiff>>,
@@ -39,15 +40,42 @@ impl ToolUpdate {
     fn parse(update: &Value) -> Option<Self> {
         let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
         let field = |key: &str| update[key].as_str().filter(|s| !s.is_empty()).map(terminal_text);
+        let nonempty = |value: &'_ Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+        let input = &update["rawInput"];
+        let query = (update["kind"] == "search").then(|| {
+            [&input["query"], &input["pattern"]].into_iter().find(|value| nonempty(value)).and_then(Value::as_str)
+        }).flatten();
+        // 状態行にはファイル位置と検索対象だけを抜き出し、コマンドや引数全体は転記しない。
+        let path = update["locations"].as_array().and_then(|locations| {
+            locations.iter().map(|location| &location["path"]).find(|value| nonempty(value)).and_then(Value::as_str)
+        }).or_else(|| {
+            matches!(update["kind"].as_str(), Some("read" | "edit" | "search"))
+                .then(|| input["path"].as_str().filter(|_| nonempty(&input["path"]))).flatten()
+        });
+        let target = query.map(terminal_text).or_else(|| path.map(|path| {
+            let relative = std::env::current_dir().ok().and_then(|cwd| {
+                std::path::Path::new(path).strip_prefix(cwd).ok().and_then(|path| path.to_str().filter(|path| !path.is_empty()))
+            });
+            terminal_text(relative.unwrap_or(path))
+        }));
         Some(Self {
             id: id.to_owned(),
             starts_call: update["sessionUpdate"] == "tool_call",
             title: field("title"),
+            target,
             kind: field("kind"),
             status: field("status"),
             diffs: update["content"].as_array().map(|content| content.iter().filter_map(FileDiff::parse).collect()),
         })
     }
+}
+
+#[test]
+fn tool_updates_only_extract_displayable_targets() {
+    let target = |value| ToolUpdate::parse(&value).unwrap().target;
+    assert_eq!(target(json!({"toolCallId":"t", "kind":"read", "locations":[{"path":"src/tui.rs"}]})).as_deref(), Some("src/tui.rs"));
+    assert_eq!(target(json!({"toolCallId":"t", "kind":"search", "rawInput":{"pattern":"result\nnext"}})).as_deref(), Some("result\\nnext"));
+    assert_eq!(target(json!({"toolCallId":"t", "kind":"execute", "rawInput":{"command":"hidden"}})), None);
 }
 
 #[derive(Clone)]

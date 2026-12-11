@@ -182,6 +182,9 @@ fn record_tool(tools: &mut Vec<ToolUpdate>, update: ToolUpdate) {
         if update.title.is_some() {
             tool.title = update.title;
         }
+        if update.target.is_some() {
+            tool.target = update.target;
+        }
         if update.kind.is_some() {
             tool.kind = update.kind;
         }
@@ -201,14 +204,15 @@ fn tool_status_updates_one_row_without_erasing_title() {
     let mut tools = Vec::new();
     record_tool(&mut tools, ToolUpdate {
         id: "one".into(), starts_call: true, title: Some("ファイルを読む".into()),
-        kind: Some("read".into()), status: Some("in_progress".into()), diffs: None,
+        kind: Some("read".into()), target: Some("src/tui.rs".into()), status: Some("in_progress".into()), diffs: None,
     });
     record_tool(&mut tools, ToolUpdate {
-        id: "one".into(), starts_call: false, title: None, kind: None, status: Some("completed".into()), diffs: None,
+        id: "one".into(), starts_call: false, title: None, target: None, kind: None, status: Some("completed".into()), diffs: None,
     });
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].title.as_deref(), Some("ファイルを読む"));
     assert_eq!(tools[0].status.as_deref(), Some("completed"));
+    assert_eq!(tools[0].target.as_deref(), Some("src/tui.rs"));
 }
 
 pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
@@ -457,19 +461,26 @@ fn pane_header(title: impl Into<Line<'static>>) -> Block<'static> {
     Block::default().title(title).title_style(Style::default().add_modifier(Modifier::BOLD))
 }
 
-fn active_tool<'a>(tools: &'a [ToolUpdate], turn_tools: &BTreeSet<String>) -> Option<&'a str> {
-    tools.iter().rev().find(|tool| {
+fn active_tool<'a>(tools: &'a [ToolUpdate], turn_tools: &BTreeSet<String>) -> Option<std::borrow::Cow<'a, str>> {
+    let tool = tools.iter().rev().find(|tool| {
         turn_tools.contains(&tool.id) && matches!(tool.status.as_deref(), None | Some("pending" | "in_progress"))
-    }).map(|tool| match tool.kind.as_deref() {
+    })?;
+    let kind = match tool.kind.as_deref() {
         Some("execute") => "run",
         Some(kind) if kind != "other" => kind,
-        _ => tool.title.as_deref().unwrap_or("tool"),
+        _ => "tool",
+    };
+    let target = tool.target.as_deref().or(tool.title.as_deref())
+        .filter(|target| !target.eq_ignore_ascii_case(kind) && !tool.kind.as_deref().is_some_and(|name| target.eq_ignore_ascii_case(name)));
+    Some(match target {
+        Some(target) => format!("{kind} · {target}").into(),
+        None => kind.into(),
     })
 }
 
 fn chat_separator(status: &str, width: usize, elapsed: Duration) -> Line<'static> {
     let label: String = Span::raw(status).styled_graphemes(Style::default())
-        .scan(width.saturating_sub(3), |remaining, glyph| {
+        .scan(width.saturating_sub(2 + (width / 4).clamp(1, 7)), |remaining, glyph| {
             let cells = Span::raw(glyph.symbol).width();
             *remaining = remaining.checked_sub(cells)?;
             Some(glyph.symbol)
@@ -517,12 +528,15 @@ fn chat_separator_keeps_the_rule_still_and_moves_an_accent_except_when_ready() {
 fn chat_shows_only_tools_that_are_active_in_the_current_turn() {
     let mut tools = Vec::new();
     for (id, kind, status) in [("stale", "edit", "in_progress"), ("one", "read", "in_progress"), ("two", "search", "pending")] {
-        tools.push(ToolUpdate { id: id.into(), starts_call: true, title: None, kind: Some(kind.into()), status: Some(status.into()), diffs: None });
+        tools.push(ToolUpdate { id: id.into(), starts_call: true, title: None, target: None, kind: Some(kind.into()), status: Some(status.into()), diffs: None });
     }
+    tools[1].title = Some("Read".into());
+    tools[1].target = Some("src/tui.rs".into());
+    tools[2].title = Some("symbol".into());
     let turn_tools = BTreeSet::from(["one".into(), "two".into()]);
-    assert_eq!(active_tool(&tools, &turn_tools), Some("search"));
+    assert_eq!(active_tool(&tools, &turn_tools).as_deref(), Some("search · symbol"));
     tools[2].status = Some("completed".into());
-    assert_eq!(active_tool(&tools, &turn_tools), Some("read"));
+    assert_eq!(active_tool(&tools, &turn_tools).as_deref(), Some("read · src/tui.rs"));
     tools[1].status = Some("failed".into());
     assert_eq!(active_tool(&tools, &turn_tools), None);
 }
@@ -1488,7 +1502,7 @@ fn screen_loop(
             let status: std::borrow::Cow<'_, str> = if let Some(err) = &editor_error {
                 terminal_text(err).into()
             } else if turn_active {
-                active_tool(&tools, &turn_tools).unwrap_or(if writing { "writing" } else { "thinking" }).into()
+                active_tool(&tools, &turn_tools).unwrap_or_else(|| if writing { "writing".into() } else { "thinking".into() })
             } else if busy {
                 "sessions".into()
             } else if commit_job.is_some() {
