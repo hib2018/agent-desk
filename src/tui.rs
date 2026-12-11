@@ -467,7 +467,7 @@ fn active_tool<'a>(tools: &'a [ToolUpdate], turn_tools: &BTreeSet<String>) -> Op
     })
 }
 
-fn chat_separator(status: &str, width: usize, elapsed: Option<Duration>) -> Line<'static> {
+fn chat_separator(status: &str, width: usize, elapsed: Duration) -> Line<'static> {
     let label: String = Span::raw(status).styled_graphemes(Style::default())
         .scan(width.saturating_sub(3), |remaining, glyph| {
             let cells = Span::raw(glyph.symbol).width();
@@ -476,26 +476,41 @@ fn chat_separator(status: &str, width: usize, elapsed: Option<Duration>) -> Line
         }).collect();
     let label = if label.is_empty() { String::new() } else { format!(" {label} ") };
     let remaining = width.saturating_sub(Span::raw(&label).width());
-    let (rule, color) = if let Some(elapsed) = elapsed {
-        let wave = ['▁', '▂', '▃', '▄', '▅', '▄', '▃', '▂'];
-        let phase = (elapsed.as_millis() / 90 % wave.len() as u128) as usize;
-        ((0..remaining).map(|i| wave[(i + wave.len() - phase) % wave.len()]).collect(), Color::Cyan)
+    let muted = Style::default().fg(Color::DarkGray);
+    let mut spans = vec![Span::raw(label)];
+    if status == "Ready" {
+        spans.push(Span::styled("─".repeat(remaining), muted));
     } else {
-        ("─".repeat(remaining), Color::DarkGray)
-    };
-    Line::from(vec![Span::raw(label), Span::styled(rule, Style::default().fg(color))])
+        let phase = (elapsed.as_millis() / 80 % (remaining as u128 + 12)) as usize;
+        let from = phase.saturating_sub(5).min(remaining);
+        let center = phase.saturating_sub(2).min(remaining);
+        let after = phase.saturating_sub(1).min(remaining);
+        let end = phase.min(remaining);
+        let tint = Style::default().fg(Color::Cyan);
+        let glow = tint.add_modifier(Modifier::DIM);
+        for (len, style) in [(from, muted), (center - from, glow), (after - center, tint),
+            (end - after, glow), (remaining - end, muted)] {
+            if len > 0 {
+                spans.push(Span::styled("─".repeat(len), style));
+            }
+        }
+    }
+    Line::from(spans)
 }
 
 #[test]
-fn chat_separator_is_one_row_and_animates_only_during_output() {
-    let idle = chat_separator("Ready", 15, None);
-    assert_eq!(idle.to_string(), " Ready ────────");
-    let a = chat_separator("writing", 15, Some(Duration::ZERO));
-    let b = chat_separator("writing", 15, Some(Duration::from_millis(90)));
-    assert_eq!(a.width(), 15);
-    assert_eq!(b.width(), 15);
-    assert_ne!(a.to_string(), b.to_string());
-    assert_eq!(chat_separator("長い操作名", 6, None).width(), 6);
+fn chat_separator_keeps_the_rule_still_and_moves_an_accent_except_when_ready() {
+    let idle = chat_separator("Ready", 18, Duration::ZERO);
+    assert_eq!(idle.to_string(), " Ready ───────────");
+    assert_eq!(idle, chat_separator("Ready", 18, Duration::from_millis(400)));
+    for status in ["thinking", "read", "search", "writing", "sessions", "commit plan", "エラー"] {
+        let a = chat_separator(status, 24, Duration::from_millis(400));
+        let b = chat_separator(status, 24, Duration::from_millis(480));
+        assert_eq!(a.width(), 24);
+        assert_eq!(a.to_string(), b.to_string());
+        assert_ne!(a, b);
+    }
+    assert_eq!(chat_separator("長い操作名", 6, Duration::ZERO).width(), 6);
 }
 
 #[test]
@@ -1211,7 +1226,8 @@ fn screen_loop(
     let mut after_tool = false;
     let mut tool_markers = BTreeMap::<usize, Vec<usize>>::new();
     let mut turn_active = false;
-    let mut output_started: Option<Instant> = None;
+    let mut writing = false;
+    let separator_clock = Instant::now();
     let mut turn_tools = BTreeSet::new();
     let mut turn_message = 0;
     let mut pending_diffs: BTreeMap<String, (bool, String)> = BTreeMap::new();
@@ -1247,7 +1263,7 @@ fn screen_loop(
             while busy {
                 match chat.events.try_recv() {
                     Ok(ChatEvent::Text(text)) if !text.is_empty() => {
-                        output_started.get_or_insert_with(Instant::now);
+                        writing = true;
                         let index = *reply_index.get_or_insert_with(|| {
                             let id = message.len();
                             message.push(Message { id, role: Role::Agent, text: String::new() });
@@ -1265,7 +1281,7 @@ fn screen_loop(
                     Ok(ChatEvent::Tool(mut tool)) => {
                         after_tool |= tool.starts_call;
                         if tool.starts_call {
-                            output_started = None;
+                            writing = false;
                         }
                         turn_tools.insert(tool.id.clone());
                         let id = tool.id.clone();
@@ -1347,7 +1363,7 @@ fn screen_loop(
                     Ok(ChatEvent::Done(result)) => {
                         busy = false;
                         turn_active = false;
-                        output_started = None;
+                        writing = false;
                         turn_tools.clear();
                         let diff = std::mem::take(&mut pending_diffs).into_values()
                             .filter_map(|(completed, text)| completed.then_some(text))
@@ -1440,20 +1456,26 @@ fn screen_loop(
             };
 
             let [area, status_area] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
-            let elapsed = output_started.map(|started| started.elapsed());
             let status: std::borrow::Cow<'_, str> = if let Some(err) = &editor_error {
                 terminal_text(err).into()
             } else if turn_active {
-                active_tool(&tools, &turn_tools).unwrap_or(if elapsed.is_some() { "writing" } else { "thinking" }).into()
+                active_tool(&tools, &turn_tools).unwrap_or(if writing { "writing" } else { "thinking" }).into()
             } else if busy {
                 "sessions".into()
+            } else if commit_job.is_some() {
+                match commit_state {
+                    CommitState::Planning => "commit plan",
+                    CommitState::Review(_) => "review commit",
+                    CommitState::Cancelling => "cancelling",
+                    CommitState::Applying => "committing",
+                }.into()
             } else {
                 "Ready".into()
             };
-            frame.render_widget(chat_separator(&status, usize::from(status_area.width), elapsed), status_area);
+            frame.render_widget(chat_separator(&status, usize::from(status_area.width), separator_clock.elapsed()), status_area);
 
             let workspace = if send_preview.is_none() {
-                let keys = if chat.is_some() { "ホーム（w） コメント（p） ログ（a） セッション（s）\nNote（n） Git（t） 差分（d）" } else { "ホーム（w） コメント（p）\nNote（n） Git（t）" };
+                let keys = if chat.is_some() { "ホーム（w） コメント（p） ログ（a） セッション（s）\nスキル（$） Note（n） Git（t） 差分（d）" } else { "ホーム（w） コメント（p）\nNote（n） Git（t）" };
                 let lines: Vec<_> = panel_lines(keys, usize::from(workspace.width).max(1)).collect();
                 let [bar, body] = Layout::vertical([
                     Constraint::Length(lines.len() as u16), Constraint::Min(0),
@@ -1732,6 +1754,8 @@ fn screen_loop(
         
         let timeout = if busy || commit_job.is_some() {
             Some(Duration::from_millis(30))
+        } else if editor_error.is_some() {
+            Some(Duration::from_millis(100))
         } else if matches!(workspace_view, Workspace::Activity | Workspace::Note) {
             Some(Duration::from_millis(250))
         } else {
