@@ -40,20 +40,28 @@ impl FileDiff {
 impl ToolUpdate {
     fn parse(update: &Value) -> Option<Self> {
         let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
-        let field = |key: &str| update[key].as_str().filter(|s| !s.is_empty()).map(terminal_text);
-        let nonempty = |value: &'_ Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+        fn text(value: &Value) -> Option<&str> {
+            value.as_str().map(str::trim).filter(|s| !s.is_empty())
+        }
+        let field = |key: &str| text(&update[key]).map(terminal_text);
         let input = &update["rawInput"];
-        let query = (update["kind"] == "search").then(|| {
-            [&input["query"], &input["pattern"]].into_iter().find(|value| nonempty(value)).and_then(Value::as_str)
-        }).flatten();
-        // 状態行にはファイル位置と検索対象だけを抜き出し、コマンドや引数全体は転記しない。
+        let kind = if update["name"] == "glob_files" { Some("search") } else { text(&update["kind"]) };
+        let subject = match kind {
+            Some("search") => text(&input["query"]).or_else(|| text(&input["pattern"])),
+            Some("fetch") => text(&input["url"]).and_then(|url| url.split(['?', '#']).next())
+                .filter(|url| !url.is_empty() && !url.contains('@')),
+            // 引数に秘密情報が含まれうるので、状態行にはコマンド名だけを出す。
+            Some("execute") => text(&input["command"]).and_then(|command| command.split_whitespace().next())
+                .filter(|word| word.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(&b))),
+            _ => None,
+        };
         let path = update["locations"].as_array().and_then(|locations| {
-            locations.iter().map(|location| &location["path"]).find(|value| nonempty(value)).and_then(Value::as_str)
+            locations.iter().find_map(|location| text(&location["path"]))
         }).or_else(|| {
-            matches!(update["kind"].as_str(), Some("read" | "edit" | "search"))
-                .then(|| input["path"].as_str().filter(|_| nonempty(&input["path"]))).flatten()
+            matches!(kind, Some("read" | "edit" | "search" | "delete" | "move"))
+                .then(|| text(&input["path"])).flatten()
         });
-        let target = query.map(terminal_text).or_else(|| path.map(|path| {
+        let target = subject.map(terminal_text).or_else(|| path.map(|path| {
             let relative = std::env::current_dir().ok().and_then(|cwd| {
                 std::path::Path::new(path).strip_prefix(cwd).ok().and_then(|path| path.to_str().filter(|path| !path.is_empty()))
             });
@@ -62,11 +70,14 @@ impl ToolUpdate {
         Some(Self {
             id: id.to_owned(),
             starts_call: update["sessionUpdate"] == "tool_call",
-            title: field("title"),
+            title: field("title").or_else(|| field("name")),
             target,
-            kind: field("kind"),
+            kind: kind.map(terminal_text),
             status: field("status"),
-            diffs: update["content"].as_array().map(|content| content.iter().filter_map(FileDiff::parse).collect()),
+            diffs: update["content"].as_array().and_then(|content| {
+                let diffs: Vec<_> = content.iter().filter_map(FileDiff::parse).collect();
+                (!diffs.is_empty()).then_some(diffs)
+            }),
         })
     }
 }
@@ -76,7 +87,10 @@ fn tool_updates_only_extract_displayable_targets() {
     let target = |value| ToolUpdate::parse(&value).unwrap().target;
     assert_eq!(target(json!({"toolCallId":"t", "kind":"read", "locations":[{"path":"src/tui.rs"}]})).as_deref(), Some("src/tui.rs"));
     assert_eq!(target(json!({"toolCallId":"t", "kind":"search", "rawInput":{"pattern":"result\nnext"}})).as_deref(), Some("result\\nnext"));
-    assert_eq!(target(json!({"toolCallId":"t", "kind":"execute", "rawInput":{"command":"hidden"}})), None);
+    assert_eq!(target(json!({"toolCallId":"t", "name":"glob_files", "kind":"read", "rawInput":{"pattern":"src/**/*.rs"}})).as_deref(), Some("src/**/*.rs"));
+    assert_eq!(target(json!({"toolCallId":"t", "kind":"execute", "title":"Running", "rawInput":{"command":"cargo test --token=secret"}})).as_deref(), Some("cargo"));
+    assert_eq!(target(json!({"toolCallId":"t", "kind":"execute", "rawInput":{"command":"TOKEN=secret cargo test"}})), None);
+    assert_eq!(target(json!({"toolCallId":"t", "kind":"fetch", "rawInput":{"url":"https://example.org/docs?token=secret"}})).as_deref(), Some("https://example.org/docs"));
 }
 
 #[derive(Clone)]

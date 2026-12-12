@@ -544,87 +544,91 @@ fn pane_header(title: impl Into<Line<'static>>) -> Block<'static> {
     Block::default().title(title).title_style(Style::default().add_modifier(Modifier::BOLD))
 }
 
-fn active_tool<'a>(tools: &'a [ToolUpdate], turn_tools: &BTreeSet<String>) -> Option<std::borrow::Cow<'a, str>> {
-    let tool = tools.iter().rev().find(|tool| {
-        turn_tools.contains(&tool.id) && matches!(tool.status.as_deref(), None | Some("pending" | "in_progress"))
-    })?;
+fn tool_status<'a>(tools: &'a [ToolUpdate], turn_tools: &BTreeSet<String>, writing: bool) -> Option<std::borrow::Cow<'a, str>> {
+    let mut current = tools.iter().rev().filter(|tool| turn_tools.contains(&tool.id));
+    let mut active = current.clone().filter(|tool| matches!(tool.status.as_deref(), None | Some("pending" | "in_progress")));
+    if let Some(tool) = active.next() {
+        let label = tool_label(tool, false);
+        let others = active.count();
+        return Some(if others == 0 { label } else { format!("+{others} · {label}").into() });
+    }
+    // 開始と完了が同じ描画周期に届く短い操作でも、次の出力まで直前の操作を確認できるようにする。
+    if writing { return None; }
+    current.next().map(|tool| format!("last: {}", tool_label(tool, true)).into())
+}
+
+fn tool_label(tool: &ToolUpdate, finished: bool) -> std::borrow::Cow<'_, str> {
     let kind = match tool.kind.as_deref() {
         Some("execute") => "run",
         Some(kind) if kind != "other" => kind,
         _ => "tool",
     };
-    let activity = match kind {
-        "read" => "reading",
-        "search" => "searching",
-        "edit" => "editing",
-        "run" => "running",
-        "delete" => "deleting",
-        "move" => "moving",
-        "fetch" => "fetching",
+    let activity = match (kind, finished) {
+        ("read", false) => "reading",
+        ("search", false) => "searching",
+        ("edit", false) => "editing",
+        ("run", false) => "running",
+        ("delete", false) => "deleting",
+        ("move", false) => "moving",
+        ("fetch", false) => "fetching",
         _ => kind,
     };
+    if kind == "tool" && tool.target.is_none() {
+        return tool.title.as_deref().unwrap_or(kind).into();
+    }
     let target = tool.target.as_deref().or(tool.title.as_deref())
         .filter(|target| !target.eq_ignore_ascii_case(activity) && !target.eq_ignore_ascii_case(kind)
             && !tool.kind.as_deref().is_some_and(|name| target.eq_ignore_ascii_case(name)));
-    Some(match target {
+    match target {
         Some(target) => format!("{activity} ({target})").into(),
         None => activity.into(),
-    })
+    }
 }
 
 fn chat_separator(status: &str, width: usize, elapsed: Option<Duration>) -> Line<'static> {
     let label: String = Span::raw(status).styled_graphemes(Style::default())
-        .scan(width.saturating_sub(2 + (width / 4).clamp(1, 7)), |remaining, glyph| {
+        .scan(width.saturating_sub(3 + (width / 4).clamp(1, 7)), |remaining, glyph| {
             let cells = Span::raw(glyph.symbol).width();
             *remaining = remaining.checked_sub(cells)?;
             Some(glyph.symbol)
         }).collect();
     let label = if label.is_empty() { String::new() } else { format!(" {label} ") };
-    let remaining = width.saturating_sub(Span::raw(&label).width());
-    let muted = Style::default().fg(Color::DarkGray);
-    let mut spans = vec![Span::raw(label)];
-    if let Some(elapsed) = elapsed {
-        let spacing = remaining.clamp(6, 18);
-        let phase = (elapsed.as_millis() / 65 % spacing as u128) as usize;
-        let accent = Style::default().fg(Color::Cyan);
-        let mut column = 0;
-        while column < remaining {
-            let offset = (column + spacing - phase) % spacing;
-            let (glyph, run, style) = if offset < 3 {
-                ("━", 3 - offset, accent)
-            } else {
-                ("─", spacing - offset, muted)
-            };
-            let len = run.min(remaining - column);
-            spans.push(Span::styled(glyph.repeat(len), style));
-            column += len;
-        }
-    } else {
-        spans.push(Span::styled("─".repeat(remaining), muted));
+    let rule = Style::default().fg(Color::White);
+    let mut remaining = width;
+    let mut spans = Vec::new();
+    if !label.is_empty() {
+        let label = Span::raw(label);
+        remaining -= 1 + label.width();
+        spans.extend([Span::styled("─", rule), label]);
     }
+    if let Some(elapsed) = elapsed {
+        let phase = (elapsed.as_millis() / 65 % 8) as usize;
+        let lit = phase.min(8 - phase).min(remaining);
+        spans.push(Span::styled("#".repeat(lit), rule));
+        remaining -= lit;
+    }
+    spans.push(Span::styled("─".repeat(remaining), rule));
     Line::from(spans)
 }
 
 #[test]
-fn chat_separator_moves_multiple_accents_only_when_animation_is_requested() {
-    assert_eq!(chat_separator("Ready", 18, None).to_string(), " Ready ───────────");
+fn chat_separator_lights_and_clears_four_marks_in_order() {
+    assert_eq!(chat_separator("Ready", 18, None).to_string(), "─ Ready ──────────");
     for status in ["sessions", "commit plan", "review commit", "cancelling", "エラー"] {
         let line = chat_separator(status, 24, None);
         assert_eq!(line.width(), 24);
-        assert_eq!(line.spans[1].style.fg, Some(Color::DarkGray));
-        assert_eq!(line.spans.len(), 2);
+        assert_eq!(line.spans[0].style.fg, Some(Color::White));
+        assert_eq!(line.spans[2].style.fg, Some(Color::White));
+        assert_eq!(line.spans.len(), 3);
     }
     let line = |ms| chat_separator("read", 48, Some(Duration::from_millis(ms)));
-    let first = line(64);
-    let next = line(65);
-    for frame in [&first, &next] {
+    assert_eq!(line(64), line(0));
+    for (phase, lit) in [0, 1, 2, 3, 4, 3, 2, 1, 0].into_iter().enumerate() {
+        let frame = line(phase as u64 * 65);
+        assert_eq!(frame.to_string(), format!("─ read {}{}", "#".repeat(lit), "─".repeat(41 - lit)));
         assert_eq!(frame.width(), 48);
-        assert_eq!(frame.spans.iter().filter(|span| {
-            span.content == "━━━" && span.style.fg == Some(Color::Cyan)
-        }).count(), 3);
+        assert!(frame.spans.iter().skip(2).all(|span| span.style.fg == Some(Color::White)));
     }
-    assert!(first.to_string().starts_with(" read ━━━─"));
-    assert!(next.to_string().starts_with(" read ─━━━"));
     for width in 0..12 {
         assert_eq!(chat_separator("長い操作名", width, Some(Duration::from_millis(1170))).width(), width);
     }
@@ -640,13 +644,15 @@ fn chat_shows_only_tools_that_are_active_in_the_current_turn() {
     tools[1].target = Some("src/tui.rs".into());
     tools[2].title = Some("symbol".into());
     let turn_tools = BTreeSet::from(["one".into(), "two".into()]);
-    assert_eq!(active_tool(&tools, &turn_tools).as_deref(), Some("searching (symbol)"));
+    assert_eq!(tool_status(&tools, &turn_tools, false).as_deref(), Some("+1 · searching (symbol)"));
     tools[2].status = Some("completed".into());
-    assert_eq!(active_tool(&tools, &turn_tools).as_deref(), Some("reading (src/tui.rs)"));
+    assert_eq!(tool_status(&tools, &turn_tools, true).as_deref(), Some("reading (src/tui.rs)"));
     tools[1].target = None;
-    assert_eq!(active_tool(&tools, &turn_tools).as_deref(), Some("reading"));
+    assert_eq!(tool_status(&tools, &turn_tools, false).as_deref(), Some("reading"));
     tools[1].status = Some("failed".into());
-    assert_eq!(active_tool(&tools, &turn_tools), None);
+    assert_eq!(tool_status(&tools, &turn_tools, false).as_deref(), Some("last: search (symbol)"));
+    assert_eq!(tool_status(&tools, &turn_tools, true), None);
+    assert_eq!(tool_status(&tools, &BTreeSet::new(), false), None);
 }
 
 fn session_age(now: i64, updated_at: i64) -> String {
@@ -1656,7 +1662,7 @@ fn screen_loop(
             } else if cancelling {
                 "cancelling".into()
             } else if turn_active {
-                active_tool(&tools, &turn_tools).unwrap_or_else(|| if writing { "writing".into() } else { "thinking".into() })
+                tool_status(&tools, &turn_tools, writing).unwrap_or_else(|| if writing { "writing".into() } else { "thinking".into() })
             } else if busy {
                 "sessions".into()
             } else if commit_job.is_some() {
@@ -1840,7 +1846,7 @@ fn screen_loop(
                         Some(status) => status,
                         None => "状態不明",
                     };
-                    let title = tool.title.as_deref().unwrap_or("操作名なし");
+                    let title = tool_label(tool, true);
                     content.push_str(&format!("[{kind}] {status} · {title}\n"));
                 }
                 if tools.is_empty() {
