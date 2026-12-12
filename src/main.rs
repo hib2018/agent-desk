@@ -1,11 +1,14 @@
+mod attachment;
 mod fcom;
 mod fx;
 mod markdown;
+mod rex_edit;
 mod tui;
 mod workspace;
 
 use std::io::{self, IsTerminal, Write};
 
+#[derive(PartialEq, Eq)]
 enum Role {
     User,
     Agent,
@@ -15,6 +18,7 @@ struct Message {
     id: usize,
     role: Role,
     text: String,
+    attachments: Vec<attachment::Attachment>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -51,6 +55,7 @@ fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         history.push(Message {
+                attachments: Vec::new(),
             id: history.len(),
             role: Role::User,
             text: message.to_owned(),
@@ -61,6 +66,7 @@ fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
 
         session.prompt(
             message,
+            Vec::new(),
             |event| {
                 let fx::PromptEvent::Text(text) = event else { return Ok(()) };
                 if !received_text {
@@ -77,6 +83,7 @@ fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
         if received_text {
             println!();
             history.push(Message {
+                attachments: Vec::new(),
                 id: history.len(),
                 role: Role::Agent,
                 text: reply,

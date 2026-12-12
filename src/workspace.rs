@@ -340,6 +340,73 @@ pub fn local_file(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+pub fn preview_image(path: &Path, pasted_by_user: bool) -> io::Result<()> {
+    let path = if pasted_by_user && path.is_absolute() {
+        let path = path.canonicalize()?;
+        if !path.is_file() {
+            return Err(io::Error::other("画像ファイルを指定してください"));
+        }
+        path
+    } else {
+        local_file(path)?
+    };
+    let mut signature = [0; 12];
+    File::open(&path)?.read_exact(&mut signature)?;
+    if !is_image_signature(&signature) {
+        return Err(io::Error::other("対応する画像ファイルではありません"));
+    }
+    system_open(path.as_os_str(), true)
+}
+
+fn is_image_signature(bytes: &[u8; 12]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xff\xd8\xff")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.starts_with(b"RIFF") && &bytes[8..] == b"WEBP")
+        || bytes.starts_with(b"BM")
+        || bytes.starts_with(b"II*\0")
+        || bytes.starts_with(b"MM\0*")
+}
+
+pub fn open_web_link(url: &str) -> io::Result<()> {
+    if !crate::markdown::web_link(url) {
+        return Err(io::Error::other("HTTP(S) のリンクだけを開けます"));
+    }
+    system_open(std::ffi::OsStr::new(url), false)
+}
+
+fn system_open(target: &std::ffi::OsStr, image: bool) -> io::Result<()> {
+    if !cfg!(target_os = "macos") {
+        return Err(io::Error::other(
+            "システムビューアーは macOS のみ対応しています",
+        ));
+    }
+    let mut command = Command::new("/usr/bin/open");
+    if image {
+        command.args(["-a", "Preview"]);
+    }
+    let status = command
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("リンクを開けません: {status}")))
+    }
+}
+
+#[test]
+fn image_preview_checks_file_signatures() {
+    assert!(is_image_signature(b"\x89PNG\r\n\x1a\n1234"));
+    assert!(is_image_signature(b"RIFF1234WEBP"));
+    assert!(!is_image_signature(b"#!/bin/sh   "));
+    assert!(open_web_link("file:///tmp/example.png").is_err());
+}
+
 #[test]
 fn parses_explicit_code_location_without_accepting_commands() {
     assert_eq!(code_location("src/tui.rs:10"), Some(("src/tui.rs", 10, 1)));

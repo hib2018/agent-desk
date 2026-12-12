@@ -1,13 +1,27 @@
+use crate::attachment::{Attachment, MAX_ATTACHMENTS, MAX_IMAGE_BYTES};
+use crate::Role;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::error::Error;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+#[derive(Debug)]
+pub struct PromptRejected(String);
+
+impl std::fmt::Display for PromptRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "session/prompt: {}", self.0)
+    }
+}
+
+impl Error for PromptRejected {}
+
 pub enum PromptEvent<'a> {
     Started(PromptCancel),
     Text(&'a str),
+    Image(&'a Value),
     Tool(ToolUpdate),
 }
 
@@ -247,9 +261,18 @@ fn parses_session_updates_with_timezones() {
     assert_eq!(parse_updated_at("２０２６-12-09T00:00:00Z"), None);
 }
 
-pub enum HistoryMessage {
-    User(String),
-    Agent(String, Vec<usize>),
+pub struct HistoryMessage {
+    pub role: Role,
+    pub text: String,
+    pub markers: Vec<usize>,
+    pub attachments: Vec<Attachment>,
+    message_id: Option<String>,
+}
+
+#[derive(Default)]
+pub struct SessionHistory {
+    pub messages: Vec<HistoryMessage>,
+    pub tools: VecDeque<(Option<usize>, ToolUpdate)>,
 }
 
 pub struct PromptCancel {
@@ -374,16 +397,30 @@ impl FxSession {
         }
     }
 
-    pub fn switch_session(&mut self, target: Option<String>) -> Result<Vec<HistoryMessage>, Box<dyn Error>> {
+    pub fn switch_session(&mut self, target: Option<String>) -> Result<SessionHistory, Box<dyn Error>> {
         let request_id = self.take_request_id();
-        let mut history = Vec::new();
+        let mut history = SessionHistory::default();
         let mut after_tool = false;
+        let mut turn = None;
         let id = match target {
             None => new_session(&mut *lock_input(&self.input)?, &mut self.reader, request_id)?,
             Some(id) => {
                 let params = json!({ "sessionId": id, "cwd": current_cwd()?, "mcpServers": [] });
                 session_request(&mut *lock_input(&self.input)?, &mut self.reader, request_id,
-                    "session/load", params, |update| replay_message(&mut history, &mut after_tool, &id, update))?;
+                    "session/load", params, |params| {
+                        if params["sessionId"].as_str() != Some(&id) { return; }
+                        replay_message(&mut history.messages, &mut after_tool, &id, params);
+                        if history.messages.last().is_some_and(|message| message.role == Role::User) {
+                            turn = history.messages.len().checked_sub(1);
+                        }
+                        let update = &params["update"];
+                        if matches!(update["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update"))
+                            && let Some(tool) = ToolUpdate::parse(update)
+                        {
+                            if history.tools.len() >= 200 { history.tools.pop_front(); }
+                            history.tools.push_back((turn, tool));
+                        }
+                    })?;
                 id
             }
         };
@@ -400,6 +437,7 @@ impl FxSession {
     pub fn prompt(
         &mut self,
         message: &str,
+        images: Vec<Value>,
         on_event: impl FnMut(PromptEvent<'_>) -> std::io::Result<()>,
         on_permission: impl FnMut(&PermissionRequest) -> std::io::Result<Option<usize>>,
     ) -> Result<bool, Box<dyn Error>> {
@@ -410,6 +448,7 @@ impl FxSession {
             &self.session_id,
             request_id,
             message,
+            images,
             on_event,
             on_permission,
         )
@@ -438,6 +477,24 @@ impl FxSession {
 
         Ok(())
     }
+}
+
+pub fn fork_session(source: &str) -> Result<String, Box<dyn Error>> {
+    let output = Command::new("fx").args(["session", "fork", "--id", source, "--json"]).output()?;
+    if !output.status.success() {
+        let detail = if output.stderr.is_empty() { &output.stdout } else { &output.stderr };
+        return Err(format!("fx session fork: {}", terminal_text(String::from_utf8_lossy(detail).trim())).into());
+    }
+    let response: Value = serde_json::from_slice(&output.stdout)?;
+    if response["kind"] != "session_fork" || response["source_id"] != source {
+        return Err("fx session fork の応答が不正です".into());
+    }
+    let id = response["fork_id"].as_str().filter(|id| !id.is_empty() && *id != source)
+        .ok_or("分岐先のセッション ID がありません")?;
+    if response["files_complete"] == false {
+        return Err(format!("分岐 {} は一部のファイルを複製できませんでした。セッション一覧から確認できます", terminal_text(id)).into());
+    }
+    Ok(id.to_owned())
 }
 
 fn initialize(
@@ -565,28 +622,43 @@ fn replay_message(history: &mut Vec<HistoryMessage>, after_tool: &mut bool, sess
         *after_tool = true;
         return;
     }
-    if update["content"]["type"] != "text" {
-        return;
+    let role = match kind {
+        Some("user_message_chunk") => Role::User,
+        Some("agent_message_chunk") => Role::Agent,
+        _ => return,
+    };
+    let content = &update["content"];
+    let text = content["text"].as_str().filter(|text| !text.is_empty());
+    if content["type"] != "image" && (content["type"] != "text" || text.is_none()) { return; }
+    let id = update["messageId"].as_str();
+    if !history.last().is_some_and(|last| last.role == role && last.message_id.as_deref() == id) {
+        history.push(HistoryMessage {
+            role, text: String::new(), markers: Vec::new(), attachments: Vec::new(), message_id: id.map(str::to_owned),
+        });
+        *after_tool = false;
     }
-    let Some(text) = update["content"]["text"].as_str().filter(|text| !text.is_empty()) else { return };
-    match (kind, history.last_mut()) {
-        (Some("user_message_chunk"), last) => {
+    let message = history.last_mut().unwrap();
+    if content["type"] == "image" {
+        if let Err(err) = append_image(&mut message.attachments, content) {
+            message.text.push_str(&format!("\n[画像を復元できません: {err}]"));
+        }
+    } else if let Some(text) = text {
+        if message.role == Role::Agent {
+            message.markers.extend(append_reply(&mut message.text, text, after_tool));
+        } else {
+            message.text.push_str(text);
             *after_tool = false;
-            if let Some(HistoryMessage::User(message)) = last {
-                message.push_str(text);
-            } else {
-                history.push(HistoryMessage::User(text.to_owned()));
-            }
         }
-        (Some("agent_message_chunk"), Some(HistoryMessage::Agent(message, markers))) => {
-            markers.extend(append_reply(message, text, after_tool));
-        }
-        (Some("agent_message_chunk"), _) => {
-            *after_tool = false;
-            history.push(HistoryMessage::Agent(text.to_owned(), Vec::new()));
-        }
-        _ => {}
     }
+}
+
+pub fn append_image(images: &mut Vec<Attachment>, content: &Value) -> io::Result<()> {
+    let used: usize = images.iter().map(|image| image.size).sum();
+    if images.len() >= MAX_ATTACHMENTS || used >= MAX_IMAGE_BYTES {
+        return Err(io::Error::other("1発言あたりの画像上限を超えています"));
+    }
+    images.push(Attachment::from_acp(content, images.len() + 1, MAX_IMAGE_BYTES - used)?);
+    Ok(())
 }
 
 #[test]
@@ -600,8 +672,24 @@ fn history_only_replays_messages_for_requested_session() {
             "sessionUpdate": kind, "content": { "type": "text", "text": text }
         }}));
     }
-    assert!(matches!(history.as_slice(), [HistoryMessage::User(user), HistoryMessage::Agent(agent, markers)]
-        if user == "問" && agent == "前\n\n返答" && markers == &["前\n".len()]));
+    assert!(matches!(history.as_slice(), [user, agent] if user.role == Role::User && user.text == "問"
+        && agent.role == Role::Agent && agent.text == "前\n\n返答" && agent.markers == ["前\n".len()]));
+}
+
+#[test]
+fn replay_keeps_distinct_message_ids_and_images_without_text() {
+    let mut history = Vec::new();
+    let mut after_tool = false;
+    for (id, content) in [("one", json!({"type":"text","text":"first"})),
+        ("two", json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgoxMjM0"})),
+        ("two", json!({"type":"text","text":"second"}))] {
+        replay_message(&mut history, &mut after_tool, "s", &json!({"sessionId":"s", "update":{
+            "sessionUpdate":"user_message_chunk", "messageId":id, "content":content,
+        }}));
+    }
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].text, "second");
+    assert_eq!(history[1].attachments[0].name, "image-1.png");
 }
 
 #[test]
@@ -631,17 +719,23 @@ fn send_prompt(
     session_id: &str,
     request_id: u64,
     message: &str,
+    images: Vec<Value>,
     mut on_event: impl FnMut(PromptEvent<'_>) -> std::io::Result<()>,
     mut on_permission: impl FnMut(&PermissionRequest) -> std::io::Result<Option<usize>>,
 ) -> Result<bool, Box<dyn Error>> {
     
+    let mut prompt = Vec::new();
+    if images.is_empty() || !message.trim().is_empty() {
+        prompt.push(json!({ "type": "text", "text": message }));
+    }
+    prompt.extend(images);
     let request = json!({
         "jsonrpc": "2.0",
         "id": request_id,
         "method": "session/prompt",
         "params": {
             "sessionId": session_id,
-            "prompt": [{ "type": "text", "text": message }]
+            "prompt": prompt
         }
     });
 
@@ -674,6 +768,9 @@ fn send_prompt(
                         if let Some(text) = update["content"]["text"].as_str() {
                             on_event(PromptEvent::Text(text))?;
                         }
+                    }
+                    Some("agent_message_chunk") if update["content"]["type"] == "image" => {
+                        on_event(PromptEvent::Image(&update["content"]))?;
                     }
                     Some("tool_call" | "tool_call_update") => {
                         if let Some(tool) = ToolUpdate::parse(update) {
@@ -727,7 +824,10 @@ fn send_prompt(
                     return Ok(reason == "cancelled");
                 }
 
-                return Err(format!("session/promptが失敗しました: {frame}").into());
+                if let Some(message) = frame["error"]["message"].as_str() {
+                    return Err(PromptRejected(terminal_text(message)).into());
+                }
+                return Err("session/prompt の応答が不正です".into());
             }
 
             _ => {
