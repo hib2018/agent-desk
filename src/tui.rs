@@ -463,11 +463,10 @@ struct Comment {
     text: String,
 }
 
-fn focus_style(colorfgbg: Option<&str>, ghostty_config: Option<&str>, rex: bool) -> Style {
-    let light_background = Color::Rgb(226, 238, 233);
+fn focus_style(colorfgbg: Option<&str>, ghostty_config: Option<&str>, rex_light: Option<bool>) -> Style {
     let terminal_light = colorfgbg.and_then(|value| value.rsplit(';').next()?.trim().parse::<u8>().ok())
         .map(|background| matches!(background, 7 | 15 | 250..=255));
-    let light = terminal_light.or_else(|| {
+    let light = rex_light.or(terminal_light).or_else(|| {
         ghostty_config?.lines().filter_map(|line| {
             let (key, value) = line.split_once('=')?;
             if !matches!(key.trim(), "theme" | "config-file") { return None; }
@@ -476,12 +475,17 @@ fn focus_style(colorfgbg: Option<&str>, ghostty_config: Option<&str>, rex: bool)
             else if theme.ends_with("-dark") { Some(false) }
             else { None }
         }).last()
-    });
-    match light {
-        Some(true) => Style::default().bg(light_background),
-        // Rex の明暗が不明な場合は、背景と文字色を対で指定して可読性を保つ。
-        None if rex => Style::default().bg(light_background).fg(Color::Rgb(20, 47, 45)),
-        _ => Style::default().bg(Color::Rgb(44, 67, 63)),
+    }).unwrap_or(false);
+    Style::default().bg(if light { Color::Rgb(226, 238, 233) } else { Color::Rgb(30, 54, 50) })
+}
+
+#[cfg(target_os = "macos")]
+fn rex_appearance_is_light(appearance: &str, system_dark: impl FnOnce() -> bool) -> Option<bool> {
+    match appearance.trim().to_ascii_lowercase().as_str() {
+        "light" => Some(true),
+        "dark" => Some(false),
+        "system" => Some(!system_dark()),
+        _ => None,
     }
 }
 
@@ -495,20 +499,43 @@ fn terminal_focus_style() -> Style {
                 .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
             std::fs::read_to_string(root.join("ghostty/config")).ok()
         }).flatten();
-    focus_style(colorfgbg.as_deref(), ghostty_config.as_deref(), program.eq_ignore_ascii_case("rex"))
+    #[cfg(target_os = "macos")]
+    let rex_light = program.eq_ignore_ascii_case("rex").then(|| {
+        let appearance = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "com.superlogical.rex", "Workspace.appearance"]).output().ok()?;
+        if !appearance.status.success() { return None; }
+        rex_appearance_is_light(std::str::from_utf8(&appearance.stdout).ok()?, || {
+            // macOS がライトの場合、AppleInterfaceStyle キー自体が存在しない。
+            std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleInterfaceStyle"])
+                .output().is_ok_and(|output| output.status.success() && output.stdout.trim_ascii().eq_ignore_ascii_case(b"dark"))
+        })
+    }).flatten();
+    #[cfg(not(target_os = "macos"))]
+    let rex_light = None;
+    focus_style(colorfgbg.as_deref(), ghostty_config.as_deref(), rex_light)
 }
 
 #[test]
-fn focus_style_uses_a_readable_light_fallback_for_rex() {
+fn focus_style_keeps_light_and_dark_backgrounds_distinct() {
     let light = Style::default().bg(Color::Rgb(226, 238, 233));
-    let dark = Style::default().bg(Color::Rgb(44, 67, 63));
+    let dark = Style::default().bg(Color::Rgb(30, 54, 50));
     let ghostty_light = "config-file = ~/.config/ghostty/themes/hisoku-light";
-    assert_eq!(focus_style(Some("0;15"), None, false), light);
-    assert_eq!(focus_style(None, Some(ghostty_light), false), light);
-    assert_eq!(focus_style(Some("15;0"), Some(ghostty_light), false), dark);
-    assert_eq!(focus_style(None, None, false), dark);
-    assert_eq!(focus_style(Some("15;0"), None, true), dark);
-    assert_eq!(focus_style(None, None, true), light.fg(Color::Rgb(20, 47, 45)));
+    assert_eq!(focus_style(Some("0;15"), None, None), light);
+    assert_eq!(focus_style(None, Some(ghostty_light), None), light);
+    assert_eq!(focus_style(Some("15;0"), Some(ghostty_light), None), dark);
+    assert_eq!(focus_style(None, None, None), dark);
+    assert_eq!(focus_style(Some("0;15"), None, Some(false)), dark);
+    assert_eq!(focus_style(None, None, Some(true)), light);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rex_appearance_respects_explicit_modes_and_the_system_mode() {
+    assert_eq!(rex_appearance_is_light("light\n", || true), Some(true));
+    assert_eq!(rex_appearance_is_light("dark\n", || false), Some(false));
+    assert_eq!(rex_appearance_is_light("system\n", || true), Some(false));
+    assert_eq!(rex_appearance_is_light("system\n", || false), Some(true));
+    assert_eq!(rex_appearance_is_light("unknown", || false), None);
 }
 
 const QUOTE_BG: Color = Color::Rgb(66, 101, 87);
