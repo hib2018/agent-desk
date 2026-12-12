@@ -584,18 +584,20 @@ fn chat_separator(status: &str, width: usize, elapsed: Option<Duration>) -> Line
     let muted = Style::default().fg(Color::DarkGray);
     let mut spans = vec![Span::raw(label)];
     if let Some(elapsed) = elapsed {
-        let phase = (elapsed.as_millis() / 80 % (remaining as u128 + 12)) as usize;
-        let from = phase.saturating_sub(5).min(remaining);
-        let center = phase.saturating_sub(2).min(remaining);
-        let after = phase.saturating_sub(1).min(remaining);
-        let end = phase.min(remaining);
-        let tint = Style::default().fg(Color::Cyan);
-        let glow = tint.add_modifier(Modifier::DIM);
-        for (len, style) in [(from, muted), (center - from, glow), (after - center, tint),
-            (end - after, glow), (remaining - end, muted)] {
-            if len > 0 {
-                spans.push(Span::styled("─".repeat(len), style));
-            }
+        let spacing = remaining.clamp(6, 18);
+        let phase = (elapsed.as_millis() / 65 % spacing as u128) as usize;
+        let accent = Style::default().fg(Color::Cyan);
+        let mut column = 0;
+        while column < remaining {
+            let offset = (column + spacing - phase) % spacing;
+            let (glyph, run, style) = if offset < 3 {
+                ("━", 3 - offset, accent)
+            } else {
+                ("─", spacing - offset, muted)
+            };
+            let len = run.min(remaining - column);
+            spans.push(Span::styled(glyph.repeat(len), style));
+            column += len;
         }
     } else {
         spans.push(Span::styled("─".repeat(remaining), muted));
@@ -604,22 +606,28 @@ fn chat_separator(status: &str, width: usize, elapsed: Option<Duration>) -> Line
 }
 
 #[test]
-fn chat_separator_moves_an_accent_only_when_animation_is_requested() {
+fn chat_separator_moves_multiple_accents_only_when_animation_is_requested() {
     assert_eq!(chat_separator("Ready", 18, None).to_string(), " Ready ───────────");
-    for status in ["sessions", "commit plan", "review commit", "エラー"] {
+    for status in ["sessions", "commit plan", "review commit", "cancelling", "エラー"] {
         let line = chat_separator(status, 24, None);
         assert_eq!(line.width(), 24);
         assert_eq!(line.spans[1].style.fg, Some(Color::DarkGray));
         assert_eq!(line.spans.len(), 2);
     }
-    for status in ["thinking", "read", "search", "writing"] {
-        let a = chat_separator(status, 24, Some(Duration::from_millis(400)));
-        let b = chat_separator(status, 24, Some(Duration::from_millis(480)));
-        assert_eq!(a.width(), 24);
-        assert_eq!(a.to_string(), b.to_string());
-        assert_ne!(a, b);
+    let line = |ms| chat_separator("read", 48, Some(Duration::from_millis(ms)));
+    let first = line(64);
+    let next = line(65);
+    for frame in [&first, &next] {
+        assert_eq!(frame.width(), 48);
+        assert_eq!(frame.spans.iter().filter(|span| {
+            span.content == "━━━" && span.style.fg == Some(Color::Cyan)
+        }).count(), 3);
     }
-    assert_eq!(chat_separator("長い操作名", 6, None).width(), 6);
+    assert!(first.to_string().starts_with(" read ━━━─"));
+    assert!(next.to_string().starts_with(" read ─━━━"));
+    for width in 0..12 {
+        assert_eq!(chat_separator("長い操作名", width, Some(Duration::from_millis(1170))).width(), width);
+    }
 }
 
 #[test]
