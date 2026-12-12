@@ -1180,10 +1180,13 @@ fn markdown_tables_align_wide_text_and_keep_raw_quotes() {
         "| 名前 | 件数 |\n| --- | ---: |\n| **A** | 3 |\n| 画面 | 20 |".into() };
     let rows = quote_lines(&entry, 30, &[], false, &[]);
     assert_eq!(rows.iter().map(Line::to_string).collect::<Vec<_>>(), [
-        "│ 名前 │ 件数 │", "├──────┼──────┤", "│ A    │    3 │", "│ 画面 │   20 │",
+        "┌──────┬──────┐", "│ 名前 │ 件数 │", "├──────┼──────┤",
+        "│ A    │    3 │", "├──────┼──────┤", "│ 画面 │   20 │", "└──────┴──────┘",
     ]);
+    assert!(rows[1].spans.iter().filter(|span| span.content.chars().any(char::is_alphanumeric))
+        .all(|span| span.style.add_modifier.contains(Modifier::BOLD)));
     assert_eq!(quote_lines(&entry, 30, &[], true, &[])[2].to_string(), "| **A** | 3 |");
-    assert!(quote_lines(&entry, 10, &[], false, &[])[0].to_string().starts_with('│'));
+    assert!(quote_lines(&entry, 10, &[], false, &[])[0].to_string().starts_with('┌'));
 }
 
 #[test]
@@ -1194,7 +1197,7 @@ fn markdown_tables_wrap_long_cells_without_losing_markup_or_quotes() {
     let comments = [Comment { quote: Quote { message_id: 0, byte_range: start..start + "確認事項".len() }, text: "確認".into() }];
     let rows = quote_lines(&entry, 35, &comments, false, &[]);
     assert!(rows.len() > text.lines().count());
-    let widths: Vec<_> = rows.iter().filter(|line| line.to_string().starts_with(['│', '├'])).map(Line::width).collect();
+    let widths: Vec<_> = rows.iter().filter(|line| line.to_string().starts_with(['┌', '│', '├', '└'])).map(Line::width).collect();
     assert_eq!(widths.len(), rows.len() - 1);
     assert!(widths.iter().all(|&width| width == 35));
     let highlighted: String = rows.iter().flat_map(|line| &line.spans)

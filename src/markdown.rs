@@ -255,7 +255,12 @@ fn align_table<'a>(
             .zip(&mut columns)
             .map(|(cell, column)| {
                 let start = at + line.substr_range(cell).unwrap().start;
-                inline(cell, start, Style::new(), 0, &mut rich);
+                let base = if row == 0 {
+                    Style::new().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new()
+                };
+                inline(cell, start, base, 0, &mut rich);
                 let mut glyphs = Vec::new();
                 let mut width = 0;
                 for glyph in Span::raw(*cell).styled_graphemes(Style::new()) {
@@ -298,25 +303,39 @@ fn align_table<'a>(
             }
         }
     }
-    let rule = format!(
-        "├{}┤",
-        columns
-            .iter()
-            .map(|width| "─".repeat(width + 2 * padding))
-            .collect::<Vec<_>>()
-            .join("┼")
-    );
-    let separator = TableRow {
-        source: separator_start..separator_start + separator.len(),
-        lines: vec![vec![(None, Span::raw(rule))]],
+    let segments: Vec<_> = columns
+        .iter()
+        .map(|width| "─".repeat(width + 2 * padding))
+        .collect();
+    let rule = |left, join, right| {
+        vec![(
+            None,
+            Span::raw(format!("{left}{}{right}", segments.join(join))),
+        )]
     };
-    for (source, cells) in rows {
-        let lines = layout_table_row(cells, &columns, &marks, padding);
+    let count = rows.len();
+    for (index, (source, cells)) in rows.into_iter().enumerate() {
+        let mut lines = layout_table_row(cells, &columns, &marks, padding);
+        if index == 0 {
+            lines.insert(0, rule("┌", "┬", "┐"));
+        } else if index + 1 == count {
+            lines.push(rule("└", "┴", "┘"));
+        } else {
+            lines.push(rule("├", "┼", "┤"));
+        }
         markup.tables.push(TableRow { source, lines });
+        if index == 0 {
+            let line = if count == 1 {
+                rule("└", "┴", "┘")
+            } else {
+                rule("├", "┼", "┤")
+            };
+            markup.tables.push(TableRow {
+                source: separator_start..separator_start + separator.len(),
+                lines: vec![line],
+            });
+        }
     }
-    markup
-        .tables
-        .insert(markup.tables.len() - data.len() + 1, separator);
     markup.links.extend(rich.links);
     Some(data.len())
 }
