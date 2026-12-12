@@ -553,11 +553,22 @@ fn active_tool<'a>(tools: &'a [ToolUpdate], turn_tools: &BTreeSet<String>) -> Op
         Some(kind) if kind != "other" => kind,
         _ => "tool",
     };
+    let activity = match kind {
+        "read" => "reading",
+        "search" => "searching",
+        "edit" => "editing",
+        "run" => "running",
+        "delete" => "deleting",
+        "move" => "moving",
+        "fetch" => "fetching",
+        _ => kind,
+    };
     let target = tool.target.as_deref().or(tool.title.as_deref())
-        .filter(|target| !target.eq_ignore_ascii_case(kind) && !tool.kind.as_deref().is_some_and(|name| target.eq_ignore_ascii_case(name)));
+        .filter(|target| !target.eq_ignore_ascii_case(activity) && !target.eq_ignore_ascii_case(kind)
+            && !tool.kind.as_deref().is_some_and(|name| target.eq_ignore_ascii_case(name)));
     Some(match target {
-        Some(target) => format!("{kind} · {target}").into(),
-        None => kind.into(),
+        Some(target) => format!("{activity} ({target})").into(),
+        None => activity.into(),
     })
 }
 
@@ -621,9 +632,11 @@ fn chat_shows_only_tools_that_are_active_in_the_current_turn() {
     tools[1].target = Some("src/tui.rs".into());
     tools[2].title = Some("symbol".into());
     let turn_tools = BTreeSet::from(["one".into(), "two".into()]);
-    assert_eq!(active_tool(&tools, &turn_tools).as_deref(), Some("search · symbol"));
+    assert_eq!(active_tool(&tools, &turn_tools).as_deref(), Some("searching (symbol)"));
     tools[2].status = Some("completed".into());
-    assert_eq!(active_tool(&tools, &turn_tools).as_deref(), Some("read · src/tui.rs"));
+    assert_eq!(active_tool(&tools, &turn_tools).as_deref(), Some("reading (src/tui.rs)"));
+    tools[1].target = None;
+    assert_eq!(active_tool(&tools, &turn_tools).as_deref(), Some("reading"));
     tools[1].status = Some("failed".into());
     assert_eq!(active_tool(&tools, &turn_tools), None);
 }
