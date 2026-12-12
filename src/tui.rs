@@ -746,7 +746,7 @@ fn chat_separator(status: &str, width: usize, elapsed: Option<Duration>) -> Line
         spans.extend([Span::styled("─", rule), label]);
     }
     if let Some(elapsed) = elapsed {
-        let phase = (elapsed.as_millis() / 65 % 8) as usize;
+        let phase = (elapsed.as_millis() / 130 % 8) as usize;
         let lit = phase.min(8 - phase).min(remaining);
         spans.push(Span::styled("#".repeat(lit), rule));
         remaining -= lit;
@@ -766,9 +766,9 @@ fn chat_separator_lights_and_clears_four_marks_in_order() {
         assert_eq!(line.spans.len(), 3);
     }
     let line = |ms| chat_separator("read", 48, Some(Duration::from_millis(ms)));
-    assert_eq!(line(64), line(0));
+    assert_eq!(line(129), line(0));
     for (phase, lit) in [0, 1, 2, 3, 4, 3, 2, 1, 0].into_iter().enumerate() {
-        let frame = line(phase as u64 * 65);
+        let frame = line(phase as u64 * 130);
         assert_eq!(frame.to_string(), format!("─ read {}{}", "#".repeat(lit), "─".repeat(41 - lit)));
         assert_eq!(frame.width(), 48);
         assert!(frame.spans.iter().skip(2).all(|span| span.style.fg == Some(Color::White)));
