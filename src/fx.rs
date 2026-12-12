@@ -1,11 +1,12 @@
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::error::Error;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub enum PromptEvent<'a> {
+    Started(PromptCancel),
     Text(&'a str),
     Tool(ToolUpdate),
 }
@@ -237,9 +238,31 @@ pub enum HistoryMessage {
     Agent(String, Vec<usize>),
 }
 
+pub struct PromptCancel {
+    input: Arc<Mutex<ChildStdin>>,
+    request_id: u64,
+}
+
+impl PromptCancel {
+    pub fn send(self) -> io::Result<()> {
+        cancel_prompt(&mut *lock_input(&self.input)?, self.request_id)
+    }
+}
+
+fn lock_input(input: &Mutex<ChildStdin>) -> io::Result<MutexGuard<'_, ChildStdin>> {
+    input.lock().map_err(|_| io::Error::other("fx の標準入力を操作できません"))
+}
+
+fn cancel_prompt(input: &mut ChildStdin, request_id: u64) -> io::Result<()> {
+    // 完了と中止が交差しても別のターンを止めないよう、プロンプトの要求 ID を指定する。
+    let notification = json!({ "jsonrpc": "2.0", "method": "$/cancel_request", "params": { "id": request_id } });
+    writeln!(input, "{notification}")?;
+    input.flush()
+}
+
 pub struct FxSession {
     child: Arc<Mutex<Child>>,
-    input: ChildStdin,
+    input: Arc<Mutex<ChildStdin>>,
     reader: BufReader<ChildStdout>,
     session_id: String,
     capabilities: Value,
@@ -286,7 +309,7 @@ impl FxSession {
 
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
-            input,
+            input: Arc::new(Mutex::new(input)),
             reader,
             session_id,
             capabilities,
@@ -312,7 +335,7 @@ impl FxSession {
         let mut sessions = Vec::new();
         loop {
             let request_id = self.take_request_id();
-            let result = session_request(&mut self.input, &mut self.reader, request_id,
+            let result = session_request(&mut *lock_input(&self.input)?, &mut self.reader, request_id,
                 "session/list", json!({ "cwd": cwd, "cursor": cursor }), |_| {})?;
             for entry in result["sessions"].as_array().ok_or("セッション一覧がありません")? {
                 if entry["cwd"].as_str() != Some(cwd.as_str()) {
@@ -342,10 +365,10 @@ impl FxSession {
         let mut history = Vec::new();
         let mut after_tool = false;
         let id = match target {
-            None => new_session(&mut self.input, &mut self.reader, request_id)?,
+            None => new_session(&mut *lock_input(&self.input)?, &mut self.reader, request_id)?,
             Some(id) => {
                 let params = json!({ "sessionId": id, "cwd": current_cwd()?, "mcpServers": [] });
-                session_request(&mut self.input, &mut self.reader, request_id,
+                session_request(&mut *lock_input(&self.input)?, &mut self.reader, request_id,
                     "session/load", params, |update| replay_message(&mut history, &mut after_tool, &id, update))?;
                 id
             }
@@ -365,12 +388,10 @@ impl FxSession {
         message: &str,
         on_event: impl FnMut(PromptEvent<'_>) -> std::io::Result<()>,
         on_permission: impl FnMut(&PermissionRequest) -> std::io::Result<Option<usize>>,
-    ) -> Result<(), Box<dyn Error>> {
-        
+    ) -> Result<bool, Box<dyn Error>> {
         let request_id = self.take_request_id();
-
         send_prompt(
-            &mut self.input,
+            &self.input,
             &mut self.reader,
             &self.session_id,
             request_id,
@@ -591,14 +612,14 @@ fn tool_boundary_does_not_duplicate_existing_line_breaks() {
 }
 
 fn send_prompt(
-    input: &mut ChildStdin,
+    input: &Arc<Mutex<ChildStdin>>,
     reader: &mut BufReader<ChildStdout>,
     session_id: &str,
     request_id: u64,
     message: &str,
     mut on_event: impl FnMut(PromptEvent<'_>) -> std::io::Result<()>,
     mut on_permission: impl FnMut(&PermissionRequest) -> std::io::Result<Option<usize>>,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<bool, Box<dyn Error>> {
     
     let request = json!({
         "jsonrpc": "2.0",
@@ -610,8 +631,12 @@ fn send_prompt(
         }
     });
 
-    writeln!(input, "{request}")?;
-    input.flush()?;
+    {
+        let mut writer = lock_input(input)?;
+        writeln!(writer, "{request}")?;
+        writer.flush()?;
+    }
+    on_event(PromptEvent::Started(PromptCancel { input: Arc::clone(input), request_id }))?;
 
     loop {
         let mut line = String::new();
@@ -662,16 +687,12 @@ fn send_prompt(
                     (Some(permission), Ok(Some(index))) => permission.selected_id(*index),
                     _ => None,
                 };
+                let mut writer = lock_input(input)?;
                 let outcome = if let Some(option_id) = selected {
                     json!({ "outcome": "selected", "optionId": option_id })
                 } else {
                     // 明示的な選択がなければ、ACP の規約に沿ってターンを中止する。
-                    let cancel = json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/cancel",
-                        "params": { "sessionId": session_id }
-                    });
-                    writeln!(input, "{cancel}")?;
+                    cancel_prompt(&mut writer, request_id)?;
                     json!({ "outcome": "cancelled" })
                 };
                 let reply = json!({
@@ -679,8 +700,8 @@ fn send_prompt(
                     "id": id,
                     "result": { "outcome": outcome }
                 });
-                writeln!(input, "{reply}")?;
-                input.flush()?;
+                writeln!(writer, "{reply}")?;
+                writer.flush()?;
                 decision?;
             }
 
@@ -688,8 +709,8 @@ fn send_prompt(
             }
 
             None if frame["id"].as_u64() == Some(request_id) => {
-                if frame["result"]["stopReason"].is_string() {
-                    return Ok(());
+                if let Some(reason) = frame["result"]["stopReason"].as_str() {
+                    return Ok(reason == "cancelled");
                 }
 
                 return Err(format!("session/promptが失敗しました: {frame}").into());

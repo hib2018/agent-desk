@@ -1,5 +1,5 @@
 use crate::workspace::{self, NOTE_PATH, skill_name_char};
-use crate::fx::{FxSession, HistoryMessage, PermissionRequest, PromptEvent, SessionInfo, ToolUpdate, terminal_text};
+use crate::fx::{FxSession, HistoryMessage, PermissionRequest, PromptCancel, PromptEvent, SessionInfo, ToolUpdate, terminal_text};
 use crate::{Message, Role};
 use crossterm::{cursor::SetCursorStyle, execute};
 use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
@@ -20,11 +20,12 @@ pub fn run_demo() -> io::Result<()> {
 }
 
 enum ChatEvent {
+    Started(PromptCancel),
     Text(String),
     Notice(String),
     Tool(ToolUpdate),
     Permission(PermissionRequest, mpsc::Sender<Option<usize>>),
-    Done(Result<(), String>),
+    Done(Result<bool, String>),
     Sessions(Result<Vec<SessionInfo>, String>),
     Switched(Result<(String, Vec<HistoryMessage>), String>),
 }
@@ -251,6 +252,7 @@ pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
             let result = session.prompt(
                 &message,
                 |event| match event {
+                    PromptEvent::Started(cancel) => emit(ChatEvent::Started(cancel)),
                     PromptEvent::Text(text) => filter.push(text, emit),
                     PromptEvent::Tool(tool) => {
                         if tool.starts_call && let Some(event) = std::mem::take(&mut filter).finish() {
@@ -386,6 +388,10 @@ fn quit_requires_two_consecutive_ctrl_c_presses() {
     assert_eq!(keys.handle(ctrl_c, later + Duration::from_millis(100)), Some(true));
 }
 
+fn cancel_key(key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('x') && key.modifiers == KeyModifiers::CONTROL && key.kind == KeyEventKind::Press
+}
+
 fn confirm_permission(
     terminal: &mut ratatui::DefaultTerminal,
     request: &PermissionRequest,
@@ -418,6 +424,9 @@ fn confirm_permission(
                 return Ok(ControlFlow::Break(()));
             }
             continue;
+        }
+        if cancel_key(key) {
+            return Ok(ControlFlow::Continue(None));
         }
         if key.kind == KeyEventKind::Release || !key.modifiers.is_empty() {
             continue;
@@ -1344,6 +1353,9 @@ fn screen_loop(
     let mut after_tool = false;
     let mut tool_markers = BTreeMap::<usize, Vec<usize>>::new();
     let mut turn_active = false;
+    let mut prompt_cancel = None::<PromptCancel>;
+    let mut cancelling = false;
+    let mut cancelled = false;
     let mut writing = false;
     let separator_clock = Instant::now();
     let mut turn_tools = BTreeSet::new();
@@ -1425,10 +1437,23 @@ fn screen_loop(
                         }
                         notices.push_back(notice);
                     }
+                    Ok(ChatEvent::Started(cancel)) => {
+                        if cancelling {
+                            cancel.send()?;
+                        } else {
+                            prompt_cancel = Some(cancel);
+                        }
+                    }
                     Ok(ChatEvent::Permission(request, answer)) => {
-                        let ControlFlow::Continue(choice) = confirm_permission(terminal, &request, &mut quit_keys)? else {
-                            return Ok(busy);
+                        let choice = if cancelling {
+                            None
+                        } else {
+                            let ControlFlow::Continue(choice) = confirm_permission(terminal, &request, &mut quit_keys)? else {
+                                return Ok(busy);
+                            };
+                            choice
                         };
+                        cancelling |= choice.is_none();
                         answer.send(choice).map_err(io::Error::other)?;
                     }
                     Ok(ChatEvent::Sessions(result)) => {
@@ -1473,6 +1498,7 @@ fn screen_loop(
                                 draft = None;
                                 input = Composer::default();
                                 composing = true;
+                                cancelled = false;
                                 workspace_only = false;
                                 workspace_view = Workspace::Home;
                             }
@@ -1482,6 +1508,8 @@ fn screen_loop(
                     Ok(ChatEvent::Done(result)) => {
                         busy = false;
                         turn_active = false;
+                        prompt_cancel = None;
+                        cancelling = false;
                         writing = false;
                         turn_tools.clear();
                         let diff = std::mem::take(&mut pending_diffs).into_values()
@@ -1491,7 +1519,7 @@ fn screen_loop(
                         if turn_diffs.len() > 10 { turn_diffs.pop_first(); }
                         reply_index = None;
                         after_tool = false;
-                        result.map_err(io::Error::other)?;
+                        cancelled = result.map_err(io::Error::other)?;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(err) => return Err(io::Error::other(err)),
@@ -1577,6 +1605,8 @@ fn screen_loop(
             let [area, status_area] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
             let status: std::borrow::Cow<'_, str> = if let Some(err) = &editor_error {
                 terminal_text(err).into()
+            } else if cancelling {
+                "cancelling".into()
             } else if turn_active {
                 active_tool(&tools, &turn_tools).unwrap_or_else(|| if writing { "writing".into() } else { "thinking".into() })
             } else if busy {
@@ -1588,10 +1618,12 @@ fn screen_loop(
                     CommitState::Cancelling => "cancelling",
                     CommitState::Applying => "committing",
                 }.into()
+            } else if cancelled {
+                "Cancelled".into()
             } else {
                 "Ready".into()
             };
-            let animation = (turn_active && editor_error.is_none()).then(|| separator_clock.elapsed());
+            let animation = (turn_active && !cancelling && editor_error.is_none()).then(|| separator_clock.elapsed());
             if !status_area.is_empty() {
                 frame.render_widget(chat_separator(&status, usize::from(status_area.width), animation), status_area);
             }
@@ -2019,6 +2051,17 @@ fn screen_loop(
 
         editor_error = None;
 
+        let cancel_command = composing && key.code == KeyCode::Enter && key.modifiers.is_empty()
+            && key.kind == KeyEventKind::Press && input.text.trim() == "/cancel";
+        if cancel_key(key) || cancel_command {
+            if cancel_command { input = Composer::default(); }
+            if turn_active && !cancelling {
+                if let Some(cancel) = prompt_cancel.take() { cancel.send()?; }
+                cancelling = true;
+            }
+            continue;
+        }
+
         if send_preview.is_some() {
             match key.code {
                 KeyCode::Esc => {
@@ -2033,6 +2076,7 @@ fn screen_loop(
                         selection_anchor = None;
                         follow_tail = true;
                         turn_active = true;
+                        cancelled = false;
                         turn_message = selected;
                         busy = true;
                     }
@@ -2345,6 +2389,7 @@ fn screen_loop(
                             selection_anchor = None;
                             follow_tail = true;
                             turn_active = true;
+                            cancelled = false;
                             turn_message = selected;
                             busy = true;
                         }
