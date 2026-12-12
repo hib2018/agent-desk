@@ -454,7 +454,54 @@ struct Comment {
     text: String,
 }
 
-const FOCUS_BG: Color = Color::Rgb(44, 67, 63);
+fn focus_style(colorfgbg: Option<&str>, ghostty_config: Option<&str>, rex: bool) -> Style {
+    let light_background = Color::Rgb(226, 238, 233);
+    let terminal_light = colorfgbg.and_then(|value| value.rsplit(';').next()?.trim().parse::<u8>().ok())
+        .map(|background| matches!(background, 7 | 15 | 250..=255));
+    let light = terminal_light.or_else(|| {
+        ghostty_config?.lines().filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            if !matches!(key.trim(), "theme" | "config-file") { return None; }
+            let theme = value.trim().trim_matches('"');
+            if theme.ends_with("-light") { Some(true) }
+            else if theme.ends_with("-dark") { Some(false) }
+            else { None }
+        }).last()
+    });
+    match light {
+        Some(true) => Style::default().bg(light_background),
+        // Rex の明暗が不明な場合は、背景と文字色を対で指定して可読性を保つ。
+        None if rex => Style::default().bg(light_background).fg(Color::Rgb(20, 47, 45)),
+        _ => Style::default().bg(Color::Rgb(44, 67, 63)),
+    }
+}
+
+fn terminal_focus_style() -> Style {
+    let colorfgbg = std::env::var("COLORFGBG").ok();
+    let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    let ghostty_config = (program.eq_ignore_ascii_case("ghostty")
+        || std::env::var("TERM").is_ok_and(|name| name == "xterm-ghostty"))
+        .then(|| {
+            let root = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+            std::fs::read_to_string(root.join("ghostty/config")).ok()
+        }).flatten();
+    focus_style(colorfgbg.as_deref(), ghostty_config.as_deref(), program.eq_ignore_ascii_case("rex"))
+}
+
+#[test]
+fn focus_style_uses_a_readable_light_fallback_for_rex() {
+    let light = Style::default().bg(Color::Rgb(226, 238, 233));
+    let dark = Style::default().bg(Color::Rgb(44, 67, 63));
+    let ghostty_light = "config-file = ~/.config/ghostty/themes/hisoku-light";
+    assert_eq!(focus_style(Some("0;15"), None, false), light);
+    assert_eq!(focus_style(None, Some(ghostty_light), false), light);
+    assert_eq!(focus_style(Some("15;0"), Some(ghostty_light), false), dark);
+    assert_eq!(focus_style(None, None, false), dark);
+    assert_eq!(focus_style(Some("15;0"), None, true), dark);
+    assert_eq!(focus_style(None, None, true), light.fg(Color::Rgb(20, 47, 45)));
+}
+
 const QUOTE_BG: Color = Color::Rgb(66, 101, 87);
 
 fn pane_header(title: impl Into<Line<'static>>) -> Block<'static> {
@@ -1238,6 +1285,7 @@ fn screen_loop(
     mut message: Vec<Message>,
     mut chat: Option<ChatConnection>,
 ) -> io::Result<bool> {
+    let focus_style = terminal_focus_style();
     let mut workspace_view = Workspace::Home;
     let mut home_top: usize = 0;
     let mut skill_name = String::new();
@@ -1483,7 +1531,7 @@ fn screen_loop(
                     Line::from(vec![prompt, body])
                 }).collect();
                 let style = if composing {
-                    Style::default().bg(FOCUS_BG)
+                    focus_style
                 } else {
                     Style::default()
                 };
@@ -1523,7 +1571,7 @@ fn screen_loop(
                 let [bar, body] = Layout::vertical([
                     Constraint::Length(lines.len() as u16), Constraint::Min(0),
                 ]).areas(workspace);
-                frame.render_widget(Paragraph::new(lines).style(Style::default().bg(FOCUS_BG)), bar);
+                frame.render_widget(Paragraph::new(lines).style(focus_style), bar);
                 body
             } else {
                 workspace
@@ -1616,7 +1664,7 @@ fn screen_loop(
                     for (index, skill) in matches.into_iter().enumerate().skip(top).take(visible) {
                         let source = if skill.ambiguous { format!("同名 · {}", skill.source) } else { skill.source.clone() };
                         let label = format!("${}  {source}  {}", skill.name, skill.description);
-                        let style = if index == skill_selected { Style::default().bg(FOCUS_BG) } else { Style::default() };
+                        let style = if index == skill_selected { focus_style } else { Style::default() };
                         lines.push(Line::raw(label).style(style));
                     }
                 }
@@ -1646,7 +1694,7 @@ fn screen_loop(
                     lines.extend(panel_lines(error, usize::from(inner.width).max(1)));
                 }
                 if let Some(line) = lines.get_mut(session_index) {
-                    line.style = Style::default().bg(FOCUS_BG);
+                    line.style = focus_style;
                 }
                 let top = session_index.saturating_sub(height.saturating_sub(1));
                 let visible: Vec<_> = lines.into_iter().skip(top).take(height).collect();
@@ -1817,7 +1865,7 @@ fn screen_loop(
 
                 frame.buffer_mut().set_style(
                     highlight_area,
-                    Style::default().bg(FOCUS_BG),
+                    focus_style,
                 );
             }
             frame.render_widget(list, area);
