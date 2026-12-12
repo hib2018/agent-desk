@@ -525,7 +525,7 @@ fn active_tool<'a>(tools: &'a [ToolUpdate], turn_tools: &BTreeSet<String>) -> Op
     })
 }
 
-fn chat_separator(status: &str, width: usize, elapsed: Duration) -> Line<'static> {
+fn chat_separator(status: &str, width: usize, elapsed: Option<Duration>) -> Line<'static> {
     let label: String = Span::raw(status).styled_graphemes(Style::default())
         .scan(width.saturating_sub(2 + (width / 4).clamp(1, 7)), |remaining, glyph| {
             let cells = Span::raw(glyph.symbol).width();
@@ -536,9 +536,7 @@ fn chat_separator(status: &str, width: usize, elapsed: Duration) -> Line<'static
     let remaining = width.saturating_sub(Span::raw(&label).width());
     let muted = Style::default().fg(Color::DarkGray);
     let mut spans = vec![Span::raw(label)];
-    if status == "Ready" {
-        spans.push(Span::styled("─".repeat(remaining), muted));
-    } else {
+    if let Some(elapsed) = elapsed {
         let phase = (elapsed.as_millis() / 80 % (remaining as u128 + 12)) as usize;
         let from = phase.saturating_sub(5).min(remaining);
         let center = phase.saturating_sub(2).min(remaining);
@@ -552,23 +550,29 @@ fn chat_separator(status: &str, width: usize, elapsed: Duration) -> Line<'static
                 spans.push(Span::styled("─".repeat(len), style));
             }
         }
+    } else {
+        spans.push(Span::styled("─".repeat(remaining), muted));
     }
     Line::from(spans)
 }
 
 #[test]
-fn chat_separator_keeps_the_rule_still_and_moves_an_accent_except_when_ready() {
-    let idle = chat_separator("Ready", 18, Duration::ZERO);
-    assert_eq!(idle.to_string(), " Ready ───────────");
-    assert_eq!(idle, chat_separator("Ready", 18, Duration::from_millis(400)));
-    for status in ["thinking", "read", "search", "writing", "sessions", "commit plan", "エラー"] {
-        let a = chat_separator(status, 24, Duration::from_millis(400));
-        let b = chat_separator(status, 24, Duration::from_millis(480));
+fn chat_separator_moves_an_accent_only_when_animation_is_requested() {
+    assert_eq!(chat_separator("Ready", 18, None).to_string(), " Ready ───────────");
+    for status in ["sessions", "commit plan", "review commit", "エラー"] {
+        let line = chat_separator(status, 24, None);
+        assert_eq!(line.width(), 24);
+        assert_eq!(line.spans[1].style.fg, Some(Color::DarkGray));
+        assert_eq!(line.spans.len(), 2);
+    }
+    for status in ["thinking", "read", "search", "writing"] {
+        let a = chat_separator(status, 24, Some(Duration::from_millis(400)));
+        let b = chat_separator(status, 24, Some(Duration::from_millis(480)));
         assert_eq!(a.width(), 24);
         assert_eq!(a.to_string(), b.to_string());
         assert_ne!(a, b);
     }
-    assert_eq!(chat_separator("長い操作名", 6, Duration::ZERO).width(), 6);
+    assert_eq!(chat_separator("長い操作名", 6, None).width(), 6);
 }
 
 #[test]
@@ -1563,7 +1567,8 @@ fn screen_loop(
             } else {
                 "Ready".into()
             };
-            frame.render_widget(chat_separator(&status, usize::from(status_area.width), separator_clock.elapsed()), status_area);
+            let animation = (turn_active && editor_error.is_none()).then(|| separator_clock.elapsed());
+            frame.render_widget(chat_separator(&status, usize::from(status_area.width), animation), status_area);
 
             let workspace = if send_preview.is_none() {
                 let keys = if chat.is_some() { "ホーム（w） コメント（p） ログ（a） セッション（s）\nスキル（$） Note（n） Git（t） 差分（d）" } else { "ホーム（w） コメント（p）\nNote（n） Git（t）" };
@@ -1873,8 +1878,6 @@ fn screen_loop(
         
         let timeout = if busy || commit_job.is_some() {
             Some(Duration::from_millis(30))
-        } else if editor_error.is_some() {
-            Some(Duration::from_millis(100))
         } else if matches!(workspace_view, Workspace::Activity | Workspace::Note) {
             Some(Duration::from_millis(250))
         } else {
