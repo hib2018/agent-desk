@@ -612,6 +612,27 @@ fn session_age_uses_minutes_hours_and_days() {
     assert_eq!(session_age(0, 5), "0m");
 }
 
+const SPLIT_MIN_WIDTH: u16 = 100;
+
+fn pane_areas(area: Rect, workspace_only: bool) -> [Rect; 2] {
+    if area.width >= SPLIT_MIN_WIDTH {
+        Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(area)
+    } else if workspace_only {
+        [Rect::default(), area]
+    } else {
+        [area, Rect::default()]
+    }
+}
+
+#[test]
+fn narrow_layout_gives_the_visible_pane_the_full_width() {
+    let narrow = Rect::new(0, 0, SPLIT_MIN_WIDTH - 1, 24);
+    assert_eq!(pane_areas(narrow, false), [narrow, Rect::default()]);
+    assert_eq!(pane_areas(narrow, true), [Rect::default(), narrow]);
+    let wide = Rect::new(0, 0, SPLIT_MIN_WIDTH, 24);
+    assert_eq!(pane_areas(wide, true).map(|pane| pane.width), [60, 40]);
+}
+
 fn workspace_panel(title: impl Into<Line<'static>>) -> Block<'static> {
     pane_header(title)
         .borders(Borders::LEFT)
@@ -1291,6 +1312,8 @@ fn screen_loop(
 ) -> io::Result<bool> {
     let focus_style = terminal_focus_style();
     let mut workspace_view = Workspace::Home;
+    let mut workspace_only = false;
+    let mut compact = false;
     let mut home_top: usize = 0;
     let mut skill_name = String::new();
     let mut skill_diagnostics: Option<String> = None;
@@ -1450,6 +1473,7 @@ fn screen_loop(
                                 draft = None;
                                 input = Composer::default();
                                 composing = true;
+                                workspace_only = false;
                                 workspace_view = Workspace::Home;
                             }
                             Err(err) => session_error = Some(terminal_text(&err)),
@@ -1507,14 +1531,14 @@ fn screen_loop(
         };
         let note = (workspace_view == Workspace::Note).then(workspace::read_note);
         terminal.draw(|frame| {
-            let [area, workspace] = Layout::horizontal([
-                Constraint::Percentage(60),
-                Constraint::Percentage(40),
-            ])
-            .areas(frame.area());
+            compact = frame.area().width < SPLIT_MIN_WIDTH;
+            if !compact { workspace_only = false; }
+            let needs_workspace = send_preview.is_some() || draft.is_some() || push_pending
+                || commit_job.is_some() || matches!(workspace_view, Workspace::Skills | Workspace::Sessions);
+            let [area, workspace] = pane_areas(frame.area(), workspace_only || needs_workspace);
 
             let area = area.inner(Margin::new(1, 0));
-            let area = if chat.is_some() {
+            let area = if !area.is_empty() && chat.is_some() {
                 composer_width = area.width;
                 let rows = input.rows(composer_width);
                 let (row, column) = input.position(&rows);
@@ -1568,10 +1592,16 @@ fn screen_loop(
                 "Ready".into()
             };
             let animation = (turn_active && editor_error.is_none()).then(|| separator_clock.elapsed());
-            frame.render_widget(chat_separator(&status, usize::from(status_area.width), animation), status_area);
+            if !status_area.is_empty() {
+                frame.render_widget(chat_separator(&status, usize::from(status_area.width), animation), status_area);
+            }
 
-            let workspace = if send_preview.is_none() {
-                let keys = if chat.is_some() { "ホーム（w） コメント（p） ログ（a） セッション（s）\nスキル（$） Note（n） Git（t） 差分（d）" } else { "ホーム（w） コメント（p）\nNote（n） Git（t）" };
+            let workspace = if !workspace.is_empty() && send_preview.is_none() {
+                let keys = if compact && chat.is_some() {
+                    "会話へ（Esc） コメント（p） ログ（a） セッション（s）\nスキル（$） Note（n） Git（t） 差分（d）"
+                } else if compact {
+                    "会話へ（Esc） コメント（p）\nNote（n） Git（t）"
+                } else if chat.is_some() { "ホーム（w） コメント（p） ログ（a） セッション（s）\nスキル（$） Note（n） Git（t） 差分（d）" } else { "ホーム（w） コメント（p）\nNote（n） Git（t）" };
                 let lines: Vec<_> = panel_lines(keys, usize::from(workspace.width).max(1)).collect();
                 let [bar, body] = Layout::vertical([
                     Constraint::Length(lines.len() as u16), Constraint::Min(0),
@@ -1584,7 +1614,9 @@ fn screen_loop(
 
             history_area = area;
             right_area = workspace;
-            if workspace_view == Workspace::Home {
+            if workspace.is_empty() {
+                // 非表示のペインは描画せず、次に開いたときのスクロール位置を保つ。
+            } else if workspace_view == Workspace::Home {
                 let block = workspace_panel("ホーム");
                 let inner = block.inner(workspace);
                 let width = usize::from(inner.width).max(1);
@@ -1781,6 +1813,7 @@ fn screen_loop(
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
             }
 
+            if area.is_empty() { return; }
             if viewport_width != area.width {
                 selection_anchor = None;
                 detail_top = None;
@@ -2037,6 +2070,7 @@ fn screen_loop(
                     };
                     if input.select_skill(name) {
                         workspace_view = Workspace::Home;
+                        workspace_only = false;
                         composing = true;
                     }
                 }
@@ -2132,6 +2166,14 @@ fn screen_loop(
 
         let shortcut = !composing && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         match key.code {
+            KeyCode::Char('w') if shortcut && compact && workspace_only => {
+                workspace_only = false;
+                continue;
+            }
+            KeyCode::Esc if compact && workspace_only && draft.is_none() => {
+                workspace_only = false;
+                continue;
+            }
             KeyCode::Char('$') if chat.is_some() && !composing && draft.is_none()
                 && key.kind == KeyEventKind::Press && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) => {
                 skill_name.clear();
@@ -2139,10 +2181,11 @@ fn screen_loop(
                 skill_selected = 0;
                 skill_diagnostics = None;
                 skills = workspace::skill_candidates().unwrap_or_default();
+                workspace_only = compact;
                 workspace_view = Workspace::Skills;
                 continue;
             }
-            KeyCode::Char('m') if shortcut && !busy && workspace_view == Workspace::Git => {
+            KeyCode::Char('m') if shortcut && !right_area.is_empty() && !busy && workspace_view == Workspace::Git => {
                 match crate::fcom::Job::start() {
                     Ok(job) => {
                         commit_job = Some(job);
@@ -2157,7 +2200,7 @@ fn screen_loop(
                 extra_top = 0;
                 continue;
             }
-            KeyCode::Char('u') if shortcut && !busy && workspace_view == Workspace::Git => {
+            KeyCode::Char('u') if shortcut && !right_area.is_empty() && !busy && workspace_view == Workspace::Git => {
                 push_pending = true;
                 extra_top = 0;
                 continue;
@@ -2168,6 +2211,7 @@ fn screen_loop(
                     KeyCode::Char('t') => Workspace::Git,
                     _ => Workspace::AgentDiff,
                 };
+                workspace_only = compact;
                 if workspace_view != view {
                     extra_top = 0;
                     workspace_view = view;
@@ -2177,7 +2221,7 @@ fn screen_loop(
                 }
                 continue;
             }
-            KeyCode::Char('e') if shortcut && workspace_view == Workspace::Note && !busy =>
+            KeyCode::Char('e') if shortcut && !right_area.is_empty() && workspace_view == Workspace::Note && !busy =>
             {
                 let path = std::path::Path::new(NOTE_PATH);
                 match path.symlink_metadata() {
@@ -2189,6 +2233,13 @@ fn screen_loop(
                 }
                 continue;
             }
+            KeyCode::PageUp | KeyCode::PageDown if right_area.is_empty() && send_preview.is_none() => {
+                follow_tail = false;
+                let offset = if opened.is_some() { detail_top.get_or_insert(detail_first_row) } else { &mut top_row };
+                let step = usize::from(history_area.height).max(1);
+                *offset = if key.code == KeyCode::PageUp { offset.saturating_sub(step) } else { offset.saturating_add(step) };
+                continue;
+            }
             KeyCode::PageUp | KeyCode::PageDown if matches!(workspace_view, Workspace::Note | Workspace::Git | Workspace::AgentDiff) => {
                 extra_top = if key.code == KeyCode::PageUp { extra_top.saturating_sub(10) } else { extra_top.saturating_add(10) };
                 continue;
@@ -2196,6 +2247,7 @@ fn screen_loop(
             KeyCode::Char('s') if shortcut && !busy => {
                 if let Some(chat) = &chat {
                     chat.requests.send(ChatRequest::ListSessions).map_err(io::Error::other)?;
+                    workspace_only = compact;
                     workspace_view = Workspace::Sessions;
                     sessions.clear();
                     session_index = 0;
@@ -2215,11 +2267,13 @@ fn screen_loop(
                 continue;
             }
             KeyCode::Char('w' | 'p') if shortcut => {
+                workspace_only = compact;
                 workspace_view = if key.code == KeyCode::Char('w') { Workspace::Home } else { Workspace::Comments };
                 continue;
             }
             KeyCode::Char('a') if shortcut && chat.is_some() =>
             {
+                workspace_only = compact;
                 workspace_view = Workspace::Activity;
                 continue;
             }
@@ -2297,6 +2351,14 @@ fn screen_loop(
                     }
                     _ => input.edit(key, composer_width),
                 }
+            }
+            continue;
+        }
+
+        if compact && workspace_only {
+            if chat.is_some() && key.code == KeyCode::Char('i') && shortcut {
+                workspace_only = false;
+                composing = true;
             }
             continue;
         }
