@@ -881,7 +881,7 @@ fn place_message<'a>(
         match role {
             Role::Agent => {
                 for line in &mut lines {
-                    line.spans.insert(0, Span::raw("┃ "));
+                    line.spans.insert(0, Span::raw("▋ "));
                 }
             }
             Role::User => {
@@ -903,7 +903,7 @@ fn place_message<'a>(
 fn chat_marks_the_speaker_on_the_outside_of_each_line() {
     let render = |role, width| place_message(vec![Line::raw("xy"), Line::raw("x")], role, width, 2).lines
         .into_iter().map(|line| line.to_string()).collect::<Vec<_>>();
-    assert_eq!(render(&Role::Agent, 6), ["┃ xy", "┃ x"]);
+    assert_eq!(render(&Role::Agent, 6), ["▋ xy", "▋ x"]);
     assert_eq!(render(&Role::User, 6), ["  xy ┃", "  x  ┃", "  ━━━┛"]);
     assert_eq!(render(&Role::Agent, 2), ["xy", "x"]);
     assert_eq!(text_width(&Role::Agent, 2), 2);
@@ -1056,11 +1056,11 @@ fn history_layout_reuses_rows_and_rebuilds_after_changes() {
     layout.invalidate_from(1);
     layout.update(&messages, 20, &[], &BTreeMap::new());
     assert_eq!(layout.rows()[0].spans[1].content.as_ptr(), first_span);
-    assert_eq!(layout.rows()[3].to_string(), "┃ more");
+    assert_eq!(layout.rows()[3].to_string(), "▋ more");
     let comments = [Comment { quote: Quote { message_id: 0, byte_range: 2..7 }, text: "確認".into() }];
     layout.invalidate_from(0);
     layout.update(&messages, 20, &comments, &BTreeMap::new());
-    assert_eq!(layout.rows()[0].to_string(), "┃ #1");
+    assert_eq!(layout.rows()[0].to_string(), "▋ #1");
     layout.update(&messages, 3, &comments, &BTreeMap::new());
     assert!(layout.messages[0].len() > 2);
 }
@@ -1168,7 +1168,7 @@ fn tool_marker_is_dim_and_only_in_the_history_view() {
     assert!(preview[1].style.add_modifier.contains(Modifier::DIM));
     let mut layout = HistoryLayout::default();
     layout.update(std::slice::from_ref(&entry), 8, &[], &BTreeMap::from([(0, marker.to_vec())]));
-    assert_eq!(layout.rows()[1].to_string(), "┃ ...");
+    assert_eq!(layout.rows()[1].to_string(), "▋ ...");
     assert!(layout.rows()[1].style.add_modifier.contains(Modifier::DIM));
     assert_eq!(quote_lines(&entry, 3, &[], true, &marker)[1].to_string(), "");
     assert_eq!(entry.text, "前\n\n後");
