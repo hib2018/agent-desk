@@ -181,16 +181,14 @@ impl Review {
         };
         if !root.join(".ael/kcl.mod").is_file() {
             return Ok(Self::Unsupported(
-                "このリポジトリでは AEL が未設定です。Code Diff は Tab で開けます。".into(),
+                "このリポジトリでは AEL が未設定です。".into(),
             ));
         }
         let base = git(&["rev-parse", "--verify", "HEAD^{commit}"], &root)?;
         let (status, stdout, stderr) =
             match invoke(&root, &["diff", "--no-daemon", "--base", &base, "--json"]) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    return Ok(Self::Unsupported(
-                        "PATH に ael がありません。Code Diff は Tab で開けます。".into(),
-                    ));
+                    return Ok(Self::Unsupported("PATH に ael がありません。".into()));
                 }
                 other => other?,
             };

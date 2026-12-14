@@ -210,56 +210,15 @@ fn record_tool(tools: &mut Vec<ToolUpdate>, update: ToolUpdate) {
     }
 }
 
-fn record_turn_tool(tools: &mut Vec<ToolUpdate>, pending_diffs: &mut BTreeMap<String, (bool, String)>, mut tool: ToolUpdate) {
-    let id = tool.id.clone();
-    let diffs = tool.diffs.take();
-    record_tool(tools, tool);
-    let completed = tools.iter().find(|tool| tool.id == id)
-        .is_some_and(|tool| tool.status.as_deref() == Some("completed"));
-    if let Some(diffs) = diffs {
-        if pending_diffs.len() < 20 || pending_diffs.contains_key(&id) {
-            let mut text = diffs.iter().take(8).map(workspace::diff_excerpt).collect::<Vec<_>>().join("\n");
-            if diffs.len() > 8 { text.push_str("\n… 残りのファイルは省略\n"); }
-            pending_diffs.insert(id, (completed, text));
-        }
-    } else if let Some((status, _)) = pending_diffs.get_mut(&id) {
-        *status = completed;
-    }
-}
-
-fn save_turn_diffs(turn_diffs: &mut BTreeMap<usize, String>, turn: usize, pending: BTreeMap<String, (bool, String)>) {
-    let diff = pending.into_values().filter_map(|(completed, text)| completed.then_some(text)).collect::<Vec<_>>().join("\n");
-    turn_diffs.insert(turn, diff);
-    if turn_diffs.len() > 10 { turn_diffs.pop_first(); }
-}
-
-#[test]
-fn file_diff_survives_delta_free_completion_and_is_kept_for_the_turn() {
-    let mut tools = Vec::new();
-    let mut pending = BTreeMap::new();
-    for (status, diffs) in [
-        ("in_progress", Some(vec![crate::fx::FileDiff { path: "README.md".into(), before: Some("old\n".into()), after: "new\n".into() }])),
-        ("completed", None),
-    ] {
-        record_turn_tool(&mut tools, &mut pending, ToolUpdate {
-            id: "edit".into(), starts_call: false, title: None, target: None, kind: Some("edit".into()), status: Some(status.into()), diffs,
-        });
-    }
-    let mut history = BTreeMap::new();
-    save_turn_diffs(&mut history, 7, pending);
-    assert!(history[&7].contains("README.md"));
-    assert!(history[&7].contains("new"));
-}
-
 #[test]
 fn tool_status_updates_one_row_without_erasing_title() {
     let mut tools = Vec::new();
     record_tool(&mut tools, ToolUpdate {
         id: "one".into(), starts_call: true, title: Some("ファイルを読む".into()),
-        kind: Some("read".into()), target: Some("src/tui.rs".into()), status: Some("in_progress".into()), diffs: None,
+        kind: Some("read".into()), target: Some("src/tui.rs".into()), status: Some("in_progress".into()),
     });
     record_tool(&mut tools, ToolUpdate {
-        id: "one".into(), starts_call: false, title: None, target: None, kind: None, status: Some("completed".into()), diffs: None,
+        id: "one".into(), starts_call: false, title: None, target: None, kind: None, status: Some("completed".into()),
     });
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].title.as_deref(), Some("ファイルを読む"));
@@ -926,7 +885,7 @@ fn chat_separator_lights_and_clears_four_marks_in_order() {
 fn chat_shows_only_tools_that_are_active_in_the_current_turn() {
     let mut tools = Vec::new();
     for (id, kind, status) in [("stale", "edit", "in_progress"), ("one", "read", "in_progress"), ("two", "search", "pending")] {
-        tools.push(ToolUpdate { id: id.into(), starts_call: true, title: None, target: None, kind: Some(kind.into()), status: Some(status.into()), diffs: None });
+        tools.push(ToolUpdate { id: id.into(), starts_call: true, title: None, target: None, kind: Some(kind.into()), status: Some(status.into()) });
     }
     tools[1].title = Some("Read".into());
     tools[1].target = Some("src/tui.rs".into());
@@ -1911,7 +1870,7 @@ enum Workspace {
     Skills,
     Note,
     Git,
-    AgentDiff,
+    Spec,
 }
 
 enum SpecUpdate {
@@ -2004,7 +1963,7 @@ impl SpecView {
     }
 
     fn render(&mut self, frame: &mut ratatui::Frame, area: Rect, focus: Style) {
-        let block = workspace_panel("差分 · Spec（Tab: Code）");
+        let block = workspace_panel("仕様差分 · AEL（Esc: 戻る）");
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let (height, width) = (usize::from(inner.height), usize::from(inner.width).max(1));
@@ -2100,8 +2059,6 @@ fn screen_loop(
     let mut separator_clock = Instant::now();
     let mut turn_tools = BTreeSet::new();
     let mut turn_message = 0;
-    let mut pending_diffs: BTreeMap<String, (bool, String)> = BTreeMap::new();
-    let mut turn_diffs: BTreeMap<usize, String> = BTreeMap::new();
     let mut follow_tail = true;
     let mut selected = 0;
     let mut top_row = 0;
@@ -2132,7 +2089,6 @@ fn screen_loop(
     let mut quota = crate::fx::PlanQuota::default();
     let mut quota_job = None::<mpsc::Receiver<crate::fx::PlanQuota>>;
     let mut quota_next = Instant::now();
-    let mut spec_tab = false;
     let mut spec = SpecView::default();
 
     loop {
@@ -2182,7 +2138,7 @@ fn screen_loop(
                             writing = false;
                         }
                         turn_tools.insert(tool.id.clone());
-                        record_turn_tool(&mut tools, &mut pending_diffs, tool);
+                        record_tool(&mut tools, tool);
                     }
                     Ok(ChatEvent::Notice(notice)) => {
                         if notices.len() == 20 {
@@ -2259,23 +2215,7 @@ fn screen_loop(
                                 detail_top = None;
                                 comments_top = 0;
                                 tools.clear();
-                                pending_diffs.clear();
-                                turn_diffs.clear();
-                                let mut replay_turn = None;
-                                for (turn, tool) in history.tools {
-                                    if turn != replay_turn {
-                                        if let Some(previous) = replay_turn {
-                                            save_turn_diffs(&mut turn_diffs, previous, std::mem::take(&mut pending_diffs));
-                                        }
-                                        pending_diffs.clear();
-                                        replay_turn = turn;
-                                    }
-                                    record_turn_tool(&mut tools, &mut pending_diffs, tool);
-                                }
-                                if let Some(turn) = replay_turn {
-                                    save_turn_diffs(&mut turn_diffs, turn, std::mem::take(&mut pending_diffs));
-                                }
-                                pending_diffs.clear();
+                                for tool in history.tools { record_tool(&mut tools, tool); }
                                 draft = None;
                                 input = Composer::default();
                                 attachments.clear();
@@ -2320,7 +2260,6 @@ fn screen_loop(
                         cancelling = false;
                         writing = false;
                         turn_tools.clear();
-                        save_turn_diffs(&mut turn_diffs, turn_message, std::mem::take(&mut pending_diffs));
                         reply_index = None;
                         after_tool = false;
                         match result {
@@ -2485,10 +2424,10 @@ fn screen_loop(
 
             let workspace = if !workspace.is_empty() && send_preview.is_none() {
                 let keys = if compact && chat.is_some() {
-                    "会話へ（Esc） コメント（p） ログ（a） セッション（s）\nスキル（$） Note（n） Git（t） 差分（d）"
+                    "会話へ（Esc） コメント（p） ログ（a） セッション（s）\nスキル（$） Note（n） Git（t） 仕様差分（d）"
                 } else if compact {
                     "会話へ（Esc） コメント（p）\nNote（n） Git（t）"
-                } else if chat.is_some() { "ホーム（w） コメント（p） ログ（a） セッション（s）\nスキル（$） Note（n） Git（t） 差分（d）" } else { "ホーム（w） コメント（p）\nNote（n） Git（t）" };
+                } else if chat.is_some() { "ホーム（w） コメント（p） ログ（a） セッション（s）\nスキル（$） Note（n） Git（t） 仕様差分（d）" } else { "ホーム（w） コメント（p）\nNote（n） Git（t）" };
                 let lines: Vec<_> = panel_lines(keys, usize::from(workspace.width).max(1)).collect();
                 let [bar, body] = Layout::vertical([
                     Constraint::Length(lines.len() as u16), Constraint::Min(0),
@@ -2518,29 +2457,19 @@ fn screen_loop(
                     append_section(&mut lines, width, "作業スペース", "ログ（a） / 一括送信（b）\nセッション（s） / スキル（$）");
                 }
                 append_section(&mut lines, width, "共通", "スクロール（PgUp/PgDn）\n終了（Ctrl+C ×2）");
-                append_section(&mut lines, width, "作業ツール", "Note（n） / Git（t）\n差分（d） / コードを開く（g）");
+                append_section(&mut lines, width, "作業ツール", "Note（n） / Git（t）\n仕様差分（d） / コードを開く（g）");
                 append_section(&mut lines, width, "予定", "prop-review");
                 let height = usize::from(inner.height);
                 home_top = home_top.min(lines.len().saturating_sub(height));
                 let visible: Vec<_> = lines.into_iter().skip(home_top).take(height).collect();
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
-            } else if workspace_view == Workspace::AgentDiff && spec_tab {
+            } else if workspace_view == Workspace::Spec {
                 spec.render(frame, workspace, focus_style);
-            } else if matches!(workspace_view, Workspace::Note | Workspace::Git | Workspace::AgentDiff) {
+            } else if matches!(workspace_view, Workspace::Note | Workspace::Git) {
                 let (title, text) = match &note {
                     Some(Ok(note)) if note.is_empty() => ("Note（e: 編集）", format!("{NOTE_PATH}\n\nまだメモはありません。")),
                     Some(Ok(note)) => ("Note（e: 編集）", note.clone()),
                     Some(Err(err)) => ("Note（e: 編集）", format!("{NOTE_PATH}: {err}")),
-                    None if workspace_view == Workspace::AgentDiff => {
-                        let selected_turn = message.get(..=selected).and_then(|items| items.iter().rev().find(|entry| matches!(entry.role, Role::User)));
-                        let text = selected_turn.and_then(|entry| turn_diffs.get(&entry.id)).map(String::as_str);
-                        let text = match text {
-                            Some("") => "このターンで完了したツールから差分通知はありません。",
-                            Some(diff) => diff,
-                            None => "このターンの差分は保持されていません。",
-                        };
-                        ("差分 · Code（Tab: Spec / j/k: 発言）", text.to_owned())
-                    }
                     None => {
                         let text = if commit_job.is_some() {
                             match &commit_state {
@@ -2837,7 +2766,7 @@ fn screen_loop(
         let timeout = if busy || commit_job.is_some() {
             Some(Duration::from_millis(30))
         } else if rex_editor.is_some() || (quota_visible && quota_job.is_some())
-            || (workspace_view == Workspace::AgentDiff && spec_tab && spec.job.is_some()) {
+            || (workspace_view == Workspace::Spec && spec.job.is_some()) {
             Some(Duration::from_millis(100))
         } else if matches!(workspace_view, Workspace::Activity | Workspace::Note) {
             Some(Duration::from_millis(250))
@@ -2946,11 +2875,11 @@ fn screen_loop(
                             scroll(&mut skill_selected, count);
                             continue;
                         }
-                        Workspace::AgentDiff if spec_tab => {
+                        Workspace::Spec => {
                             spec.navigate(mouse.kind == MouseEventKind::ScrollDown, count);
                             continue;
                         }
-                        Workspace::Skills | Workspace::Note | Workspace::Git | Workspace::AgentDiff => &mut extra_top,
+                        Workspace::Skills | Workspace::Note | Workspace::Git => &mut extra_top,
                     };
                     scroll(offset, 3 * count);
                 }
@@ -3181,23 +3110,22 @@ fn screen_loop(
         }
 
         let shortcut = !composing && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty();
-        if workspace_view == Workspace::AgentDiff && !right_area.is_empty() && !composing
+        if workspace_view == Workspace::Spec && !right_area.is_empty() && !composing
             && draft.is_none() && send_preview.is_none() && key.modifiers.is_empty()
         {
             match key.code {
-                KeyCode::Tab if shortcut => {
-                    spec_tab = !spec_tab;
-                    if spec_tab && spec.review.is_none() { spec.refresh(); }
+                KeyCode::Esc => {
+                    workspace_view = Workspace::Home;
+                    workspace_only = false;
                     continue;
                 }
-                KeyCode::Esc if spec_tab => { spec_tab = false; }
-                KeyCode::Char('j') | KeyCode::Down if spec_tab => { spec.navigate(true, 1); continue; }
-                KeyCode::Char('k') | KeyCode::Up if spec_tab => { spec.navigate(false, 1); continue; }
-                KeyCode::PageDown if spec_tab => { spec.page(true); continue; }
-                KeyCode::PageUp if spec_tab => { spec.page(false); continue; }
-                KeyCode::Char('r') if spec_tab && shortcut => { spec.refresh(); continue; }
-                KeyCode::Enter if spec_tab && shortcut => { spec.toggle_detail(); continue; }
-                KeyCode::Char('q') if spec_tab && shortcut && chat.is_some() => {
+                KeyCode::Char('j') | KeyCode::Down => { spec.navigate(true, 1); continue; }
+                KeyCode::Char('k') | KeyCode::Up => { spec.navigate(false, 1); continue; }
+                KeyCode::PageDown => { spec.page(true); continue; }
+                KeyCode::PageUp => { spec.page(false); continue; }
+                KeyCode::Char('r') if shortcut => { spec.refresh(); continue; }
+                KeyCode::Enter if shortcut => { spec.toggle_detail(); continue; }
+                KeyCode::Char('q') if shortcut && chat.is_some() => {
                     if let Some(report) = spec.report()
                         && let Some(row) = report.rows.get(spec.selected)
                     {
@@ -3214,7 +3142,7 @@ fn screen_loop(
                     }
                     continue;
                 }
-                KeyCode::Char('g') if spec_tab && shortcut => {
+                KeyCode::Char('g') if shortcut => {
                     if let Some(report) = spec.report()
                         && let Some(location) = report.rows.get(spec.selected).and_then(|row| row.location.as_ref())
                     {
@@ -3272,14 +3200,14 @@ fn screen_loop(
                 let view = match key.code {
                     KeyCode::Char('n') => Workspace::Note,
                     KeyCode::Char('t') => Workspace::Git,
-                    _ => Workspace::AgentDiff,
+                    _ => Workspace::Spec,
                 };
                 workspace_only = compact;
                 if workspace_view != view {
                     extra_top = 0;
                     workspace_view = view;
                 }
-                if view == Workspace::AgentDiff { spec_tab = false; }
+                if view == Workspace::Spec && spec.review.is_none() { spec.refresh(); }
                 if view == Workspace::Git {
                     git_text = workspace::git_status().unwrap_or_else(|err| format!("Git: {err}"));
                 }
@@ -3304,7 +3232,7 @@ fn screen_loop(
                 *offset = if key.code == KeyCode::PageUp { offset.saturating_sub(step) } else { offset.saturating_add(step) };
                 continue;
             }
-            KeyCode::PageUp | KeyCode::PageDown if matches!(workspace_view, Workspace::Note | Workspace::Git | Workspace::AgentDiff) => {
+            KeyCode::PageUp | KeyCode::PageDown if matches!(workspace_view, Workspace::Note | Workspace::Git) => {
                 extra_top = if key.code == KeyCode::PageUp { extra_top.saturating_sub(10) } else { extra_top.saturating_add(10) };
                 continue;
             }
@@ -3489,14 +3417,12 @@ fn screen_loop(
 
             (None, KeyCode::Char('j')) if !message.is_empty() => {
                 follow_tail = false;
-                if workspace_view == Workspace::AgentDiff { extra_top = 0; }
                 selected = (selected + 1).min(message.len() - 1);
                 reveal_selection = true;
             }
 
             (None, KeyCode::Char('k')) if !message.is_empty() => {
                 follow_tail = false;
-                if workspace_view == Workspace::AgentDiff { extra_top = 0; }
                 selected = selected.saturating_sub(1);
                 reveal_selection = true;
             }

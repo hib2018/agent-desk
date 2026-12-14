@@ -32,23 +32,6 @@ pub struct ToolUpdate {
     pub target: Option<String>,
     pub kind: Option<String>,
     pub status: Option<String>,
-    pub diffs: Option<Vec<FileDiff>>,
-}
-
-pub struct FileDiff {
-    pub path: String,
-    pub before: Option<String>,
-    pub after: String,
-}
-
-impl FileDiff {
-    fn parse(content: &Value) -> Option<Self> {
-        if content["type"].as_str()? != "diff" { return None; }
-        let path = content["path"].as_str()?;
-        let after = content["newText"].as_str()?;
-        let before = content["oldText"].as_str();
-        Some(Self { path: terminal_text(path), before: before.map(str::to_owned), after: after.to_owned() })
-    }
 }
 
 impl ToolUpdate {
@@ -88,10 +71,6 @@ impl ToolUpdate {
             target,
             kind: kind.map(terminal_text),
             status: field("status"),
-            diffs: update["content"].as_array().and_then(|content| {
-                let diffs: Vec<_> = content.iter().filter_map(FileDiff::parse).collect();
-                (!diffs.is_empty()).then_some(diffs)
-            }),
         })
     }
 }
@@ -272,7 +251,7 @@ pub struct HistoryMessage {
 #[derive(Default)]
 pub struct SessionHistory {
     pub messages: Vec<HistoryMessage>,
-    pub tools: VecDeque<(Option<usize>, ToolUpdate)>,
+    pub tools: VecDeque<ToolUpdate>,
 }
 
 pub struct PromptCancel {
@@ -401,7 +380,6 @@ impl FxSession {
         let request_id = self.take_request_id();
         let mut history = SessionHistory::default();
         let mut after_tool = false;
-        let mut turn = None;
         let id = match target {
             None => new_session(&mut *lock_input(&self.input)?, &mut self.reader, request_id)?,
             Some(id) => {
@@ -410,15 +388,12 @@ impl FxSession {
                     "session/load", params, |params| {
                         if params["sessionId"].as_str() != Some(&id) { return; }
                         replay_message(&mut history.messages, &mut after_tool, &id, params);
-                        if history.messages.last().is_some_and(|message| message.role == Role::User) {
-                            turn = history.messages.len().checked_sub(1);
-                        }
                         let update = &params["update"];
                         if matches!(update["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update"))
                             && let Some(tool) = ToolUpdate::parse(update)
                         {
                             if history.tools.len() >= 200 { history.tools.pop_front(); }
-                            history.tools.push_back((turn, tool));
+                            history.tools.push_back(tool);
                         }
                     })?;
                 id

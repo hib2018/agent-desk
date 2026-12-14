@@ -1,4 +1,4 @@
-use crate::fx::{FileDiff, terminal_text};
+use crate::fx::terminal_text;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -416,60 +416,4 @@ fn parses_explicit_code_location_without_accepting_commands() {
     );
     assert_eq!(code_location("src/tui.rs:0"), None);
     assert_eq!(code_location("src/tui.rs:10|quit"), None);
-}
-
-// 変更前後の共通する冒頭・末尾を除き、通知単位の変更部分を比較する。
-pub fn diff_excerpt(diff: &FileDiff) -> String {
-    let before: Vec<_> = diff
-        .before
-        .as_deref()
-        .unwrap_or("")
-        .split_inclusive('\n')
-        .collect();
-    let after: Vec<_> = diff.after.split_inclusive('\n').collect();
-    let prefix = before
-        .iter()
-        .zip(&after)
-        .take_while(|(a, b)| a == b)
-        .count();
-    let suffix = before[prefix..]
-        .iter()
-        .rev()
-        .zip(after[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut body = format!("{} · {}行目\n", diff.path, prefix + 1);
-    for (marker, lines) in [
-        ('-', &before[prefix..before.len() - suffix]),
-        ('+', &after[prefix..after.len() - suffix]),
-    ] {
-        for line in lines.iter().take(40) {
-            body.push(marker);
-            body.push_str(
-                &line
-                    .trim_end_matches('\n')
-                    .chars()
-                    .take(240)
-                    .collect::<String>(),
-            );
-            if line.trim_end_matches('\n').chars().count() > 240 {
-                body.push('…');
-            }
-            body.push('\n');
-        }
-        if lines.len() > 40 {
-            body.push_str("… 残りの行は省略\n");
-        }
-    }
-    body
-}
-
-#[test]
-fn compares_only_the_changed_span() {
-    let diff = FileDiff {
-        path: "a.rs".into(),
-        before: Some("head\nold\ntail\n".into()),
-        after: "head\nnew\ntail\n".into(),
-    };
-    assert_eq!(diff_excerpt(&diff), "a.rs · 2行目\n-old\n+new\n");
 }
