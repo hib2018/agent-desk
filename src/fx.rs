@@ -479,6 +479,55 @@ impl FxSession {
     }
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct PlanQuota {
+    pub five_hours: Option<u8>,
+    pub week: Option<u8>,
+}
+
+impl PlanQuota {
+    pub fn fetch() -> Self {
+        Command::new("fx").args(["usage", "--json"]).output().ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| serde_json::from_slice(&output.stdout).ok())
+            .map_or_else(Self::default, |report| Self::parse(&report))
+    }
+
+    fn parse(report: &Value) -> Self {
+        let mut quota = Self::default();
+        if report["source"] != "chatgpt" || report["status"] != "ready" { return quota; }
+        let Some(limit) = report["codex"]["limits"].as_array()
+            .and_then(|limits| limits.iter().find(|limit| limit["name"] == "codex")) else { return quota; };
+        // レビュー枠や追加枠は混ぜず、期間の長さで契約の2つの枠を見分ける。
+        for window in [&limit["primary"], &limit["secondary"]] {
+            let Some(used) = window["used_percent"].as_f64().filter(|used| *used >= 0.0) else { continue; };
+            let remaining = Some((100.0 - used).max(0.0).floor() as u8);
+            match window["window_seconds"].as_u64() {
+                Some(18_000) => quota.five_hours = remaining,
+                Some(604_800) => quota.week = remaining,
+                _ => {}
+            }
+        }
+        quota
+    }
+}
+
+#[test]
+fn plan_quota_uses_only_main_codex_windows_and_reports_missing_data() {
+    let mut report = json!({"source":"chatgpt", "status":"ready", "codex":{"limits":[
+        {"name":"code review", "primary":{"window_seconds":18000,"used_percent":0}},
+        {"name":"codex", "primary":{"window_seconds":604800,"used_percent":41},
+         "secondary":{"window_seconds":18000,"used_percent":12.5}}
+    ]}});
+    assert_eq!(PlanQuota::parse(&report), PlanQuota { five_hours: Some(87), week: Some(59) });
+    report["codex"]["limits"][1]["secondary"]["used_percent"] = json!(101);
+    assert_eq!(PlanQuota::parse(&report).five_hours, Some(0));
+    report["codex"]["limits"][1]["secondary"] = Value::Null;
+    assert_eq!(PlanQuota::parse(&report), PlanQuota { five_hours: None, week: Some(59) });
+    report["source"] = json!("ai_gateway");
+    assert_eq!(PlanQuota::parse(&report), PlanQuota::default());
+}
+
 pub fn fork_session(source: &str) -> Result<String, Box<dyn Error>> {
     let output = Command::new("fx").args(["session", "fork", "--id", source, "--json"]).output()?;
     if !output.status.success() {

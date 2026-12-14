@@ -1914,6 +1914,137 @@ enum Workspace {
     AgentDiff,
 }
 
+enum SpecUpdate {
+    Review(io::Result<crate::ael::Review>),
+    Anchor(usize, io::Result<Option<crate::ael::Location>>),
+}
+
+#[derive(Default)]
+struct SpecView {
+    review: Option<crate::ael::Review>,
+    selected: usize,
+    detail: bool,
+    detail_top: usize,
+    message: Option<String>,
+    job: Option<mpsc::Receiver<SpecUpdate>>,
+}
+
+impl SpecView {
+    fn start(&mut self, task: impl FnOnce() -> SpecUpdate + Send + 'static) {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || { let _ = sender.send(task()); });
+        self.job = Some(receiver);
+    }
+
+    fn refresh(&mut self) {
+        if self.job.is_some() { return; }
+        self.review = None;
+        self.message = None;
+        self.selected = 0;
+        self.detail = false;
+        self.detail_top = 0;
+        self.start(|| SpecUpdate::Review(crate::ael::Review::load()));
+    }
+
+    fn report(&self) -> Option<&crate::ael::Report> {
+        match &self.review { Some(crate::ael::Review::Report(report)) => Some(report), _ => None }
+    }
+
+    fn poll(&mut self) {
+        let Some(result) = self.job.as_ref().map(mpsc::Receiver::try_recv) else { return; };
+        self.message = match result {
+            Ok(SpecUpdate::Review(result)) => match result {
+                Ok(review) => { self.review = Some(review); None }
+                Err(err) => Some(format!("AEL 差分の取得に失敗: {err}")),
+            },
+            Ok(SpecUpdate::Anchor(index, result)) => {
+                let message = match result {
+                    Ok(Some(location)) => {
+                        if let Some(crate::ael::Review::Report(report)) = &mut self.review {
+                            report.rows[index].location = Some(location);
+                        }
+                        None
+                    }
+                    Ok(None) => Some("この仕様に開けるコード位置はありません".into()),
+                    Err(err) => Some(format!("コード位置の取得に失敗: {err}")),
+                };
+                if self.selected == index { message } else { self.message.take() }
+            }
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Some("AEL の処理が中断されました".into()),
+        };
+        self.job = None;
+    }
+
+    fn navigate(&mut self, down: bool, step: usize) {
+        let Some(report) = self.report() else { return; };
+        let last = report.rows.len().saturating_sub(1);
+        self.selected = if down { self.selected.saturating_add(step).min(last) } else { self.selected.saturating_sub(step) };
+        self.detail = false;
+        self.message = None;
+    }
+
+    fn toggle_detail(&mut self) {
+        let Some(report) = self.report() else { return; };
+        let Some(row) = report.rows.get(self.selected) else { return; };
+        let target = row.entity.as_ref().filter(|_| row.location.is_none()).map(|key| (report.root.clone(), key.clone()));
+        self.detail = !self.detail;
+        self.detail_top = 0;
+        self.message = None;
+        if self.detail && self.job.is_none() && let Some((root, key)) = target {
+            let index = self.selected;
+            self.start(move || SpecUpdate::Anchor(index, crate::ael::anchor(&root, &key)));
+        }
+    }
+
+    fn page(&mut self, down: bool) {
+        if self.detail {
+            self.detail_top = if down { self.detail_top.saturating_add(4) } else { self.detail_top.saturating_sub(4) };
+        } else { self.navigate(down, 10); }
+    }
+
+    fn render(&mut self, frame: &mut ratatui::Frame, area: Rect, focus: Style) {
+        let block = workspace_panel("差分 · Spec（Tab: Code）");
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let (height, width) = (usize::from(inner.height), usize::from(inner.width).max(1));
+        if height == 0 { return; }
+        let mut lines = vec![Line::raw(if self.detail {
+            "PgUp/PgDn 詳細 · g コード · q 質問 · r 更新"
+        } else { "j/k 選択 · Enter 詳細 · g コード · q 質問 · r 更新" })];
+        if let Some(report) = self.report() {
+            lines.push(Line::raw(format!("基準 {} → 作業ツリー", report.base.chars().take(12).collect::<String>())));
+            lines.push(Line::raw(terminal_text(&report.check)));
+            if report.rows.is_empty() { lines.push(Line::raw("仕様差分・診断なし")); }
+            let mut details = Vec::new();
+            if self.detail && let Some(row) = report.rows.get(self.selected) {
+                if let Some(note) = &self.message { details.extend(panel_lines(note, width)); }
+                else if self.job.is_some() { details.push(Line::raw("コード位置を取得中…")); }
+                if let Some(location) = &row.location { details.push(Line::raw(format!("g: {}", location.label()))); }
+                if let Some(key) = &row.entity { details.push(Line::raw(key.clone())); }
+                details.extend(panel_lines(&row.detail, width));
+            }
+            let room = height.saturating_sub(lines.len());
+            let detail_height = details.len().min(room / 2);
+            let list_height = room - detail_height;
+            let top = self.selected.saturating_sub(list_height.saturating_sub(1));
+            lines.extend(report.rows.iter().enumerate().skip(top).take(list_height).map(|(i, row)| {
+                let line = Line::raw(row.title.clone());
+                if i == self.selected { line.style(focus) } else { line }
+            }));
+            self.detail_top = self.detail_top.min(details.len().saturating_sub(detail_height));
+            lines.extend(details.into_iter().skip(self.detail_top).take(detail_height));
+        } else if let Some(crate::ael::Review::Unsupported(note)) = &self.review {
+            lines.extend(panel_lines(note, width));
+        } else if let Some(note) = &self.message {
+            lines.extend(panel_lines(note, width));
+        } else {
+            lines.push(Line::raw("AEL の差分を取得中…"));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+}
+
 fn screen_loop(
     terminal: &mut ratatui::DefaultTerminal,
     mut message: Vec<Message>,
@@ -1998,8 +2129,21 @@ fn screen_loop(
     let mut detail_top: Option<usize> = None;
     let mut detail_first_row = 0;
     let mut pending_event = None;
+    let mut quota = crate::fx::PlanQuota::default();
+    let mut quota_job = None::<mpsc::Receiver<crate::fx::PlanQuota>>;
+    let mut quota_next = Instant::now();
+    let mut spec_tab = false;
+    let mut spec = SpecView::default();
 
     loop {
+        spec.poll();
+        if let Some(result) = quota_job.as_ref().map(mpsc::Receiver::try_recv) {
+            match result {
+                Ok(value) => { quota = value; quota_job = None; }
+                Err(mpsc::TryRecvError::Disconnected) => { quota = crate::fx::PlanQuota::default(); quota_job = None; }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(chat) = &chat {
             while busy {
                 match chat.events.try_recv() {
@@ -2365,9 +2509,11 @@ fn screen_loop(
                 let width = usize::from(inner.width).max(1);
                 let mut lines = Vec::new();
                 if chat.is_some() {
+                    let percent = |remaining: Option<u8>| remaining.map_or_else(|| "—".to_owned(), |value| format!("{value}%"));
+                    append_section(&mut lines, width, "Codex 利用枠・残り", &format!("5時間 {} / 週間 {}", percent(quota.five_hours), percent(quota.week)));
                     append_section(&mut lines, width, "会話", "入力（i） / 会話へ（Esc）\n送信（Enter）");
                 }
-                append_section(&mut lines, width, "コメント", "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 選択（v）\n引用（Enter） / コメント（c）\n選択から分岐（f）");
+                append_section(&mut lines, width, "コメント", "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 選択（v）\n引用（Enter） / コメント（c）\n選択から分岐（f） / 分岐元へ（u）");
                 if chat.is_some() {
                     append_section(&mut lines, width, "作業スペース", "ログ（a） / 一括送信（b）\nセッション（s） / スキル（$）");
                 }
@@ -2378,6 +2524,8 @@ fn screen_loop(
                 home_top = home_top.min(lines.len().saturating_sub(height));
                 let visible: Vec<_> = lines.into_iter().skip(home_top).take(height).collect();
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
+            } else if workspace_view == Workspace::AgentDiff && spec_tab {
+                spec.render(frame, workspace, focus_style);
             } else if matches!(workspace_view, Workspace::Note | Workspace::Git | Workspace::AgentDiff) {
                 let (title, text) = match &note {
                     Some(Ok(note)) if note.is_empty() => ("Note（e: 編集）", format!("{NOTE_PATH}\n\nまだメモはありません。")),
@@ -2391,7 +2539,7 @@ fn screen_loop(
                             Some(diff) => diff,
                             None => "このターンの差分は保持されていません。",
                         };
-                        ("agent-diff（発言選択: j/k）", text.to_owned())
+                        ("差分 · Code（Tab: Spec / j/k: 発言）", text.to_owned())
                     }
                     None => {
                         let text = if commit_job.is_some() {
@@ -2490,6 +2638,13 @@ fn screen_loop(
                 let inner = block.inner(workspace);
                 let width = usize::from(inner.width).max(1);
                 let mut lines = Vec::new();
+                if let Some(report) = spec.report() {
+                    let mut content = format!("基準 {} → 作業ツリー · {}", report.base.chars().take(12).collect::<String>(), report.check);
+                    for row in report.rows.iter().filter(|row| row.is_check_diagnostic()) {
+                        content.push_str(&format!("\n{}\n{}", row.title, row.detail));
+                    }
+                    append_section(&mut lines, width, "AEL · 最後の手動検査", &content);
+                }
                 if !notices.is_empty() {
                     let notices = notices.iter().rev().map(String::as_str).collect::<Vec<_>>().join("\n\n");
                     append_section(&mut lines, width, "fx の通知", &notices);
@@ -2672,12 +2827,22 @@ fn screen_loop(
             if let Some(editor) = &mut draft_editor { editor.render(frame); }
         })?;
         
+        let quota_visible = chat.is_some() && workspace_view == Workspace::Home && !right_area.is_empty();
+        if quota_visible && quota_job.is_none() && Instant::now() >= quota_next {
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || { let _ = sender.send(crate::fx::PlanQuota::fetch()); });
+            quota_job = Some(receiver);
+            quota_next = Instant::now() + Duration::from_secs(15 * 60);
+        }
         let timeout = if busy || commit_job.is_some() {
             Some(Duration::from_millis(30))
-        } else if rex_editor.is_some() {
+        } else if rex_editor.is_some() || (quota_visible && quota_job.is_some())
+            || (workspace_view == Workspace::AgentDiff && spec_tab && spec.job.is_some()) {
             Some(Duration::from_millis(100))
         } else if matches!(workspace_view, Workspace::Activity | Workspace::Note) {
             Some(Duration::from_millis(250))
+        } else if quota_visible {
+            Some(quota_next.saturating_duration_since(Instant::now()))
         } else {
             None
         };
@@ -2779,6 +2944,10 @@ fn screen_loop(
                         Workspace::Sessions => continue,
                         Workspace::Skills if skill_diagnostics.is_none() => {
                             scroll(&mut skill_selected, count);
+                            continue;
+                        }
+                        Workspace::AgentDiff if spec_tab => {
+                            spec.navigate(mouse.kind == MouseEventKind::ScrollDown, count);
                             continue;
                         }
                         Workspace::Skills | Workspace::Note | Workspace::Git | Workspace::AgentDiff => &mut extra_top,
@@ -3012,6 +3181,53 @@ fn screen_loop(
         }
 
         let shortcut = !composing && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty();
+        if workspace_view == Workspace::AgentDiff && !right_area.is_empty() && !composing
+            && draft.is_none() && send_preview.is_none() && key.modifiers.is_empty()
+        {
+            match key.code {
+                KeyCode::Tab if shortcut => {
+                    spec_tab = !spec_tab;
+                    if spec_tab && spec.review.is_none() { spec.refresh(); }
+                    continue;
+                }
+                KeyCode::Esc if spec_tab => { spec_tab = false; }
+                KeyCode::Char('j') | KeyCode::Down if spec_tab => { spec.navigate(true, 1); continue; }
+                KeyCode::Char('k') | KeyCode::Up if spec_tab => { spec.navigate(false, 1); continue; }
+                KeyCode::PageDown if spec_tab => { spec.page(true); continue; }
+                KeyCode::PageUp if spec_tab => { spec.page(false); continue; }
+                KeyCode::Char('r') if spec_tab && shortcut => { spec.refresh(); continue; }
+                KeyCode::Enter if spec_tab && shortcut => { spec.toggle_detail(); continue; }
+                KeyCode::Char('q') if spec_tab && shortcut && chat.is_some() => {
+                    if let Some(report) = spec.report()
+                        && let Some(row) = report.rows.get(spec.selected)
+                    {
+                        if !input.text.is_empty() || !attachments.is_empty() || failed_draft.is_some() || quote_preview.is_some() {
+                            editor_error = Some("質問を作る前に下書き・添付を整理してください".into());
+                        } else {
+                            let key = row.entity.as_deref().unwrap_or("未指定");
+                            let location = row.location.as_ref().map_or_else(|| "未指定".into(), crate::ael::Location::label);
+                            input.text = format!("この AEL の変更について説明してください。\n基準: {} → 作業ツリー\n仕様: {key}\n場所: {location}\n{}\n{}\n", report.base, row.title, row.detail);
+                            input.cursor = input.text.len();
+                            composing = true;
+                            workspace_only = false;
+                        }
+                    }
+                    continue;
+                }
+                KeyCode::Char('g') if spec_tab && shortcut => {
+                    if let Some(report) = spec.report()
+                        && let Some(location) = report.rows.get(spec.selected).and_then(|row| row.location.as_ref())
+                    {
+                        editor_error = match location.local_file(&report.root) {
+                            Ok(path) => open_editor(terminal, chat.is_some(), &path, location.line, 1)?,
+                            Err(err) => Some(format!("コードを開けません: {err}")),
+                        };
+                    } else if !spec.detail { spec.toggle_detail(); }
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Char('w') if shortcut && compact && workspace_only => {
                 workspace_only = false;
@@ -3063,6 +3279,7 @@ fn screen_loop(
                     extra_top = 0;
                     workspace_view = view;
                 }
+                if view == Workspace::AgentDiff { spec_tab = false; }
                 if view == Workspace::Git {
                     git_text = workspace::git_status().unwrap_or_else(|err| format!("Git: {err}"));
                 }
