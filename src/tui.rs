@@ -28,8 +28,8 @@ enum ChatEvent {
     Tool(ToolUpdate),
     Permission(PermissionRequest, mpsc::Sender<Option<usize>>),
     Done(Result<bool, String>),
-    Sessions(Result<Vec<SessionInfo>, String>),
-    Switched(Result<(String, SessionHistory), String>, Option<String>),
+    Sessions(Result<(Vec<SessionRow>, usize), String>),
+    Switched(Result<(String, SessionHistory), String>, SessionSwitch),
 }
 
 const SKILL_WARNING: &str = "skill discovery warning: candidate ";
@@ -121,8 +121,8 @@ fn reply_filter_routes_only_known_diagnostics_across_chunks() {
 enum ChatRequest {
     Prompt(String, Vec<serde_json::Value>),
     ListSessions,
-    SwitchSession(Option<String>),
-    Fork(String, String),
+    SwitchSession(Option<String>, SessionSwitch),
+    Fork(Branch),
 }
 
 struct ChatConnection {
@@ -283,25 +283,34 @@ pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
             let (message, attachments) = match request {
                 ChatRequest::Prompt(message, attachments) => (message, attachments),
                 ChatRequest::ListSessions => {
-                    let result = session.list_sessions().map_err(|err| err.to_string());
+                    let result = session.list_sessions().and_then(|entries| {
+                        let branches = entries.iter().filter_map(|entry| {
+                            read_branch(&entry.id).ok().flatten().map(|branch| (entry.id.clone(), branch))
+                        }).collect();
+                        Ok(session_rows(entries, &branches))
+                    }).map_err(|err| err.to_string());
                     if outgoing.send(ChatEvent::Sessions(result)).is_err() {
                         break;
                     }
                     continue;
                 }
-                ChatRequest::Fork(source, quote) => {
-                    let result = crate::fx::fork_session(&source).and_then(|id| {
+                ChatRequest::Fork(branch) => {
+                    let result = (|| -> Result<_, Box<dyn std::error::Error>> {
+                        let data = branch.encode()?;
+                        let id = crate::fx::fork_session(&branch.parent)?;
+                        branch_path(&id).and_then(|path| write_private_state(&path, &data))
+                            .map_err(|err| format!("分岐 {id} の情報を保存できません: {err}"))?;
                         session.switch_session(Some(id.clone()))
                             .map(|history| (id.clone(), history))
                             .map_err(|err| format!("分岐 {id} を開けません: {err}").into())
-                    }).map_err(|err| err.to_string());
-                    if outgoing.send(ChatEvent::Switched(result, Some(quote))).is_err() { break; }
+                    })().map_err(|err| err.to_string());
+                    if outgoing.send(ChatEvent::Switched(result, SessionSwitch::Fork(branch))).is_err() { break; }
                     continue;
                 }
-                ChatRequest::SwitchSession(target) => {
+                ChatRequest::SwitchSession(target, intent) => {
                     let result = session.switch_session(target)
                         .map(|history| (session.id().to_owned(), history)).map_err(|err| err.to_string());
-                    if outgoing.send(ChatEvent::Switched(result, None)).is_err() {
+                    if outgoing.send(ChatEvent::Switched(result, intent)).is_err() {
                         break;
                     }
                     continue;
@@ -547,6 +556,10 @@ fn save_comments(path: &std::path::Path, comments: &[Comment], messages: &[Messa
     }).collect();
     let data = serde_json::to_vec(&entries)?;
     if data.len() as u64 > COMMENT_LIMIT { return Err(io::Error::other("コメントの保存上限を超えています")); }
+    write_private_state(path, &data)
+}
+
+fn write_private_state(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     let mut file = OpenOptions::new();
     #[cfg(unix)]
@@ -559,9 +572,140 @@ fn save_comments(path: &std::path::Path, comments: &[Comment], messages: &[Messa
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let temp = path.with_extension(format!("{}-{stamp}.tmp", std::process::id()));
     let mut file = file.write(true).create_new(true).open(&temp)?;
-    let result = io::Write::write_all(&mut file, &data).and_then(|()| std::fs::rename(&temp, path));
+    let result = io::Write::write_all(&mut file, data).and_then(|()| std::fs::rename(&temp, path));
     if result.is_err() { let _ = std::fs::remove_file(&temp); }
     result
+}
+
+struct Branch {
+    parent: String,
+    user: bool,
+    text: String,
+    range: Range<usize>,
+}
+
+impl Branch {
+    fn quote(&self) -> &str { &self.text[self.range.clone()] }
+
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        let data = serde_json::to_vec(&(&self.parent, self.user, &self.text, self.range.start, self.range.end))?;
+        if data.len() as u64 > COMMENT_LIMIT { return Err(io::Error::other("分岐元の発言が保存上限を超えています")); }
+        Ok(data)
+    }
+
+    fn locate(&self, messages: &[Message]) -> Option<(usize, Range<usize>)> {
+        let same_role = || messages.iter().enumerate().filter(|(_, entry)| (entry.role == Role::User) == self.user);
+        let mut exact = same_role().filter(|(_, entry)| entry.text == self.text);
+        if let Some((index, _)) = exact.next() {
+            return exact.next().is_none().then(|| (index, self.range.clone()));
+        }
+        // 再生時に発言の境界が変わっても、引用が一意なら復元できる。
+        let mut matches = same_role().flat_map(|(index, entry)| {
+            entry.text.match_indices(self.quote()).map(move |(at, text)| (index, at..at + text.len()))
+        });
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    }
+}
+
+fn branch_path(session: &str) -> io::Result<PathBuf> {
+    Ok(comment_path(session)?.with_extension("branch.json"))
+}
+
+fn read_branch(session: &str) -> io::Result<Option<Branch>> {
+    let file = match File::open(branch_path(session)?) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut bytes = Vec::new();
+    file.take(COMMENT_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > COMMENT_LIMIT { return Err(io::Error::other("分岐情報が大きすぎます")); }
+    let (parent, user, text, start, end): (String, bool, String, usize, usize) = serde_json::from_slice(&bytes)?;
+    branch_path(&parent)?;
+    if parent == session || !text.get(start..end).is_some_and(|quote| !quote.trim().is_empty()) {
+        return Err(io::Error::other("分岐元の情報が不正です"));
+    }
+    Ok(Some(Branch { parent, user, text, range: start..end }))
+}
+
+enum SessionSwitch { Ordinary, Fork(Branch), Origin(Branch) }
+
+struct SessionRow {
+    entry: SessionInfo,
+    tree: Option<String>,
+}
+
+fn session_rows(entries: Vec<SessionInfo>, branches: &BTreeMap<String, Branch>) -> (Vec<SessionRow>, usize) {
+    let mut remaining: BTreeMap<_, _> = entries.into_iter().enumerate().map(|(i, entry)| (entry.id.clone(), (i, entry))).collect();
+    let mut children = BTreeMap::<&str, Vec<&str>>::new();
+    for (id, branch) in branches {
+        if remaining.contains_key(id) && remaining.contains_key(&branch.parent) {
+            children.entry(&branch.parent).or_default().push(id);
+        }
+    }
+    for siblings in children.values_mut() { siblings.sort_by_key(|id| remaining[*id].0); }
+    let mut roots: Vec<_> = children.keys().copied().filter(|id| {
+        !branches.get(*id).is_some_and(|branch| remaining.contains_key(&branch.parent))
+    }).collect();
+    roots.sort_by_key(|id| remaining[*id].0);
+    let mut rows = Vec::new();
+    for root in roots {
+        let mut stack = vec![(root, String::new(), true)];
+        while let Some((id, indent, last)) = stack.pop() {
+            let Some((_, entry)) = remaining.remove(id) else { continue; };
+            let tree = if id == root {
+                format!("main  {}", entry.title)
+            } else {
+                let quote = branches[id].quote().split_whitespace().collect::<Vec<_>>().join(" ");
+                let label: String = terminal_text(&quote).chars().take(48).collect();
+                format!("{indent}{}{label}", if last { "└─ " } else { "├─ " })
+            };
+            rows.push(SessionRow { entry, tree: Some(tree) });
+            if let Some(siblings) = children.get(id) {
+                let mut next = indent;
+                if id != root && next.chars().count() < 18 { next.push_str(if last { "   " } else { "│  " }); }
+                stack.extend(siblings.iter().enumerate().rev().map(|(i, child)| (*child, next.clone(), i + 1 == siblings.len())));
+            }
+        }
+    }
+    let grouped = rows.len();
+    let mut others: Vec<_> = remaining.into_values().collect();
+    others.sort_by_key(|(i, _)| *i);
+    rows.extend(others.into_iter().map(|(_, entry)| SessionRow { entry, tree: None }));
+    (rows, grouped)
+}
+
+#[test]
+fn branch_tree_groups_nested_sessions_without_hiding_unrelated_sessions() {
+    let branch = |parent: &str, text: &str| Branch { parent: parent.into(), user: false, text: text.into(), range: 0..text.len() };
+    let entries = ["nested", "other", "latest", "first", "root"].into_iter().map(|id| SessionInfo {
+        id: id.into(), title: id.into(), updated_at: None,
+    }).collect();
+    let branches = BTreeMap::from([
+        ("first".into(), branch("root", "First")),
+        ("latest".into(), branch("root", "Latest")),
+        ("nested".into(), branch("latest", "Nested")),
+    ]);
+    let (rows, grouped) = session_rows(entries, &branches);
+    assert_eq!(grouped, 4);
+    assert_eq!(rows.iter().map(|row| (row.entry.id.as_str(), row.tree.as_deref())).collect::<Vec<_>>(), [
+        ("root", Some("main  root")), ("latest", Some("├─ Latest")), ("nested", Some("│  └─ Nested")),
+        ("first", Some("└─ First")), ("other", None),
+    ]);
+}
+
+#[test]
+fn branch_origin_restores_wrapped_quote_without_guessing_between_matches() {
+    let branch = Branch { parent: "root".into(), user: false, text: "a引用z".into(), range: 1..7 };
+    let entry = |id, text: &str| Message { id, role: Role::Agent, text: text.into(), attachments: Vec::new() };
+    let mut messages = vec![entry(0, "別の引用"), entry(1, "a引用z")];
+    assert_eq!(branch.locate(&messages), Some((1, 1..7)));
+    assert_eq!(quote_positions(&messages[1].text, 3, 1..7), Some(((0, 1), (1, 0))));
+    messages[1].text = "引用".into();
+    assert!(branch.locate(&messages).is_none());
+    messages.remove(0);
+    assert_eq!(branch.locate(&messages), Some((0, 0..6)));
 }
 
 fn restore_comments(path: &std::path::Path, messages: &[Message]) -> io::Result<(Vec<Comment>, usize)> {
@@ -979,6 +1123,16 @@ fn wrap_glyphs_by(text: &str, width: usize, cells: impl Fn(&Range<usize>) -> usi
     }
 
     lines
+}
+
+fn quote_positions(text: &str, width: usize, range: Range<usize>) -> Option<((usize, usize), (usize, usize))> {
+    let lines = wrap_glyphs(text, width);
+    let mut positions = lines.iter().enumerate().flat_map(|(row, line)| {
+        line.iter().enumerate().filter(|(_, glyph)| glyph.start < range.end && range.start < glyph.end)
+            .map(move |(col, _)| (row, col))
+    });
+    let first = positions.next()?;
+    Some((first, positions.last().unwrap_or(first)))
 }
 
 fn wrap_lines(text: &str, width: usize) -> Vec<String> {
@@ -1783,7 +1937,10 @@ fn screen_loop(
     let mut git_result = None;
     let mut editor_error: Option<String> = None;
     let mut current_session = chat.as_ref().map(|chat| chat.initial_session.clone()).unwrap_or_default();
-    let mut sessions = Vec::<SessionInfo>::new();
+    let mut sessions = Vec::<SessionRow>::new();
+    let mut grouped_sessions = 0;
+    let mut confirm_origin = None::<Branch>;
+    let mut origin_range = None::<Range<usize>>;
     let mut session_index: usize = 0;
     let mut session_error = None;
     let mut confirm_switch = false;
@@ -1911,11 +2068,17 @@ fn screen_loop(
                     Ok(ChatEvent::Sessions(result)) => {
                         busy = false;
                         match result {
-                            Ok(entries) => sessions = entries,
+                            Ok((entries, grouped)) => {
+                                grouped_sessions = grouped;
+                                if grouped > 0 {
+                                    session_index = entries.iter().position(|row| row.entry.id == current_session).map_or(0, |i| i + 1);
+                                }
+                                sessions = entries;
+                            }
                             Err(err) => session_error = Some(terminal_text(&err)),
                         }
                     }
-                    Ok(ChatEvent::Switched(result, fork_quote)) => {
+                    Ok(ChatEvent::Switched(result, intent)) => {
                         busy = false;
                         match result {
                             Ok((id, history)) => {
@@ -1971,22 +2134,38 @@ fn screen_loop(
                                 pending_diffs.clear();
                                 draft = None;
                                 input = Composer::default();
-                                if let Some(quote) = fork_quote {
-                                    input.text = format!("{quote}\n\n");
-                                    input.cursor = input.text.len();
-                                }
                                 attachments.clear();
                                 attachment_index = 0;
                                 history_attachment = None;
                                 failed_draft = None;
                                 composing = true;
+                                origin_range = None;
+                                match intent {
+                                    SessionSwitch::Fork(branch) => {
+                                        let quote = branch.quote().lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n");
+                                        input.text = format!("{quote}\n\n");
+                                        input.cursor = input.text.len();
+                                    }
+                                    SessionSwitch::Origin(branch) => {
+                                        composing = false;
+                                        if let Some((index, range)) = branch.locate(&message) {
+                                            selected = index;
+                                            opened = Some(index);
+                                            follow_tail = false;
+                                            origin_range = Some(range);
+                                        } else {
+                                            editor_error = Some("親チャットを開きましたが、分岐元の発言を特定できません".into());
+                                        }
+                                    }
+                                    SessionSwitch::Ordinary => {}
+                                }
                                 cancelled = false;
                                 workspace_only = false;
                                 workspace_view = Workspace::Home;
                             }
                             Err(err) => {
-                                if fork_quote.is_some() { editor_error = Some(terminal_text(&err)); }
-                                else { session_error = Some(terminal_text(&err)); }
+                                if workspace_view == Workspace::Sessions { session_error = Some(terminal_text(&err)); }
+                                else { editor_error = Some(terminal_text(&err)); }
                             }
                         }
                     }
@@ -2273,31 +2452,37 @@ fn screen_loop(
             } else if workspace_view == Workspace::Sessions {
                 let status = if busy {
                     "セッション · 読み込み中".to_owned()
-                } else if confirm_switch {
+                } else if confirm_switch || confirm_origin.is_some() {
                     "入力・コメントを破棄（Enter）".to_owned()
+                } else if let Some(error) = &session_error {
+                    terminal_text(error)
                 } else {
-                    "セッション（↑↓ / Enter / Esc）".to_owned()
+                    "セッション（Enter 開く / u 分岐元）".to_owned()
                 };
                 let block = workspace_panel(status);
                 let inner = block.inner(workspace);
                 let height = usize::from(inner.height);
                 let mut lines = vec![Line::raw("新規会話")];
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs() as i64);
-                lines.extend(sessions.iter().map(|session| {
+                let mut focus_row = 0;
+                for (index, row) in sessions.iter().enumerate() {
+                    if index == grouped_sessions && grouped_sessions != 0 {
+                        lines.push(Line::raw("ほかのセッション"));
+                    }
+                    if index + 1 == session_index { focus_row = lines.len(); }
+                    let session = &row.entry;
                     let active = if session.id == current_session { "● " } else { "  " };
                     let age = now.zip(session.updated_at).map(|(now, updated)| session_age(now, updated));
-                    Line::raw(match age {
-                        Some(age) => format!("{active}{age}  {}", session.title),
-                        None => format!("{active}{}", session.title),
-                    })
-                }));
-                if let Some(error) = &session_error {
-                    lines.extend(panel_lines(error, usize::from(inner.width).max(1)));
+                    lines.push(Line::raw(if let Some(tree) = &row.tree {
+                        format!("{active}{tree}")
+                    } else if let Some(age) = age {
+                        format!("{active}{age}  {}", session.title)
+                    } else {
+                        format!("{active}{}", session.title)
+                    }));
                 }
-                if let Some(line) = lines.get_mut(session_index) {
-                    line.style = focus_style;
-                }
-                let top = session_index.saturating_sub(height.saturating_sub(1));
+                lines[focus_row].style = focus_style;
+                let top = focus_row.saturating_sub(height.saturating_sub(1));
                 let visible: Vec<_> = lines.into_iter().skip(top).take(height).collect();
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
             } else if let Some((log, diagnostics)) = &diagnostics {
@@ -2387,7 +2572,17 @@ fn screen_loop(
             if let Some(index) = opened {
                 let entry = &message[index];
                 
-                let wrapped = wrap_lines(&entry.text, text_width(&entry.role, area.width)); 
+                let width = text_width(&entry.role, area.width);
+                if let Some(range) = origin_range.take() {
+                    if let Some((first, last)) = quote_positions(&entry.text, width, range) {
+                        cursor = BodyCursor { row: first.0, col: first.1 };
+                        selection_anchor = Some(last);
+                        detail_top = Some(first.0);
+                    } else {
+                        cursor = BodyCursor::default();
+                    }
+                }
+                let wrapped = wrap_lines(&entry.text, width);
                 cursor.clamp(&wrapped);
 
                 let bordered = matches!(entry.role, Role::User) && area.width >= 3;
@@ -2578,6 +2773,7 @@ fn screen_loop(
                             scroll(&mut session_index, count);
                             session_index = session_index.min(sessions.len());
                             confirm_switch = false;
+                            confirm_origin = None;
                             continue;
                         }
                         Workspace::Sessions => continue,
@@ -2700,6 +2896,39 @@ fn screen_loop(
             continue;
         }
 
+        let pending_origin = confirm_origin.take();
+        let confirm_jump = pending_origin.is_some() && key.code == KeyCode::Enter;
+        let origin_key = key.code == KeyCode::Char('u') && workspace_view != Workspace::Git;
+        if !busy && !composing && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty()
+            && (origin_key || confirm_jump)
+        {
+            confirm_switch = false;
+            let target = if workspace_view == Workspace::Sessions {
+                session_index.checked_sub(1).and_then(|index| sessions.get(index)).map(|row| row.entry.id.as_str())
+            } else { Some(current_session.as_str()) };
+            if let (Some(chat), Some(target)) = (&chat, target) {
+                let result = if confirm_jump { Ok(pending_origin) } else { read_branch(target) };
+                let error = match result {
+                    Ok(Some(branch)) if !confirm_jump && (!input.text.is_empty() || !attachments.is_empty() || quote_preview.is_some() || comments_unsaved || failed_draft.is_some()) => {
+                        confirm_origin = Some(branch);
+                        (workspace_view != Workspace::Sessions).then(|| "入力・コメントを破棄して分岐元へ（Enter）".into())
+                    }
+                    Ok(Some(branch)) => {
+                        session_error = None;
+                        match chat.requests.send(ChatRequest::SwitchSession(Some(branch.parent.clone()), SessionSwitch::Origin(branch))) {
+                            Ok(()) => { busy = true; None }
+                            Err(_) => Some("fx との接続が切れています".into()),
+                        }
+                    }
+                    Ok(None) => Some("この会話には分岐元がありません".into()),
+                    Err(err) => Some(format!("分岐情報の読み込み: {err}")),
+                };
+                if workspace_view == Workspace::Sessions { session_error = error; }
+                else { editor_error = error; }
+            }
+            continue;
+        }
+
         if workspace_view == Workspace::Sessions {
             if !busy && key.modifiers.is_empty() {
                 match key.code {
@@ -2718,14 +2947,14 @@ fn screen_loop(
                         confirm_switch = false;
                     }
                     KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                        let target = session_index.checked_sub(1).and_then(|index| sessions.get(index));
+                        let target = session_index.checked_sub(1).and_then(|index| sessions.get(index)).map(|row| &row.entry);
                         if target.is_some_and(|session| session.id == current_session) {
                             workspace_view = Workspace::Home;
                         } else if !confirm_switch && (!input.text.is_empty() || !attachments.is_empty() || draft.is_some() || quote_preview.is_some() || comments_unsaved) {
                             confirm_switch = true;
                         } else if let Some(chat) = &chat {
                             let id = target.map(|session| session.id.clone());
-                            if chat.requests.send(ChatRequest::SwitchSession(id)).is_err() {
+                            if chat.requests.send(ChatRequest::SwitchSession(id, SessionSwitch::Ordinary)).is_err() {
                                 session_error = Some("fx との接続が切れています".into());
                                 continue;
                             }
@@ -2871,6 +3100,7 @@ fn screen_loop(
                     workspace_only = compact;
                     workspace_view = Workspace::Sessions;
                     sessions.clear();
+                    grouped_sessions = 0;
                     session_index = 0;
                     session_error = None;
                     confirm_switch = false;
@@ -3139,9 +3369,9 @@ fn screen_loop(
                     }
                     let entry = &message[index];
                     let range = selected_range(&entry.text, text_width(&entry.role, viewport_width), anchor, (cursor.row, cursor.col));
-                    if let Some(text) = range.and_then(|range| entry.text.get(range)).filter(|text| !text.trim().is_empty()) {
-                        let quote = text.lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n");
-                        match chat.requests.send(ChatRequest::Fork(current_session.clone(), quote)) {
+                    if let Some(range) = range.filter(|range| entry.text.get(range.clone()).is_some_and(|text| !text.trim().is_empty())) {
+                        let branch = Branch { parent: current_session.clone(), user: entry.role == Role::User, text: entry.text.clone(), range };
+                        match chat.requests.send(ChatRequest::Fork(branch)) {
                             Ok(()) => busy = true,
                             Err(_) => editor_error = Some("fx との接続が切れています".into()),
                         }
