@@ -1,0 +1,53 @@
+import ael
+import ael.impl
+import ael.ref
+
+ael.Component("terminal_ui") {
+    title = "端末 UI"
+    statement = "キー操作を解釈し、会話、選択範囲、下書きを表示する。"
+    uses = [ael.Use(ref.component("fx_connection")) { purpose = "セッションの読み込みと明示的な送信を依頼する。" }]
+    preserves = [ref.invariant("fork_requires_explicit_send")]
+}
+
+ael.Component("fx_connection") {
+    title = "fx 接続"
+    statement = "fx の子プロセスと通信し、セッションを読み込む。"
+}
+
+ael.Component("cli") {
+    title = "CLI 起動と共通データ"
+    statement = "起動オプションを解釈し、実行する画面または CLI を選ぶ。"
+}
+
+ael.Component("workspace_tools") {
+    title = "ワークスペース操作と表示の補助"
+    statement = "ローカルファイル、エディター、表示、Git 連携を補助する。"
+}
+
+ael.Invariant("fork_requires_explicit_send") {
+    title = "会話の分岐では送信しない"
+    category = "safety"
+    statement = "分岐先を開くと引用は下書きに入り、ユーザーが送信するまで session/prompt は発行しない。"
+    scope = [ref.component("terminal_ui")]
+}
+
+ael.Operation(ref.component("terminal_ui"), "open_fork") {
+    title = "引用から会話を分岐する"
+    statement = "現在の会話を複製し、分岐先の入力欄に選択箇所を引用として入れる。"
+    pre = ["応答中ではなく、空でない引用範囲を選択している。"]
+    post = ["分岐先を開き、引用を下書きとして表示する。"]
+    preserves = [ref.invariant("fork_requires_explicit_send")]
+}
+
+impl.Bind(ref.component("terminal_ui")) { owns = [impl.glob("src/tui.rs")] }
+impl.Bind(ref.component("fx_connection")) { owns = [impl.glob("src/fx.rs")] }
+impl.Bind(ref.component("cli")) { owns = [impl.glob("src/main.rs")] }
+impl.Bind(ref.component("workspace_tools")) {
+    owns = [impl.glob("src/ael.rs"), impl.glob("src/attachment.rs"), impl.glob("src/fcom.rs"), impl.glob("src/markdown.rs"), impl.glob("src/rex_edit.rs"), impl.glob("src/workspace.rs")]
+}
+impl.Bind(ref.component("terminal_ui").operation("open_fork")) {
+    code = [impl.symbol("screen_loop", file = "src/tui.rs")]
+}
+impl.Bind(ref.invariant("fork_requires_explicit_send")) {
+    verified_by = [impl.file("tests/fork_draft_pty.py")]
+}

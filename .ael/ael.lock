@@ -1,0 +1,19 @@
+{
+  "entities": {
+    "invariant.fork_requires_explicit_send": {
+      "verifier_files": {
+        "tests/fork_draft_pty.py": {
+          "content_hash": "5b2c3bfb5061d1a150a1da8f776fd12cfd17fe921524e78656960488c77c4c1c"
+        }
+      }
+    },
+    "operation.terminal_ui::open_fork": {
+      "signatures": {
+        "crate::tui::screen_loop": {
+          "file": "src/tui.rs",
+          "signature_hash": "ac74039054e57668538636ed2fdc53509f75e81a81f67ae56d945526b21ec378"
+        }
+      }
+    }
+  }
+}
