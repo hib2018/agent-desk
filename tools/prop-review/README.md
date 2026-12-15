@@ -33,7 +33,7 @@ This installs both skills into the repository's `.pi/skills/` and `.agents/skill
 
 ## Commands
 
-Run inside a Git repository. Displayed paths are abbreviated within the repository: the common `prop-review-tmp/` prefix is omitted, so a proposal appears as `review.xxx/proposal.txt`. The actual file remains under `prop-review-tmp/`; include that prefix when passing a path back to the CLI. `prev` is a shorter name accepting the same commands and arguments as `prop-review` (for example, `prev flow`). `generate`, `issue`, `revise`, `clarify`, `ingest`, and `flow` use its `prop-review-tmp/` directory. `flow` executes approved items from validated review histories.
+Run inside a Git repository. Displayed paths are abbreviated within the repository: the common `prop-review-tmp/` prefix is omitted, so a proposal appears as `review.xxx/proposal.txt`. The actual file remains under `prop-review-tmp/`; include that prefix when passing a path back to the CLI. `prev` is a shorter name accepting the same commands and arguments as `prop-review` (for example, `prev clarify`). `generate`, `issue`, `revise`, `clarify`, and `ingest` use its `prop-review-tmp/` directory. Saving a review does not start implementation.
 
 ### `prop-review init` / `prev init`
 
@@ -112,22 +112,6 @@ prop-review clarify
 
 Select a root request or issue title and validate its full review history. If active unresolved comments remain, reconstruct the whole proposal using the same history and approved constraints as `revise`: items may be merged, split, removed, added, or reordered, including pending items and necessary additional questions. Even with 10 or more unresolved items, the engine runs and its output must contain 1–10 valid, unique items. The new proposal links to the latest review via `parent.txt` and `revision.txt` (`restructure\n`), superseding all earlier unresolved items without revoking historical approvals. All new items are unapproved, including unchanged wording. Without active comments, carry pending items forward and look only for additional questions; save this proposal with `followup.txt` and `parent.txt`. If everything is resolved and no additional questions are needed, save nothing. `clarify` starts review after saving, never implementation; `revise` still does not start review automatically. Legacy roots without both `request.txt` and a valid `issue.json`, missing or invalid results, and ambiguous histories fail. A valid root `issue.json` takes precedence over `request.txt`: its title restores the request and its snapshot supplies the original issue context, even if `request.txt` is missing. An invalid `issue.json` fails without falling back to `request.txt`. Generation failures save nothing.
 
-### `prop-review flow`
-
-```sh
-prop-review flow
-```
-
-Read and validate all completed review histories in the current Git repository's `prop-review-tmp/` (unreviewed drafts are not executed), then pass the approved items together to the selected Pi/fx engine for execution with tools. `flow` no longer generates diagrams: it can read and change repository files to carry out approved work. Pending items and comments are context, not permission to implement them.
-
-Historical approvals remain valid for their original items. They do not transfer to new or rewritten items, even when the wording is unchanged. Conflicting approvals or missing approvals for required dependencies halt the dependent work; the engine must not guess, silently choose a conflicting direction, or implement unapproved prerequisites. Invalid or ambiguous review histories stop execution. With zero approved items, `flow` starts no engine and makes no changes.
-
-The CLI passes only explicit approvals, not pending items, comments, or original requests. Semantic conflict/dependency checks and adherence to scope are engine instructions, not a sandbox guarantee. Pi enables read/search/edit/write/bash tools, retains configured extensions (including permission hooks), and disables discovered skills, prompt templates, and context files; fx uses its normal local permissions and configuration. Configured extensions and hooks can have side effects. The execution timeout is 30 minutes. `prop-review flow --help` shows a short usage summary.
-
-Engine failures and permission restrictions are surfaced rather than reported as success. Tool use remains subject to the selected engine's permissions; an approval does not bypass them. Execution may change files before a failure, so inspect the working tree before retrying; do not assume rollback. Proposals, review results, and historical approvals are retained, not rewritten to authorize new work.
-
-Flow-only overrides remain available: `PROP_REVIEW_FLOW_MODEL` (Pi: `provider/model-id`; fx: a supported model ID) and `PROP_REVIEW_FLOW_THINKING` (Pi: `off`, `low`, `medium`, `high`; fx: supported `--effort` values). Defaults are the engine's model, Pi thinking `off`, and fx's normal effort. These settings select the execution model and reasoning effort, not diagram generation or tool permissions; other commands' settings are unchanged.
-
 ### `prop-review delete`
 
 ```sh
@@ -168,7 +152,7 @@ Result fields accept only an empty value (pending), `Approved`, or `Comment: "..
 
 ## Engines and failures
 
-Proposal-generation commands ask engines to read the repository and propose changes, not implement them. `flow` instead executes approved work with tools as described above. The following response validation and limits describe proposal generation. Responses are validated as JSON arrays of 1–10 single-line proposals; additional-question checks also allow an empty array, but comment-driven reconstruction requires 1–10 items. Language is not programmatically validated. An activity-specific spinner is shown on stderr, with a 100-second timeout. Engine process stdout is capped at 16 MiB, stderr at 64 KiB, and `npm root -g` stdout at 8 KiB. Exceeding a stream limit stops the process during collection and returns an explicit error. Invalid responses, failures, and cancelled input never overwrite earlier files.
+Proposal-generation commands ask engines to read the repository and propose changes, not implement them. The following response validation and limits describe proposal generation. Responses are validated as JSON arrays of 1–10 single-line proposals; additional-question checks also allow an empty array, but comment-driven reconstruction requires 1–10 items. Language is not programmatically validated. An activity-specific spinner is shown on stderr, with a 100-second timeout. Engine process stdout is capped at 16 MiB, stderr at 64 KiB, and `npm root -g` stdout at 8 KiB. Exceeding a stream limit stops the process during collection and returns an explicit error. Invalid responses, failures, and cancelled input never overwrite earlier files.
 
 Pi generation uses a read-only SDK session with extensions, skills, and prompt templates disabled. fx generation uses `fx ask --no-save --json`; only `final_output` is used, not accumulated output. Instructions alone cannot enforce fx tool permissions. Local fx settings, hooks, and plugins may have side effects.
 

@@ -1002,3 +1002,11 @@ func TestNoImplicitApproval(t *testing.T) {
 		t.Fatalf("invalid keys should not scroll menu: %q", menu.String())
 	}
 }
+
+func TestRemovedFlowDoesNotRun(t *testing.T) {
+	for _, args := range [][]string{{"flow"}, {"flow", "--help"}} {
+		if err := run(args); err == nil || !strings.Contains(err.Error(), "flow command was removed") {
+			t.Fatalf("run(%v): %v", args, err)
+		}
+	}
+}

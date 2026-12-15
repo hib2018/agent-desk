@@ -57,14 +57,7 @@ func TestFxQuotaReasonEscaped(t *testing.T) {
 	}
 }
 
-func TestFxQuotaFlowAndPiIsolation(t *testing.T) {
-	for _, exit := range []int{0, 1} {
-		quotaIntegrationFX(t, exit)
-		got, err := flowEngineResponse(t.TempDir(), "prompt", "fx", io.Discard)
-		if got != nil || err == nil || err.Error() != quotaIntegrationError {
-			t.Fatalf("flow exit %d: %q, %v", exit, got, err)
-		}
-	}
+func TestFxQuotaPiIsolation(t *testing.T) {
 	bin := t.TempDir()
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	limitScript(t, bin, "npm", "printf '/fake/modules\\n'")

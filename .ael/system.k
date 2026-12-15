@@ -35,7 +35,7 @@ impl.Bind(ref.component("commit_with_fx")) {
 
 ael.Component("prop_review_cli") {
     title = "提案レビュー CLI"
-    statement = "提案の生成、レビュー履歴の検証、承認済み作業の実行を扱う。"
+    statement = "提案の生成、提案のレビュー、レビュー履歴の検証を扱う。"
 }
 
 impl.Bind(ref.component("prop_review_cli")) { owns = [impl.glob("tools/prop-review/**")] }

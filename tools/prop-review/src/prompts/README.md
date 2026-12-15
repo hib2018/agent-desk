@@ -1,6 +1,6 @@
 # LLMプロンプト
 
-各 `.txt` は `src/prompts.go` の `go:embed` によりバイナリへ組み込みます。変更後はCLIの再ビルドが必要です。スキルの指示は含みません。
+各 `.txt` は `src/engine.go` の `go:embed` によりバイナリへ組み込みます。変更後はCLIの再ビルドが必要です。スキルの指示は含みません。
 
 | ファイル | 用途 | `fmt.Sprintf` の引数（順序固定） |
 | --- | --- | --- |
@@ -8,7 +8,6 @@
 | `issue.txt` | GitHub issueから提案生成 | `%s`: issueのJSON |
 | `revise.txt` | `revise` とコメント付き `clarify` の提案全体の再構成 | `%s`: 元の依頼・承認済み決定・全レビュー履歴・現在の未解決項目の共通JSON |
 | `clarify.txt` | 新しい確認事項の抽出 | `%s`: 履歴JSON、`%d`: 追加可能件数 |
-| `flow.txt` | CLI/TUIの主要操作と重要な分岐を生成 | `%s`: README・選択ソースのJSON |
 
 ## 編集時の注意
 
