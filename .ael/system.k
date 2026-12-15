@@ -24,6 +24,22 @@ ael.Component("workspace_tools") {
     statement = "ローカルファイル、エディター、表示、Git 連携を補助する。"
 }
 
+ael.Component("commit_with_fx") {
+    title = "コミット計画 CLI"
+    statement = "fx でコミット計画を作り、承認された計画を Git に適用する。"
+}
+
+impl.Bind(ref.component("commit_with_fx")) {
+    code = [impl.file("tools/commit-with-fx/fcom"), impl.file("tools/commit-with-fx/fcom-config")]
+}
+
+ael.Component("prop_review_cli") {
+    title = "提案レビュー CLI"
+    statement = "提案の生成、レビュー履歴の検証、承認済み作業の実行を扱う。"
+}
+
+impl.Bind(ref.component("prop_review_cli")) { owns = [impl.glob("tools/prop-review/**")] }
+
 ael.Invariant("fork_requires_explicit_send") {
     title = "会話の分岐では送信しない"
     category = "safety"

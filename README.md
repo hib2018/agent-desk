@@ -1,5 +1,23 @@
 # agent-desk
 
+このリポジトリには、TUI と2つの補助 CLI が含まれます。各 CLI は従来どおり単独でも使えます。
+
+| ツール | 場所 | テスト |
+|---|---|---|
+| agent-desk（Rust） | リポジトリルート | `cargo test` |
+| commit-with-fx（Python） | [`tools/commit-with-fx/`](tools/commit-with-fx/docs/README.ja.md) | `(cd tools/commit-with-fx && python3 -m unittest discover -s tests -v)` |
+| prop-review（Go） | [`tools/prop-review/`](tools/prop-review/README.ja.md) | `(cd tools/prop-review && go test ./...)` |
+
+同梱版を使うには、リポジトリルートで以下を実行します。既存のインストールは上書きせず、このシェルで同梱版を優先します。
+
+```sh
+mkdir -p target/tools
+(cd tools/prop-review && go build -o ../../target/tools/prop-review ./src)
+export PATH="$PWD/tools/commit-with-fx:$PWD/target/tools:$PATH"
+```
+
+取り込み元: [`commit-with-fx` `1831241`](https://github.com/hib2018/commit-with-fx/tree/1831241b0ede2842668e6e7e12e0f4167d8dbe0d)、[`prop-review` `da9fb82`](https://github.com/hib2018/prop-review/tree/da9fb82c62bdf7cffed8d43b310d192d3df4fe68)。元のコミット履歴は各リポジトリに残しています。
+
 `cargo run -- --tui` で会話を開きます。`Esc` で入力を抜けてから、ホーム（`w`）、コメント（`p`）、アクティビティ（`a`）、セッション（`s`）を開けます。ホームには Codex 契約の5時間枠・週間枠の残りを表示します。`fx usage --json` で取得し、ホームの表示中は15分ごとに更新します。取得できない枠は `—` です。
 
 端末が100列未満なら、チャットだけを全幅で表示します。`Esc` → `w` で右ペインのホームを全幅で開き、もう一度 `w` または `Esc` でチャットに戻ります。`n` などの右ペイン用ショートカットでも、対象画面を直接開けます。幅を変えても、チャットで読んでいた本文の位置を保ちます。最新の発言を追従している場合は、そのまま末尾を表示します。
