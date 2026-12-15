@@ -27,52 +27,70 @@ end, {})
 vim.cmd([[cnoreabbrev <expr> wq getcmdtype() ==# ':' && getcmdline() ==# 'wq' ? 'AgentDeskApply' : 'wq']])
 "#;
 
-pub struct Job {
-    pub result: mpsc::Receiver<io::Result<Option<String>>>,
+pub struct Job<T = Option<String>> {
+    pub result: mpsc::Receiver<io::Result<T>>,
     stop: Option<mpsc::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
+impl<T: Send + 'static> Job<T> {
+    pub(crate) fn spawn(
+        task: impl FnOnce(mpsc::Receiver<()>) -> io::Result<T> + Send + 'static,
+    ) -> Self {
+        let (stop, cancelled) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = finished.send(task(cancelled));
+        });
+        Self {
+            result,
+            stop: Some(stop),
+            worker: Some(worker),
+        }
+    }
+}
+
+pub(crate) fn anchor() -> Option<String> {
+    if !std::env::var("TERM_PROGRAM").is_ok_and(|name| name.eq_ignore_ascii_case("rex")) {
+        return None;
+    }
+    std::env::var("REX_BLOCK")
+        .ok()
+        .filter(|id| id.starts_with("block:"))
+}
+
+pub(crate) fn program_path(program: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(program))
+            .find(|path| path.is_absolute() && path.is_file())
+    })
+}
+
 impl Job {
     pub fn start(text: &str, cursor: usize) -> io::Result<Option<Self>> {
-        if !std::env::var("TERM_PROGRAM").is_ok_and(|name| name.eq_ignore_ascii_case("rex"))
-            || std::env::var_os("AGENT_DESK_DRAFT_EDITOR").is_some_and(|value| value == "internal")
-        {
+        if std::env::var_os("AGENT_DESK_DRAFT_EDITOR").is_some_and(|value| value == "internal") {
             return Ok(None);
         }
-        let Ok(anchor) = std::env::var("REX_BLOCK") else {
+        let Some(anchor) = anchor() else {
             return Ok(None);
         };
-        if !anchor.starts_with("block:") {
+        let Some(nvim) = program_path("nvim") else {
             return Ok(None);
-        }
-        let nvim = std::env::var_os("PATH").and_then(|path| {
-            std::env::split_paths(&path)
-                .map(|dir| dir.join("nvim"))
-                .find(|path| path.is_absolute() && path.is_file())
-        });
-        let Some(nvim) = nvim else { return Ok(None) };
-        let dir = Scratch::new()?;
+        };
+        let dir = Scratch::new("draft")?;
         fs::write(dir.0.join("draft.txt"), text)?;
         fs::write(dir.0.join("setup.lua"), NVIM_SETUP)?;
         let text_before = &text[..cursor];
         let line = text_before.bytes().filter(|&byte| byte == b'\n').count() + 1;
         let col = text_before.rsplit('\n').next().unwrap_or_default().len() + 1;
-        let (stop, cancelled) = mpsc::channel();
-        let (finished, result) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            let outcome = edit(&anchor, &nvim, &dir.0, line, col, cancelled);
-            let _ = finished.send(outcome);
-        });
-        Ok(Some(Self {
-            result,
-            stop: Some(stop),
-            worker: Some(worker),
-        }))
+        Ok(Some(Self::spawn(move |cancelled| {
+            edit(&anchor, &nvim, &dir.0, line, col, cancelled)
+        })))
     }
 }
 
-impl Drop for Job {
+impl<T> Drop for Job<T> {
     fn drop(&mut self) {
         self.stop.take();
         if let Some(worker) = self.worker.take() {
@@ -81,16 +99,18 @@ impl Drop for Job {
     }
 }
 
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
-    fn new() -> io::Result<Self> {
+    pub(crate) fn new(purpose: &str) -> io::Result<Self> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("agent-desk-draft-{}-{stamp}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "agent-desk-{purpose}-{}-{stamp}",
+            std::process::id()
+        ));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -128,26 +148,29 @@ fn field<'a>(value: &'a Value, key: &str) -> io::Result<&'a str> {
         .ok_or_else(|| io::Error::other(format!("Rex の応答に {key} がありません")))
 }
 
-fn edit(
+pub(crate) fn float(
     anchor: &str,
-    nvim: &Path,
-    dir: &Path,
-    line: usize,
-    col: usize,
+    title: &str,
+    cwd: &Path,
+    command: &Command,
     cancelled: mpsc::Receiver<()>,
-) -> io::Result<Option<String>> {
+) -> io::Result<bool> {
     let parent = rex(&["block", "inspect", anchor, "--json"])?;
     let session = field(&parent, "session_id")?;
     let window = field(&parent["block"], "window_id")?;
+    let args: Vec<_> = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|arg| {
+            arg.to_str()
+                .ok_or_else(|| io::Error::other("Rex に渡す引数が UTF-8 ではありません"))
+        })
+        .collect::<io::Result<_>>()?;
     let request = json!({
         "window_id": window, "bounds": [0.1, 0.1, 0.8, 0.8], "focus": true,
         "layout": { "block": {
-            "flavor": "com.superlogical.terminal.shell", "label": "agent-desk draft",
+            "flavor": "com.superlogical.terminal.shell", "label": title,
             "options": { "shell": "none", "exit": { "on_completion": true, "quick_exit_threshold_ms": 0 },
-                "command": [nvim.to_str().ok_or_else(|| io::Error::other("nvim のパスが無効です"))?, "--clean", "-n", "-i", "NONE",
-                    "-S", dir.join("setup.lua").to_str().ok_or_else(|| io::Error::other("一時ファイルのパスが無効です"))?,
-                    "-c", &format!("call cursor({line},{col})"), "--",
-                    dir.join("draft.txt").to_str().ok_or_else(|| io::Error::other("下書きのパスが無効です"))?]
+                "command": args, "cwd": cwd.to_str().ok_or_else(|| io::Error::other("作業ディレクトリが UTF-8 ではありません"))?
             }
         } }
     });
@@ -159,42 +182,68 @@ fn edit(
         "session.new_layer",
         &request.to_string(),
     ])?;
-    let editor = created["block_ids"][0]
+    let block_id = created["block_ids"][0]
         .as_str()
-        .ok_or_else(|| io::Error::other("Rex の応答に編集ペイン ID がありません"))?;
+        .ok_or_else(|| io::Error::other("Rex の応答にペイン ID がありません"))?;
     let outcome = (|| {
         loop {
             if !matches!(
                 cancelled.recv_timeout(Duration::from_millis(250)),
                 Err(mpsc::RecvTimeoutError::Timeout)
             ) {
-                return Ok(None);
+                return Ok(false);
             }
             let reply = rex(&["block", "ls", "-s", session, "--json"])?;
             let blocks = reply["blocks"]
                 .as_array()
                 .ok_or_else(|| io::Error::other("Rex のペイン一覧がありません"))?;
             if !blocks.iter().any(|block| {
-                block["block_id"].as_str() == Some(editor) && block["window_id"].is_string()
+                block["block_id"].as_str() == Some(block_id) && block["window_id"].is_string()
             }) {
-                // :wq だけが結果ファイルを公開し、通常の終了やペインを閉じた場合は元の下書きを保持する。
-                return match fs::read_to_string(dir.join("result")) {
-                    Ok(text) => Ok(Some(text)),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-                    Err(err) => Err(err),
-                };
+                return Ok(true);
             }
         }
     })();
-    if outcome.is_err() || cancelled.try_recv() == Err(mpsc::TryRecvError::Disconnected) {
+    if !matches!(outcome, Ok(true)) {
         let _ = rex(&[
             "api",
             "call",
             "-s",
             session,
             "block.close",
-            &json!({ "block_id": editor }).to_string(),
+            &json!({ "block_id": block_id }).to_string(),
         ]);
     }
     outcome
+}
+
+fn edit(
+    anchor: &str,
+    nvim: &Path,
+    dir: &Path,
+    line: usize,
+    col: usize,
+    cancelled: mpsc::Receiver<()>,
+) -> io::Result<Option<String>> {
+    let mut command = Command::new(nvim);
+    command
+        .args(["--clean", "-n", "-i", "NONE", "-S"])
+        .arg(dir.join("setup.lua"))
+        .args(["-c", &format!("call cursor({line},{col})"), "--"])
+        .arg(dir.join("draft.txt"));
+    if !float(
+        anchor,
+        "agent-desk draft",
+        &std::env::current_dir()?,
+        &command,
+        cancelled,
+    )? {
+        return Ok(None);
+    }
+    // :wq で公開された結果だけを下書きへ反映する。
+    match fs::read_to_string(dir.join("result")) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
