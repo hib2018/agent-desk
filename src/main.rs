@@ -3,6 +3,7 @@ mod attachment;
 mod fcom;
 mod fx;
 mod markdown;
+mod prop_review;
 mod rex_edit;
 mod tui;
 mod workspace;

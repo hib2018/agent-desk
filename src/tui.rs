@@ -1,3 +1,5 @@
+mod review;
+
 use crate::attachment::{Attachment, MAX_ATTACHMENTS, MAX_IMAGE_BYTES};
 use crate::workspace::{self, NOTE_PATH, skill_name_char};
 use crate::fx::{FxSession, SessionHistory, PermissionRequest, PromptCancel, PromptEvent, PromptRejected, SessionInfo, ToolUpdate, terminal_text};
@@ -502,10 +504,14 @@ fn comment_path(session: &str) -> io::Result<PathBuf> {
     if session.is_empty() || !session.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) {
         return Err(io::Error::other("コメント用のセッション ID が不正です"));
     }
+    Ok(state_dir()?.join(format!("{session}.json")))
+}
+
+fn state_dir() -> io::Result<PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|path| path.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
         .ok_or_else(|| io::Error::other("状態ディレクトリを決定できません"))?;
-    Ok(state.join("agent-desk").join(format!("{session}.json")))
+    Ok(state.join("agent-desk"))
 }
 
 fn save_comments(path: &std::path::Path, comments: &[Comment], messages: &[Message]) -> io::Result<()> {
@@ -1949,6 +1955,7 @@ enum Workspace {
     Note,
     Git,
     Spec,
+    Review,
 }
 
 enum SpecUpdate {
@@ -2169,9 +2176,11 @@ fn screen_loop(
     let mut quota_job = None::<mpsc::Receiver<crate::fx::PlanQuota>>;
     let mut quota_next = Instant::now();
     let mut spec = SpecView::default();
+    let mut proposal_review = review::ReviewPane::default();
 
     loop {
         spec.poll();
+        proposal_review.poll();
         if let Some(result) = quota_job.as_ref().map(mpsc::Receiver::try_recv) {
             match result {
                 Ok(value) => { quota = value; quota_job = None; }
@@ -2538,11 +2547,13 @@ fn screen_loop(
                 }
                 append_section(&mut lines, width, "共通", "スクロール（PgUp/PgDn）\n終了（Ctrl+C ×2）");
                 append_section(&mut lines, width, "作業ツール", "Note（n） / Git（t）\n仕様差分（d） / コードを開く（g）");
-                append_section(&mut lines, width, "予定", "prop-review");
+                append_section(&mut lines, width, "レビュー", "提案レビュー（r）");
                 let height = usize::from(inner.height);
                 home_top = home_top.min(lines.len().saturating_sub(height));
                 let visible: Vec<_> = lines.into_iter().skip(home_top).take(height).collect();
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
+            } else if workspace_view == Workspace::Review {
+                proposal_review.render(frame, workspace, focus_style);
             } else if workspace_view == Workspace::Spec {
                 spec.render(frame, workspace, focus_style);
             } else if matches!(workspace_view, Workspace::Note | Workspace::Git) {
@@ -2853,7 +2864,8 @@ fn screen_loop(
         let timeout = if busy || commit_job.is_some() {
             Some(Duration::from_millis(30))
         } else if rex_editor.is_some() || (quota_visible && quota_job.is_some())
-            || (workspace_view == Workspace::Spec && spec.job.is_some()) {
+            || (workspace_view == Workspace::Spec && spec.job.is_some())
+            || (workspace_view == Workspace::Review && proposal_review.waiting()) {
             Some(Duration::from_millis(100))
         } else if matches!(workspace_view, Workspace::Activity | Workspace::Note) {
             Some(Duration::from_millis(250))
@@ -2876,6 +2888,10 @@ fn screen_loop(
         };
         let key = match next {
             Some(Event::Key(key)) => key,
+            Some(Event::Paste(text)) if workspace_view == Workspace::Review => {
+                proposal_review.paste(&text);
+                continue;
+            }
             Some(Event::Paste(text)) if editing_draft => {
                 if let Some(editor) = &mut draft_editor && matches!(editor.mode, EditMode::Insert) {
                     editor.buffer.paste(&text);
@@ -2960,6 +2976,10 @@ fn screen_loop(
                         Workspace::Sessions => continue,
                         Workspace::Skills if skill_diagnostics.is_none() => {
                             scroll(&mut skill_selected, count);
+                            continue;
+                        }
+                        Workspace::Review => {
+                            proposal_review.move_selection(mouse.kind == MouseEventKind::ScrollDown, count);
                             continue;
                         }
                         Workspace::Spec => {
@@ -3196,6 +3216,14 @@ fn screen_loop(
             continue;
         }
 
+        if workspace_view == Workspace::Review {
+            if proposal_review.key(key, right_area.width) {
+                workspace_view = Workspace::Home;
+                workspace_only = false;
+            }
+            continue;
+        }
+
         let shortcut = !composing && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         if workspace_view == Workspace::Spec && !right_area.is_empty() && !composing
             && draft.is_none() && send_preview.is_none() && key.modifiers.is_empty()
@@ -3281,6 +3309,12 @@ fn screen_loop(
             KeyCode::Char('u') if shortcut && !right_area.is_empty() && !busy && workspace_view == Workspace::Git => {
                 push_pending = true;
                 extra_top = 0;
+                continue;
+            }
+            KeyCode::Char('r') if shortcut => {
+                proposal_review.reload();
+                workspace_view = Workspace::Review;
+                workspace_only = compact;
                 continue;
             }
             KeyCode::Char('n') | KeyCode::Char('t') | KeyCode::Char('d') if shortcut => {

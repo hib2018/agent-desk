@@ -1,0 +1,297 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const LIMIT: u64 = 1024 * 1024;
+const BASE: &str = "prop-review-tmp";
+const PROPOSAL: &str = "proposal.txt";
+const RESULT: &str = "proposal.review.txt";
+
+#[derive(Default)]
+pub enum Answer {
+    #[default]
+    Pending,
+    Approved,
+    Comment(String),
+}
+
+pub struct Item {
+    pub topic: String,
+    pub answer: Answer,
+}
+
+pub struct Review {
+    pub name: String,
+    pub items: Vec<Item>,
+    pub links: BTreeMap<usize, String>,
+    pub saved: bool,
+    source: String,
+}
+
+fn directory(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "レビュー用ディレクトリにリンクや通常ファイルは使えません",
+        ))
+    }
+}
+
+fn read_text(path: &Path) -> io::Result<String> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("レビューには通常ファイルが必要です"));
+    }
+    let mut text = String::new();
+    File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT {
+        return Err(io::Error::other("レビュー用ファイルが大きすぎます"));
+    }
+    Ok(text)
+}
+
+pub fn list(root: &Path) -> io::Result<Vec<String>> {
+    let base = root.join(BASE);
+    match directory(&base) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        result => result?,
+    }
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(&base)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if review_suffix(&name).is_none() {
+            continue;
+        }
+        let path = entry.path();
+        match fs::symlink_metadata(path.join(RESULT)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => continue,
+        }
+        if let Ok(meta) = fs::symlink_metadata(path.join(PROPOSAL))
+            && meta.is_file()
+        {
+            candidates.push((meta.modified().unwrap_or(UNIX_EPOCH), name));
+        }
+    }
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(candidates.into_iter().map(|(_, name)| name).collect())
+}
+
+fn review_suffix(name: &str) -> Option<&str> {
+    let suffix = name.strip_prefix("review.")?;
+    (!suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
+    .then_some(suffix)
+}
+
+fn review_dir(root: &Path, name: &str) -> io::Result<PathBuf> {
+    review_suffix(name).ok_or_else(|| io::Error::other("提案名が不正です"))?;
+    let base = root.join(BASE);
+    directory(&base)?;
+    let path = base.join(name);
+    directory(&path)?;
+    Ok(path)
+}
+
+fn parse(source: &str) -> io::Result<Vec<Item>> {
+    let mut lines = source.lines();
+    let mut topics = BTreeSet::new();
+    let mut items = Vec::new();
+    while let Some(topic) = lines.find(|line| !line.trim().is_empty()).map(str::trim) {
+        if topic.contains(|c: char| c == '\u{fffd}' || c.is_control())
+            || !topics.insert(topic)
+            || lines.next().map(str::trim) != Some("Approval/Comment:")
+        {
+            return Err(io::Error::other(
+                "提案の形式が不正です（見出しの重複、制御文字、または空でない承認欄）",
+            ));
+        }
+        items.push(Item {
+            topic: topic.into(),
+            answer: Answer::Pending,
+        });
+    }
+    if items.is_empty() {
+        return Err(io::Error::other("提案項目がありません"));
+    }
+    Ok(items)
+}
+
+impl Review {
+    pub fn open(root: &Path, name: &str) -> io::Result<Self> {
+        let path = review_dir(root, name)?;
+        let source = read_text(&path.join(PROPOSAL))?;
+        let items = parse(&source)?;
+        Ok(Self {
+            name: name.into(),
+            items,
+            links: BTreeMap::new(),
+            saved: false,
+            source,
+        })
+    }
+
+    fn check_source(&self, path: &Path) -> io::Result<()> {
+        if read_text(&path.join(PROPOSAL))? != self.source {
+            return Err(io::Error::other(
+                "開いた後に提案が変わりました。開き直してください",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn save(&mut self, root: &Path) -> io::Result<()> {
+        let path = review_dir(root, &self.name)?;
+        let relative = Path::new(BASE).join(&self.name).join(RESULT);
+        if !Command::new("git")
+            .current_dir(root)
+            .args(["check-ignore", "-q", "--"])
+            .arg(relative)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success()
+        {
+            return Err(io::Error::other(
+                "レビュー結果が Git の除外対象ではありません。prop-review init または Git の設定を確認してください",
+            ));
+        }
+        self.check_source(&path)?;
+        let mut text = String::new();
+        for item in &self.items {
+            text.push_str(&item.topic);
+            text.push_str("\nApproval/Comment:");
+            match &item.answer {
+                Answer::Pending => {}
+                Answer::Approved => text.push_str("Approved"),
+                Answer::Comment(comment) => {
+                    if comment.is_empty() || comment.len() as u64 > LIMIT {
+                        return Err(io::Error::other("コメントが空か上限を超えています"));
+                    }
+                    text.push_str("Comment: ");
+                    // JSON の引用文字列はここで使う範囲では Go の strconv.Unquote でも読める。
+                    text.push_str(&serde_json::to_string(comment)?);
+                }
+            }
+            text.push_str("\n\n");
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp = path.join(format!(".agent-desk-{}-{stamp}.tmp", std::process::id()));
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.write(true).create_new(true).open(&temp)?;
+        let result = file
+            .write_all(text.as_bytes())
+            .and_then(|()| self.check_source(&path))
+            .and_then(|()| fs::hard_link(&temp, path.join(RESULT)));
+        let _ = fs::remove_file(&temp);
+        result?;
+        self.saved = true;
+        Ok(())
+    }
+
+    pub fn load_links(&mut self, root: &Path, state: &Path) -> io::Result<()> {
+        let text = match read_text(state) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let (repo, source, links): (PathBuf, String, BTreeMap<usize, String>) =
+            serde_json::from_str(&text)?;
+        if repo == root && source == self.source {
+            self.links = links
+                .into_iter()
+                .filter(|(index, _)| *index < self.items.len())
+                .collect();
+        }
+        Ok(())
+    }
+
+    pub fn encode_links(&self, root: &Path) -> io::Result<Vec<u8>> {
+        self.check_source(&review_dir(root, &self.name)?)?;
+        let data = serde_json::to_vec(&(root, &self.source, &self.links))?;
+        if data.len() as u64 > LIMIT {
+            return Err(io::Error::other("関連仕様の保存上限を超えています"));
+        }
+        Ok(data)
+    }
+}
+
+#[test]
+fn rejects_duplicates_and_never_carries_answers_into_a_new_proposal() {
+    let row = "設計を確認する\r\nApproval/Comment:\r\n";
+    assert_eq!(parse(row).unwrap()[0].topic, "設計を確認する");
+    assert!(parse(&row.repeat(2)).is_err());
+    assert!(parse("設計を確認する\nApproval/Comment:Approved\n").is_err());
+    assert!(review_suffix("review.../outside").is_none());
+}
+
+#[test]
+fn saves_compatible_results_without_replacing_an_existing_or_stale_review() {
+    let root = std::env::temp_dir().join(format!("agent-desk-prop-test-{}", std::process::id()));
+    let folder = root.join(BASE).join("review.123");
+    fs::create_dir_all(&folder).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    assert!(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let source = "仕様を守る\nApproval/Comment:\n\nテストを確認する\nApproval/Comment:\n";
+    let proposal = folder.join(PROPOSAL);
+    fs::write(&proposal, source).unwrap();
+    let mut review = Review::open(&root, "review.123").unwrap();
+    review.items[0].answer = Answer::Approved;
+    review.items[1].answer = Answer::Comment("確認 \"引用\"".into());
+    assert!(review.save(&root).is_err());
+    fs::write(root.join(".git/info/exclude"), "/prop-review-tmp/\n").unwrap();
+    fs::write(&proposal, format!("追加\nApproval/Comment:\n\n{source}")).unwrap();
+    assert!(
+        review
+            .save(&root)
+            .unwrap_err()
+            .to_string()
+            .contains("提案が変わりました")
+    );
+    fs::write(&proposal, source).unwrap();
+    review.save(&root).unwrap();
+    let output = folder.join(RESULT);
+    let expected = "仕様を守る\nApproval/Comment:Approved\n\nテストを確認する\nApproval/Comment:Comment: \"確認 \\\"引用\\\"\"\n\n";
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+    assert_eq!(
+        review.save(&root).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+    assert!(list(&root).unwrap().is_empty());
+}
