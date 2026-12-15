@@ -282,11 +282,12 @@ pub struct FxSession {
     reader: BufReader<ChildStdout>,
     session_id: String,
     capabilities: Value,
+    session_instructions: Option<String>,
     next_request_id: u64,
 }
 
 impl FxSession {
-    pub fn connect(log: Option<std::fs::File>) -> Result<Self, Box<dyn Error>> {
+    pub fn connect(log: Option<std::fs::File>, session_instructions: Option<String>) -> Result<Self, Box<dyn Error>> {
         let fx_stderr = match (log, std::env::var_os("AGENT_DESK_FX_LOG")) {
             (Some(file), _) => Stdio::from(file),
             (None, Some(path)) => Stdio::from(
@@ -311,7 +312,10 @@ impl FxSession {
         let mut reader = BufReader::new(output);
 
         let (session_id, capabilities) = match initialize(&mut input, &mut reader)
-            .and_then(|capabilities| Ok((new_session(&mut input, &mut reader, 2)?, capabilities)))
+            .and_then(|capabilities| {
+                let id = new_session(&mut input, &mut reader, 2, &capabilities, session_instructions.as_deref())?;
+                Ok((id, capabilities))
+            })
         {
             Ok(session) => session,
             
@@ -329,6 +333,7 @@ impl FxSession {
             reader,
             session_id,
             capabilities,
+            session_instructions,
             // 初期化とセッション作成で使った要求 ID 1 と 2 は再利用しない。
             next_request_id: 3,
         })
@@ -381,7 +386,8 @@ impl FxSession {
         let mut history = SessionHistory::default();
         let mut after_tool = false;
         let id = match target {
-            None => new_session(&mut *lock_input(&self.input)?, &mut self.reader, request_id)?,
+            None => new_session(&mut *lock_input(&self.input)?, &mut self.reader, request_id,
+                &self.capabilities, self.session_instructions.as_deref())?,
             Some(id) => {
                 let params = json!({ "sessionId": id, "cwd": current_cwd()?, "mcpServers": [] });
                 session_request(&mut *lock_input(&self.input)?, &mut self.reader, request_id,
@@ -565,11 +571,31 @@ fn new_session(
     input: &mut ChildStdin,
     reader: &mut BufReader<ChildStdout>,
     id: u64,
+    capabilities: &Value,
+    instructions: Option<&str>,
 ) -> Result<String, Box<dyn Error>> {
-    let result = session_request(input, reader, id, "session/new",
-        json!({ "cwd": current_cwd()?, "mcpServers": [] }), |_| {})?;
+    let params = new_session_params(&current_cwd()?, capabilities, instructions);
+    let result = session_request(input, reader, id, "session/new", params, |_| {})?;
     result["sessionId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned)
         .ok_or_else(|| "セッション ID がありません".into())
+}
+
+fn new_session_params(cwd: &str, capabilities: &Value, instructions: Option<&str>) -> Value {
+    let mut params = json!({ "cwd": cwd, "mcpServers": [] });
+    if capabilities["sessionCapabilities"]["systemPrompt"].is_object() && let Some(text) = instructions {
+        params["systemPrompt"] = json!([{ "type": "text", "text": text }]);
+    }
+    params
+}
+
+#[test]
+fn new_session_instructions_require_client_opt_in_and_server_support() {
+    let supported = json!({ "sessionCapabilities": { "systemPrompt": {} } });
+    let expected = json!({ "cwd": "/workspace", "mcpServers": [] });
+    assert_eq!(new_session_params("/workspace", &supported, None), expected);
+    assert_eq!(new_session_params("/workspace", &json!({}), Some("Note policy")), expected);
+    let request = new_session_params("/workspace", &supported, Some("Note policy"));
+    assert_eq!(request["systemPrompt"], json!([{ "type": "text", "text": "Note policy" }]));
 }
 
 fn session_request(

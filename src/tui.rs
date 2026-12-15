@@ -230,7 +230,7 @@ fn tool_status_updates_one_row_without_erasing_title() {
 
 pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
     let (diagnostics, log) = Diagnostics::open()?;
-    let mut session = FxSession::connect(Some(log)).map_err(|err| {
+    let mut session = FxSession::connect(Some(log), Some(workspace::note_instructions())).map_err(|err| {
         io::Error::other(format!("{err}（fx の診断ログ: {:?}）", diagnostics.path))
     })?;
     let abort = session.abort_handle();

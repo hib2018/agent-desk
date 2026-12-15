@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
-    let mut session = fx::FxSession::connect(None)?;
+    let mut session = fx::FxSession::connect(None, None)?;
 
     let result = chat(&mut session);
     let closed = session.close();
