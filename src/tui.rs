@@ -1101,10 +1101,29 @@ fn wrap_lines(text: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
+fn reflow_detail(text: &str, old_width: usize, new_width: usize, top: usize, cursor: &mut BodyCursor, anchor: &mut Option<(usize, usize)>) -> usize {
+    let rows = |width| wrap_glyphs_by(text, width, |range| Span::raw(&text[range.clone()]).width());
+    let old = rows(old_width);
+    let new = rows(new_width);
+    let map = |(row, col): (usize, usize)| {
+        let (start, glyphs) = &old[row.min(old.len() - 1)];
+        let byte = glyphs.get(col.min(glyphs.len().saturating_sub(1))).map_or(*start, |glyph| glyph.start);
+        let row = new.partition_point(|(start, _)| *start <= byte).saturating_sub(1);
+        let col = new[row].1.partition_point(|glyph| glyph.start <= byte).saturating_sub(1);
+        (row, col)
+    };
+    (cursor.row, cursor.col) = map((cursor.row, cursor.col));
+    *anchor = anchor.map(map);
+    map((top, 0)).0
+}
+
+type HistoryPosition = (usize, (usize, usize));
+
 #[derive(Default)]
 struct HistoryLayout {
     width: u16,
     rows: Vec<Line<'static>>,
+    positions: Vec<(usize, usize)>,
     messages: Vec<Range<usize>>,
 }
 
@@ -1112,6 +1131,7 @@ impl HistoryLayout {
     fn invalidate_from(&mut self, index: usize) {
         if let Some(range) = self.messages.get(index) {
             self.rows.truncate(range.start);
+            self.positions.truncate(range.start);
             self.messages.truncate(index);
         }
     }
@@ -1125,14 +1145,21 @@ impl HistoryLayout {
         for entry in &messages[self.messages.len()..] {
             let start = self.rows.len();
             let body_width = text_width(&entry.role, width);
-            let mut lines = quote_lines(entry, body_width, comments, false, tool_markers.get(&entry.id).map_or(&[], Vec::as_slice));
-            if entry.text.is_empty() && !entry.attachments.is_empty() { lines.clear(); }
-            for attachment in &entry.attachments {
-                lines.extend(wrap_lines(&format!("[画像: {}]", attachment.name), body_width).into_iter()
-                    .map(|line| Line::styled(line, Style::default().fg(Color::Cyan))));
+            let mut body = quote_rows(entry, body_width, comments, false, tool_markers.get(&entry.id).map_or(&[], Vec::as_slice));
+            if entry.text.is_empty() && !entry.attachments.is_empty() { body.clear(); }
+            let (mut positions, mut lines): (Vec<_>, Vec<_>) = body.into_iter().map(|(offset, line)| ((0, offset), line)).unzip();
+            for (index, attachment) in entry.attachments.iter().enumerate() {
+                let label = format!("[画像: {}]", attachment.name);
+                for (offset, glyphs) in wrap_glyphs_by(&label, body_width, |range| Span::raw(&label[range.clone()]).width()) {
+                    positions.push((index + 1, offset));
+                    let text = glyphs.into_iter().map(|range| &label[range]).collect::<String>();
+                    lines.push(Line::styled(text, Style::default().fg(Color::Cyan)));
+                }
             }
             let block_width = lines.iter().map(Line::width).max().unwrap_or(0);
+            let mut positions = positions.into_iter();
             for line in place_message(lines, &entry.role, width, block_width).lines {
+                self.positions.push(positions.next().unwrap_or((entry.attachments.len() + 1, 0)));
                 let mut spans: Vec<Span<'static>> = Vec::new();
                 for span in line.spans {
                     if let Some(last) = spans.last_mut().filter(|last| last.style == span.style) {
@@ -1145,12 +1172,58 @@ impl HistoryLayout {
             }
             self.messages.push(start..self.rows.len());
             self.rows.push(Line::raw(""));
+            self.positions.push((entry.attachments.len() + 2, 0));
         }
+    }
+
+    fn position_at(&self, row: usize) -> Option<HistoryPosition> {
+        let index = self.messages.partition_point(|range| range.start <= row).checked_sub(1)?;
+        Some((index, *self.positions.get(row)?))
+    }
+
+    fn row_at(&self, (index, position): HistoryPosition) -> Option<usize> {
+        let range = self.messages.get(index)?;
+        // 表や引用ラベルは複数行に展開されるため、同じ位置なら最初の行を選ぶ。
+        let mut best = None;
+        for row in range.start..=range.end {
+            let candidate = self.positions[row];
+            if candidate <= position && best.is_none_or(|(prev, _)| prev < candidate) { best = Some((candidate, row)); }
+        }
+        Some(best.map_or(range.start, |(_, row)| row))
     }
 
     fn rows(&self) -> &[Line<'static>] {
         &self.rows[..self.rows.len().saturating_sub(1)]
     }
+}
+
+#[test]
+fn history_resize_keeps_the_source_position_inside_a_long_message() {
+    let messages = [
+        Message { id: 0, role: Role::Agent, text: "先の発言".into(), attachments: Vec::new() },
+        Message { id: 1, role: Role::Agent, text: "abcdefghijKLMNOP\n締め".into(), attachments: Vec::new() },
+    ];
+    let mut layout = HistoryLayout::default();
+    layout.update(&messages, 12, &[], &BTreeMap::new());
+    let row = layout.messages[1].start + 1;
+    assert_eq!(layout.rows()[row].to_string(), "▋ KLMNOP");
+    let position = layout.position_at(row).unwrap();
+    layout.update(&messages, 6, &[], &BTreeMap::new());
+    assert_eq!(layout.rows()[layout.row_at(position).unwrap()].to_string(), "▋ ijKL");
+    layout.update(&messages, 12, &[], &BTreeMap::new());
+    assert_eq!(layout.row_at(position), Some(row));
+}
+
+#[test]
+fn detail_resize_keeps_unicode_selection_and_the_scrolled_source_line() {
+    let mut cursor = BodyCursor { row: 0, col: 3 };
+    let mut anchor = Some((1, 1));
+    let text = "ab日本cd\n\n終わり";
+    let top = reflow_detail(text, 6, 4, 2, &mut cursor, &mut anchor);
+    assert_eq!(top, 2);
+    assert_eq!((cursor.row, cursor.col), (1, 0));
+    assert_eq!(anchor, Some((1, 2)));
+    assert_eq!(&text[selected_range(text, 4, anchor.unwrap(), (cursor.row, cursor.col)).unwrap()], "本cd");
 }
 
 #[test]
@@ -1187,6 +1260,10 @@ fn composer_paste_inserts_multiline_text_at_cursor() {
 }
 
 fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment], show_source: bool, tool_markers: &[usize]) -> Vec<Line<'a>> {
+    quote_rows(entry, width, comments, show_source, tool_markers).into_iter().map(|(_, line)| line).collect()
+}
+
+fn quote_rows<'a>(entry: &'a Message, width: usize, comments: &[Comment], show_source: bool, tool_markers: &[usize]) -> Vec<(usize, Line<'a>)> {
     let mut ranges: Vec<_> = comments.iter().enumerate()
         .filter(|(_, comment)| comment.quote.message_id == entry.id)
         .map(|(index, comment)| (index + 1, &comment.quote.byte_range, false))
@@ -1205,10 +1282,11 @@ fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment], show_
         if markup.table_row(range.start).is_some() { 0 } else { Span::raw(symbol(range)).width() }
     }) {
         if !show_source && tool_markers.binary_search(&row_start).is_ok() {
-            lines.push(Line::styled(&"..."[..width.min(3)], Style::default().add_modifier(Modifier::DIM)));
+            lines.push((row_start, Line::styled(&"..."[..width.min(3)], Style::default().add_modifier(Modifier::DIM))));
             continue;
         }
         let mut render = |parts: Vec<(Option<Range<usize>>, Span<'a>)>, empty_row| {
+            let offset = parts.iter().filter_map(|(source, _)| source.as_ref().map(|range| range.start)).min().unwrap_or(row_start);
             let mut labels = Vec::new();
             let spans: Vec<_> = parts.into_iter().filter_map(|(source, mut span)| {
                 if let Some(glyph) = source {
@@ -1227,10 +1305,10 @@ fn quote_lines<'a>(entry: &'a Message, width: usize, comments: &[Comment], show_
             if !labels.is_empty() {
                 // 番号を別の行に置き、複数の引用が同じ行にあっても本文の折り返しを変えない。
                 let label = labels.iter().map(|number| format!("#{number}")).collect::<Vec<_>>().join(" ");
-                lines.extend(wrap_lines(&label, width).into_iter().map(Line::raw));
+                lines.extend(wrap_lines(&label, width).into_iter().map(|line| (offset, Line::raw(line))));
             }
             if empty_row || !spans.is_empty() {
-                lines.push(Line::from(spans));
+                lines.push((offset, Line::from(spans)));
             }
         };
         if let Some(table) = markup.table_row(row_start) {
@@ -2081,6 +2159,7 @@ fn screen_loop(
 
     let mut viewport_width = 0;
     let mut history_layout = HistoryLayout::default();
+    let mut history_position: Option<(usize, HistoryPosition)> = None;
     let mut history_area = Rect::default();
     let mut right_area = Rect::default();
     let mut detail_top: Option<usize> = None;
@@ -2212,6 +2291,7 @@ fn screen_loop(
                                     }
                                 }
                                 history_layout.invalidate_from(0);
+                                history_position = None;
                                 detail_top = None;
                                 comments_top = 0;
                                 tools.clear();
@@ -2647,16 +2727,16 @@ fn screen_loop(
             }
 
             if area.is_empty() { return; }
-            if viewport_width != area.width {
-                selection_anchor = None;
-                detail_top = None;
-            }
-            viewport_width = area.width;
+            let previous_width = std::mem::replace(&mut viewport_width, area.width);
             
             if let Some(index) = opened {
                 let entry = &message[index];
                 
                 let width = text_width(&entry.role, area.width);
+                if previous_width != 0 && previous_width != area.width {
+                    detail_top = Some(reflow_detail(&entry.text, text_width(&entry.role, previous_width), width,
+                        detail_top.unwrap_or(detail_first_row), &mut cursor, &mut selection_anchor));
+                }
                 if let Some(range) = origin_range.take() {
                     if let Some((first, last)) = quote_positions(&entry.text, width, range) {
                         cursor = BodyCursor { row: first.0, col: first.1 };
@@ -2713,7 +2793,13 @@ fn screen_loop(
             }
             
             let height = usize::from(area.height);
+            let following = chat.is_some() && follow_tail;
+            let position = (!following).then(|| history_position.filter(|(row, _)| *row == top_row).map(|(_, position)| position)
+                .or_else(|| history_layout.position_at(top_row))).flatten();
+            let reflow = history_layout.width != area.width;
             history_layout.update(&message, area.width, &comments, &tool_markers);
+            if reflow && let Some(row) = position.and_then(|position| history_layout.row_at(position)) { top_row = row; }
+            let anchored_row = top_row;
             let rows = history_layout.rows();
             let selection = history_layout.messages.get(selected).cloned().unwrap_or(0..0);
             let (selected_start, selected_end) = (selection.start, selection.end);
@@ -2725,11 +2811,12 @@ fn screen_loop(
             }
 
             let last_top = rows.len().saturating_sub(height);
-            top_row = if chat.is_some() && follow_tail {
+            top_row = if following {
                 last_top
             } else {
                 top_row.min(last_top)
             };
+            history_position = position.filter(|_| top_row == anchored_row).or_else(|| history_layout.position_at(top_row)).map(|position| (top_row, position));
             let visible = rows[top_row..rows.len().min(top_row + height)].to_vec();
 
             let list = Paragraph::new(visible);
@@ -3440,6 +3527,7 @@ fn screen_loop(
                 opened = Some(selected);
                 cursor = BodyCursor::default();
                 detail_top = None;
+                detail_first_row = 0;
             }
 
             (Some(index), KeyCode::Char(key @ ('h' | 'j' | 'k' | 'l'))) => {
