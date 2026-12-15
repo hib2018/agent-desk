@@ -365,6 +365,29 @@ fn open_editor(
     Ok(command_error("Neovim", result))
 }
 
+fn open_leaf(
+    terminal: &mut ratatui::DefaultTerminal,
+    live: bool,
+    busy: bool,
+    job: &mut Option<crate::rex_edit::Job<()>>,
+    document: crate::leaf::Document,
+) -> io::Result<Option<String>> {
+    if job.is_some() { return Ok(Some("Leaf のペインを先に閉じてください".into())); }
+    if let Some(anchor) = crate::rex_edit::anchor() {
+        *job = Some(crate::rex_edit::Job::spawn(move |cancelled| {
+            let preview = crate::leaf::Preview::prepare(document)?;
+            crate::rex_edit::float(&anchor, preview.title, &std::env::current_dir()?, &preview.command, cancelled)?;
+            Ok(())
+        }));
+        return Ok(None);
+    }
+    if busy { return Ok(Some("応答が終わってから Leaf を開いてください".into())); }
+    match crate::leaf::Preview::prepare(document) {
+        Ok(mut preview) => Ok(command_error("Leaf", terminal_command(terminal, live, &mut preview.command)?)),
+        Err(err) => Ok(Some(format!("Leaf: {err}"))),
+    }
+}
+
 fn terminal_command(
     terminal: &mut ratatui::DefaultTerminal,
     live: bool,
@@ -2130,6 +2153,7 @@ fn screen_loop(
     let mut failed_draft = None;
     let mut draft_editor = None::<DraftEditor>;
     let mut rex_editor = None::<crate::rex_edit::Job>;
+    let mut leaf_job = None::<crate::rex_edit::Job<()>>;
     let mut composer_width = 0;
     let mut composing = chat.is_some();
     let mut busy = false;
@@ -2422,6 +2446,19 @@ fn screen_loop(
                 }
             }
         }
+        if let Some(event) = leaf_job.as_ref().map(|job| job.result.try_recv()) {
+            match event {
+                Ok(result) => {
+                    leaf_job = None;
+                    if let Err(err) = result { editor_error = Some(format!("Leaf: {err}")); }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    leaf_job = None;
+                    editor_error = Some("Leaf の表示処理が終了しました".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let editing_draft = draft_editor.is_some() || rex_editor.is_some();
         let mut render_screen = |frame: &mut ratatui::Frame<'_>| {
             compact = frame.area().width < SPLIT_MIN_WIDTH;
@@ -2546,7 +2583,7 @@ fn screen_loop(
                     append_section(&mut lines, width, "作業スペース", "ログ（a） / 一括送信（b）\nセッション（s） / スキル（$）");
                 }
                 append_section(&mut lines, width, "共通", "スクロール（PgUp/PgDn）\n終了（Ctrl+C ×2）");
-                append_section(&mut lines, width, "作業ツール", "Note（n） / Git（t）\n仕様差分（d） / コードを開く（g）");
+                append_section(&mut lines, width, "作業ツール", "Note（n） / Git（t）\n仕様差分（d） / コードを開く（g）\nLeaf 差分（D） / 応答（L）");
                 append_section(&mut lines, width, "レビュー", "提案レビュー（r）");
                 let height = usize::from(inner.height);
                 home_top = home_top.min(lines.len().saturating_sub(height));
@@ -2863,7 +2900,7 @@ fn screen_loop(
         }
         let timeout = if busy || commit_job.is_some() {
             Some(Duration::from_millis(30))
-        } else if rex_editor.is_some() || (quota_visible && quota_job.is_some())
+        } else if rex_editor.is_some() || leaf_job.is_some() || (quota_visible && quota_job.is_some())
             || (workspace_view == Workspace::Spec && spec.job.is_some())
             || (workspace_view == Workspace::Review && proposal_review.waiting()) {
             Some(Duration::from_millis(100))
@@ -3224,6 +3261,24 @@ fn screen_loop(
             continue;
         }
 
+        if !composing && draft.is_none() && send_preview.is_none() && key.kind == KeyEventKind::Press
+            && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+        {
+            let document = match key.code {
+                KeyCode::Char('D') => Some(Ok(crate::leaf::Document::CodeDiff)),
+                KeyCode::Char('L') if !history_area.is_empty() => Some(crate::leaf::turn_text(
+                    &message, opened.unwrap_or(selected), turn_active.then_some(turn_message),
+                ).map(crate::leaf::Document::Turn)),
+                _ => None,
+            };
+            if let Some(document) = document {
+                editor_error = match document {
+                    Ok(document) => open_leaf(terminal, chat.is_some(), busy, &mut leaf_job, document)?,
+                    Err(err) => Some(format!("Leaf: {err}")),
+                };
+                continue;
+            }
+        }
         let shortcut = !composing && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         if workspace_view == Workspace::Spec && !right_area.is_empty() && !composing
             && draft.is_none() && send_preview.is_none() && key.modifiers.is_empty()

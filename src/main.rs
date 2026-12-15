@@ -2,6 +2,7 @@ mod ael;
 mod attachment;
 mod fcom;
 mod fx;
+mod leaf;
 mod markdown;
 mod prop_review;
 mod rex_edit;

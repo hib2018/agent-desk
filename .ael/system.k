@@ -59,7 +59,7 @@ impl.Bind(ref.component("terminal_ui")) { owns = [impl.glob("src/tui.rs"), impl.
 impl.Bind(ref.component("fx_connection")) { owns = [impl.glob("src/fx.rs")] }
 impl.Bind(ref.component("cli")) { owns = [impl.glob("src/main.rs")] }
 impl.Bind(ref.component("workspace_tools")) {
-    owns = [impl.glob("src/ael.rs"), impl.glob("src/attachment.rs"), impl.glob("src/fcom.rs"), impl.glob("src/markdown.rs"), impl.glob("src/prop_review.rs"), impl.glob("src/rex_edit.rs"), impl.glob("src/workspace.rs")]
+    owns = [impl.glob("src/ael.rs"), impl.glob("src/attachment.rs"), impl.glob("src/fcom.rs"), impl.glob("src/leaf.rs"), impl.glob("src/markdown.rs"), impl.glob("src/prop_review.rs"), impl.glob("src/rex_edit.rs"), impl.glob("src/workspace.rs")]
 }
 impl.Bind(ref.component("terminal_ui").operation("open_fork")) {
     code = [impl.symbol("screen_loop", file = "src/tui.rs")]
