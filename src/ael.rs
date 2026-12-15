@@ -164,6 +164,10 @@ fn git(args: &[&str], directory: &Path) -> io::Result<String> {
         .map_err(io::Error::other)
 }
 
+pub(crate) fn git_root(cwd: &Path) -> io::Result<PathBuf> {
+    PathBuf::from(git(&["rev-parse", "--show-toplevel"], cwd)?).canonicalize()
+}
+
 fn invoke(root: &Path, args: &[&str]) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     run(Command::new("ael").args(args).current_dir(root))
 }
@@ -171,8 +175,8 @@ fn invoke(root: &Path, args: &[&str]) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8
 impl Review {
     pub fn load() -> io::Result<Self> {
         let cwd = std::env::current_dir()?;
-        let root = match git(&["rev-parse", "--show-toplevel"], &cwd) {
-            Ok(path) => PathBuf::from(path).canonicalize()?,
+        let root = match git_root(&cwd) {
+            Ok(path) => path,
             Err(err) => {
                 return Ok(Self::Unsupported(format!(
                     "Git リポジトリを取得できません: {err}"
@@ -309,8 +313,7 @@ fn parse_check(value: &Value, code: Option<i32>, rows: &mut Vec<Row>) -> io::Res
         _ => format!("検査未完了 · 終了コード {code:?}"),
     })
 }
-
-pub fn anchor(root: &Path, key: &str) -> io::Result<Option<Location>> {
+fn inspect(root: &Path, key: &str) -> io::Result<Option<Value>> {
     let (status, stdout, stderr) = invoke(root, &["inspect", "--no-daemon", "--json", "--", key])?;
     if status.code() == Some(2) {
         return Ok(None);
@@ -318,7 +321,30 @@ pub fn anchor(root: &Path, key: &str) -> io::Result<Option<Location>> {
     if !status.success() {
         return Err(failure(status, &stderr));
     }
-    let value: Value = serde_json::from_slice(&stdout)?;
+    Ok(Some(serde_json::from_slice(&stdout)?))
+}
+
+pub(crate) fn entity_summary(root: &Path, key: &str) -> io::Result<String> {
+    if !root.join(".ael/kcl.mod").is_file() {
+        return Err(io::Error::other("このリポジトリでは AEL が未設定です"));
+    }
+    let value =
+        inspect(root, key)?.ok_or_else(|| io::Error::other("該当する AEL 仕様がありません"))?;
+    let item = array(&value, "entities")?
+        .iter()
+        .find(|item| entity(&item["key"]).as_deref() == Some(key))
+        .ok_or_else(|| io::Error::other("AEL の仕様 ID を kind.id の形式で指定してください"))?;
+    Ok(format!(
+        "{}\n{}",
+        text(item, "title"),
+        text(item, "statement")
+    ))
+}
+
+pub fn anchor(root: &Path, key: &str) -> io::Result<Option<Location>> {
+    let Some(value) = inspect(root, key)? else {
+        return Ok(None);
+    };
     Ok(array(&value, "resolved_anchors")?
         .iter()
         .find_map(|anchor| {
