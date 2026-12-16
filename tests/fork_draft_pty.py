@@ -16,7 +16,7 @@ import unicodedata
 
 
 MOCK_FX = r'''
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 if 'ask' in sys.argv[1:]:
@@ -55,6 +55,14 @@ for line in sys.stdin:
     if method == 'session/prompt':
         with open('prompts', 'a') as log:
             log.write(json.dumps(req['params']) + '\n')
+        if os.environ.get('MOCK_NOTE_TURN'):
+            for marker, text in [('note-open', 'reply during edit'), ('note-finish', 'reply complete')]:
+                deadline = time.monotonic() + 8
+                while not Path(marker).exists():
+                    assert time.monotonic() < deadline, marker
+                    time.sleep(0.02)
+                emit(method='session/update', params=dict(sessionId=req['params']['sessionId'], update=dict(
+                    sessionUpdate='agent_message_chunk', content=dict(type='text', text=text + '\n'))))
     sessions = [{'sessionId': 'parent', 'cwd': os.getcwd(), 'title': 'Parent'}]
     if Path(os.environ['XDG_STATE_HOME'], 'agent-desk/child.branch.json').exists():
         sessions.append({'sessionId': 'child', 'cwd': os.getcwd(), 'title': 'Child'})
@@ -77,7 +85,22 @@ args = sys.argv[1:]
 assert args[:3] == ['--autostart=false', '--timeout', '2s']
 args = args[3:]
 if args == ['block', 'inspect', 'block:parent', '--json']:
-    print(json.dumps({'session_id': 'session:fixture'}))
+    print(json.dumps({'session_id': 'session:fixture', 'block': {'window_id': 'window:parent'}}))
+elif 'session.new_layer' in args:
+    request = json.loads(args[-1])
+    assert request['window_id'] == 'window:parent' and request['focus']
+    block = request['layout']['block']
+    opts = block['options']
+    assert block['label'] == 'agent-desk Note' and opts['cwd'] == os.getcwd()
+    assert opts['command'] == [os.path.join(os.environ['PATH'], 'nvim'), '--cmd', 'set nomodeline noexrc', '--', '.agent-desk-note.md']
+    Path('note-open').touch()
+    print(json.dumps({'block_ids': ['block:note']}))
+elif args[:2] == ['block', 'ls']:
+    blocks = [{'block_id': 'block:note', 'window_id': 'window:parent'}] if not Path('note-closed').exists() else []
+    print(json.dumps({'blocks': blocks}))
+elif 'block.close' in args:
+    Path('note-forced-close').touch()
+    print('{}')
 else:
     assert args[:9] == ['window', 'new', '-s', 'session:fixture', 'agent-desk 分岐', '-c', os.getcwd(), '--shell=none', '--json'], args
     assert args[9] == '--' and args[11:] == ['--tui', '--session', 'child'], args
@@ -88,7 +111,7 @@ else:
 """
 
 
-def test_fork_draft(executable, sticky=False, rex=False, target=None):
+def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False):
     with tempfile.TemporaryDirectory(prefix='agent-desk-fork-') as directory:
         root = Path(directory)
         mock = root / 'fx'
@@ -98,6 +121,11 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None):
             mock_rex = root / 'rex'
             mock_rex.write_text(f'#!{sys.executable}\n' + MOCK_REX)
             mock_rex.chmod(0o700)
+        if note:
+            mock_nvim = root / 'nvim'
+            mock_nvim.write_text(f'#!{sys.executable}\nraise AssertionError("Neovim must be launched in Rex")\n')
+            mock_nvim.chmod(0o700)
+            (root / '.agent-desk-note.md').write_text('Original note\n')
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 145, 0, 0))
         # PATH を偽の fx のみにして、失敗時も本物のモデルに接続しない。
@@ -109,7 +137,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None):
                 stdin=slave, stdout=slave, stderr=slave,
                 env={**os.environ, 'PATH': directory, 'XDG_STATE_HOME': str(root / 'state'), 'TERM': 'xterm-256color',
                     'TERM_PROGRAM': 'rex' if rex else 'test', 'REX_BLOCK': 'block:parent' if rex else '',
-                    'MOCK_REX_FAIL': str(int(rex == 'fail'))})
+                    'MOCK_REX_FAIL': str(int(rex == 'fail')), 'MOCK_NOTE_TURN': '1' if note else ''})
         finally:
             os.close(slave)
         decoder = codecs.getincrementaldecoder('utf-8')()
@@ -158,7 +186,26 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None):
         try:
             wait_for(lambda screen: 'Ready' in screen and cursor_visible)
             assert (root / 'mock-started').exists()
-            if target:
+            if note:
+                send(b'check ongoing note edit\r')
+                wait_for(lambda screen: 'thinking' in ''.join(screen.split()))
+                escape()
+                send(b'n')
+                wait_for(lambda screen: 'Original note' in screen)
+                send(b'e')
+                if rex:
+                    wait_for(lambda screen: (root / 'note-open').exists() and 'reply during edit' in screen)
+                    (root / '.agent-desk-note.md').write_text('Saved during response\n')
+                    wait_for(lambda screen: 'Saved during response' in screen)
+                else:
+                    wait_for(lambda screen: '応答が終わってからNoteを編集してください' in ''.join(screen.split()))
+                    (root / 'note-open').touch()
+                (root / 'note-finish').touch()
+                wait_for(lambda screen: 'reply complete' in screen)
+                if not rex:
+                    send(b'\x1b[5~')
+                wait_for(lambda screen: 'Ready' in screen)
+            elif target:
                 assert not (root / 'new-session').exists()
                 assert (root / 'loaded').read_text().splitlines() == [target]
                 wait_for(lambda screen: 'tail text' in screen and cursor_visible)
@@ -237,6 +284,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None):
                     except OSError:
                         break
             assert process.wait(timeout=1) == 0
+            assert not (root / 'note-forced-close').exists()
         finally:
             if process.poll() is None:
                 process.kill()
@@ -254,3 +302,6 @@ if __name__ == '__main__':
     test_fork_draft(executable, rex='fail')
     test_fork_draft(executable, target='child')
     print('Rex 別タブ起動・失敗時の分岐保持・子セッションの直接読込: OK')
+    test_fork_draft(executable, rex=True, note=True)
+    test_fork_draft(executable, note=True)
+    print('応答中の Rex Note 編集・保存反映・Rex 外の編集制限: OK')

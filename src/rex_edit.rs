@@ -179,12 +179,28 @@ pub(crate) fn open_chat_tab(anchor: &str, id: &str) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn edit_note(anchor: String, path: PathBuf) -> io::Result<Job<()>> {
+    let nvim = program_path("nvim")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PATH に nvim がありません"))?;
+    let cwd = std::env::current_dir()?;
+    let mut command = Command::new(nvim);
+    command
+        .args(["--cmd", "set nomodeline noexrc", "--"])
+        .arg(path);
+    Ok(Job::spawn(move |cancelled| {
+        // 実ファイルの未保存編集を失わないよう、agent-desk が終了しても編集ペインは残す。
+        float(&anchor, "agent-desk Note", &cwd, &command, cancelled, false)?;
+        Ok(())
+    }))
+}
+
 pub(crate) fn float(
     anchor: &str,
     title: &str,
     cwd: &Path,
     command: &Command,
     cancelled: mpsc::Receiver<()>,
+    close_on_interrupt: bool,
 ) -> io::Result<bool> {
     let parent = rex(&["block", "inspect", anchor, "--json"])?;
     let session = field(&parent, "session_id")?;
@@ -235,7 +251,7 @@ pub(crate) fn float(
             }
         }
     })();
-    if !matches!(outcome, Ok(true)) {
+    if close_on_interrupt && !matches!(outcome, Ok(true)) {
         let _ = rex(&[
             "api",
             "call",
@@ -268,6 +284,7 @@ fn edit(
         &std::env::current_dir()?,
         &command,
         cancelled,
+        true,
     )? {
         return Ok(None);
     }

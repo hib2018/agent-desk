@@ -389,7 +389,7 @@ fn open_leaf(
     if let Some(anchor) = crate::rex_edit::anchor() {
         *job = Some(crate::rex_edit::Job::spawn(move |cancelled| {
             let preview = crate::leaf::Preview::prepare(document)?;
-            crate::rex_edit::float(&anchor, preview.title, &std::env::current_dir()?, &preview.command, cancelled)?;
+            crate::rex_edit::float(&anchor, preview.title, &std::env::current_dir()?, &preview.command, cancelled, true)?;
             Ok(())
         }));
         return Ok(None);
@@ -2195,6 +2195,7 @@ fn screen_loop(
     let mut draft_editor = None::<DraftEditor>;
     let mut rex_editor = None::<crate::rex_edit::Job>;
     let mut leaf_job = None::<crate::rex_edit::Job<()>>;
+    let mut note_job = None::<crate::rex_edit::Job<()>>;
     let mut composer_width = 0;
     let mut composing = chat.is_some();
     let mut busy = chat.is_some();
@@ -2516,6 +2517,17 @@ fn screen_loop(
                     editor_error = Some("Leaf の表示処理が終了しました".into());
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(job) = &note_job {
+            let outcome = match job.result.try_recv() {
+                Ok(outcome) => Some(outcome),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(io::Error::other("Rex の編集処理が終了しました"))),
+            };
+            if let Some(outcome) = outcome {
+                note_job = None;
+                if let Err(err) = outcome { editor_error = Some(format!("Note: {err}")); }
             }
         }
         let editing_draft = draft_editor.is_some() || rex_editor.is_some();
@@ -2982,7 +2994,7 @@ fn screen_loop(
         }
         let timeout = if busy || commit_job.is_some() {
             Some(Duration::from_millis(30))
-        } else if rex_editor.is_some() || leaf_job.is_some() || (quota_visible && quota_job.is_some())
+        } else if rex_editor.is_some() || leaf_job.is_some() || note_job.is_some() || (quota_visible && quota_job.is_some())
             || sticky_view.as_ref().is_some_and(|view| view.job.is_some())
             || (workspace_view == Workspace::Spec && spec.job.is_some())
             || (workspace_view == Workspace::Review && proposal_review.waiting()) {
@@ -3509,16 +3521,26 @@ fn screen_loop(
                 }
                 continue;
             }
-            KeyCode::Char('e') if shortcut && !right_area.is_empty() && workspace_view == Workspace::Note && !busy =>
-            {
+            KeyCode::Char('e') if shortcut && !right_area.is_empty() && workspace_view == Workspace::Note => {
                 let path = std::path::Path::new(NOTE_PATH);
-                match path.symlink_metadata() {
-                    Ok(meta) if meta.is_file() => editor_error = open_editor(terminal, chat.is_some(), path, 1, 1)?,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        editor_error = open_editor(terminal, chat.is_some(), path, 1, 1)?;
+                let editable = match path.symlink_metadata() {
+                    Ok(meta) => meta.is_file(),
+                    Err(err) => err.kind() == io::ErrorKind::NotFound,
+                };
+                editor_error = if !editable {
+                    Some("Note の通常ファイルを開けません".into())
+                } else if note_job.is_some() {
+                    Some("Note の編集ペインはすでに開いています".into())
+                } else if let Some(anchor) = crate::rex_edit::anchor() {
+                    match crate::rex_edit::edit_note(anchor, path.to_owned()) {
+                        Ok(job) => { note_job = Some(job); None }
+                        Err(err) => Some(format!("Note: {err}")),
                     }
-                    _ => editor_error = Some("Note の通常ファイルを開けません".into()),
-                }
+                } else if busy {
+                    Some("応答が終わってから Note を編集してください".into())
+                } else {
+                    open_editor(terminal, chat.is_some(), path, 1, 1)?
+                };
                 continue;
             }
             KeyCode::PageUp | KeyCode::PageDown if right_area.is_empty() && send_preview.is_none() => {
