@@ -2635,7 +2635,7 @@ fn screen_loop(
                 if chat.is_some() {
                     let percent = |remaining: Option<u8>| remaining.map_or_else(|| "—".to_owned(), |value| format!("{value}%"));
                     append_section(&mut lines, width, "Codex 利用枠・残り", &format!("5時間 {} / 週間 {}", percent(quota.five_hours), percent(quota.week)));
-                    append_section(&mut lines, width, "会話", "入力（i） / 会話へ（Esc）\n送信（Enter）\n会話を分岐（f） / 分岐元へ（u）");
+                    append_section(&mut lines, width, "会話", "入力（i） / 会話へ（Esc）\n送信（Enter）\n会話を分岐（f）");
                 }
                 let quote_keys = if chat.is_some() {
                     "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 範囲選択（v）\n引用を開く（Enter）\n返信の下書き（y） / 付箋（z）\nコメント（c）\n保存済みコメントを一括送信（b）"
@@ -2726,7 +2726,7 @@ fn screen_loop(
                 } else if let Some(error) = &session_error {
                     terminal_text(error)
                 } else {
-                    "セッション（Enter 開く / u 分岐元）".to_owned()
+                    "セッション（Enter 開く / u 分岐元の発言へ）".to_owned()
                 };
                 let block = workspace_panel(status);
                 let inner = block.inner(workspace);
@@ -3266,41 +3266,33 @@ fn screen_loop(
             continue;
         }
 
-        let pending_origin = confirm_origin.take();
-        let confirm_jump = pending_origin.is_some() && key.code == KeyCode::Enter;
-        let origin_key = key.code == KeyCode::Char('u') && workspace_view != Workspace::Git;
-        if !busy && !composing && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty()
-            && (origin_key || confirm_jump)
-        {
-            confirm_switch = false;
-            let target = if workspace_view == Workspace::Sessions {
-                session_index.checked_sub(1).and_then(|index| sessions.get(index)).map(|row| row.entry.id.as_str())
-            } else { Some(current_session.as_str()) };
-            if let (Some(chat), Some(target)) = (&chat, target) {
-                let result = if confirm_jump { Ok(pending_origin) } else { read_branch(target) };
-                let error = match result {
-                    Ok(Some(branch)) if !confirm_jump && (!input.text.is_empty() || !attachments.is_empty() || quote_preview.is_some() || comments_unsaved || failed_draft.is_some()) => {
-                        confirm_origin = Some(branch);
-                        (workspace_view != Workspace::Sessions).then(|| "入力・コメントを破棄して分岐元へ（Enter）".into())
-                    }
-                    Ok(Some(branch)) => {
-                        session_error = None;
-                        match chat.requests.send(ChatRequest::SwitchSession(Some(branch.parent.clone()), SessionSwitch::Origin(branch))) {
-                            Ok(()) => { busy = true; None }
-                            Err(_) => Some("fx との接続が切れています".into()),
-                        }
-                    }
-                    Ok(None) => Some("この会話には分岐元がありません".into()),
-                    Err(err) => Some(format!("分岐情報の読み込み: {err}")),
-                };
-                if workspace_view == Workspace::Sessions { session_error = error; }
-                else { editor_error = error; }
-            }
-            continue;
-        }
-
         if workspace_view == Workspace::Sessions {
+            let pending_origin = confirm_origin.take();
             if !busy && key.modifiers.is_empty() {
+                let confirm_jump = pending_origin.is_some() && key.code == KeyCode::Enter;
+                if key.kind == KeyEventKind::Press && (key.code == KeyCode::Char('u') || confirm_jump) {
+                    confirm_switch = false;
+                    if let Some(chat) = &chat {
+                        let result = if confirm_jump {
+                            Ok(pending_origin)
+                        } else if let Some(row) = session_index.checked_sub(1).and_then(|index| sessions.get(index)) {
+                            read_branch(&row.entry.id)
+                        } else { Ok(None) };
+                        session_error = match result {
+                            Ok(Some(branch)) if !confirm_jump && (!input.text.is_empty() || !attachments.is_empty() || quote_preview.is_some() || comments_unsaved || failed_draft.is_some()) => {
+                                confirm_origin = Some(branch);
+                                None
+                            }
+                            Ok(Some(branch)) => match chat.requests.send(ChatRequest::SwitchSession(Some(branch.parent.clone()), SessionSwitch::Origin(branch))) {
+                                Ok(()) => { busy = true; None }
+                                Err(_) => Some("fx との接続が切れています".into()),
+                            },
+                            Ok(None) => Some("この会話には分岐元がありません".into()),
+                            Err(err) => Some(format!("分岐情報の読み込み: {err}")),
+                        };
+                    }
+                    continue;
+                }
                 match key.code {
                     KeyCode::Esc => {
                         workspace_view = Workspace::Home;
