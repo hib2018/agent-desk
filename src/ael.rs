@@ -82,8 +82,19 @@ pub enum Review {
 }
 
 pub(crate) fn run(command: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    run_bounded(
+        command.stdin(Stdio::null()),
+        Duration::from_secs(15),
+        || false,
+    )
+}
+
+pub(crate) fn run_bounded(
+    command: &mut Command,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut child = command
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -106,30 +117,40 @@ pub(crate) fn run(command: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec
     };
     read(0, Box::new(child.stdout.take().unwrap()), sender.clone());
     read(1, Box::new(child.stderr.take().unwrap()), sender);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + timeout;
+    let wait = || {
+        if cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "コマンドを中止しました",
+            ));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "コマンドの応答がタイムアウトしました",
+            ));
+        }
+        Ok(left.min(Duration::from_millis(100)))
+    };
     let mut output = [Vec::new(), Vec::new()];
     let result = (|| {
         for _ in 0..2 {
-            let (index, bytes) = receiver
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "コマンドの応答がタイムアウトしました",
-                    )
-                })?;
+            let (index, bytes) = loop {
+                match receiver.recv_timeout(wait()?) {
+                    Ok(output) => break output,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(err) => return Err(io::Error::other(err)),
+                }
+            };
             output[index] = bytes?;
         }
         loop {
             if let Some(status) = child.try_wait()? {
                 break Ok(status);
             }
-            if Instant::now() >= deadline {
-                break Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "コマンドの終了がタイムアウトしました",
-                ));
-            }
+            wait()?;
             std::thread::sleep(Duration::from_millis(10));
         }
     })();
