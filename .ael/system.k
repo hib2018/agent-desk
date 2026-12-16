@@ -51,7 +51,7 @@ ael.Operation(ref.component("terminal_ui"), "open_fork") {
     title = "会話を分岐する"
     statement = "現在の会話を複製し、選択中の発言を親チャットへの戻り先として記録する。"
     pre = ["応答中ではなく、発言を選択しており、下書き・添付・未保存コメントがない。"]
-    post = ["空の入力欄で分岐先を開き、引用やコメントは送信しない。"]
+    post = ["空の入力欄で分岐先を開き、引用やコメントは送信しない。Rex 内では親タブを残して別タブを開く。"]
     preserves = [ref.invariant("fork_requires_explicit_send")]
 }
 

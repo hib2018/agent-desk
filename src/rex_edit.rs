@@ -148,6 +148,37 @@ fn field<'a>(value: &'a Value, key: &str) -> io::Result<&'a str> {
         .ok_or_else(|| io::Error::other(format!("Rex の応答に {key} がありません")))
 }
 
+pub(crate) fn open_chat_tab(anchor: &str, id: &str) -> io::Result<()> {
+    let parent = rex(&["block", "inspect", anchor, "--json"])?;
+    let session = field(&parent, "session_id")?;
+    let cwd = std::env::current_dir()?;
+    let exe = std::env::current_exe()?;
+    let cwd = cwd
+        .to_str()
+        .ok_or_else(|| io::Error::other("作業ディレクトリが UTF-8 ではありません"))?;
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| io::Error::other("実行ファイル名が UTF-8 ではありません"))?;
+    let created = rex(&[
+        "window",
+        "new",
+        "-s",
+        session,
+        "agent-desk 分岐",
+        "-c",
+        cwd,
+        "--shell=none",
+        "--json",
+        "--",
+        exe,
+        "--tui",
+        "--session",
+        id,
+    ])?;
+    field(&created, "window_id")?;
+    Ok(())
+}
+
 pub(crate) fn float(
     anchor: &str,
     title: &str,

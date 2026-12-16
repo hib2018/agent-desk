@@ -32,6 +32,7 @@ enum ChatEvent {
     Permission(PermissionRequest, mpsc::Sender<Option<usize>>),
     Done(Result<bool, String>),
     Sessions(Result<(Vec<SessionRow>, usize), String>),
+    ForkTab(Result<(), String>),
     Switched(Result<(String, SessionHistory), String>, SessionSwitch),
 }
 
@@ -259,16 +260,25 @@ pub fn run_chat(target: Option<String>) -> Result<(), Box<dyn std::error::Error>
                     continue;
                 }
                 ChatRequest::Fork(branch) => {
-                    let result = (|| -> Result<_, Box<dyn std::error::Error>> {
+                    let created = (|| -> Result<_, Box<dyn std::error::Error>> {
                         let data = branch.encode()?;
                         let id = crate::fx::fork_session(&branch.parent)?;
                         branch_path(&id).and_then(|path| write_private_state(&path, &data))
                             .map_err(|err| format!("分岐 {id} の情報を保存できません: {err}"))?;
-                        session.switch_session(Some(id.clone()))
-                            .map(|history| (id.clone(), history))
-                            .map_err(|err| format!("分岐 {id} を開けません: {err}").into())
+                        Ok(id)
                     })().map_err(|err| err.to_string());
-                    if outgoing.send(ChatEvent::Switched(result, SessionSwitch::Ordinary)).is_err() { break; }
+                    let event = if let Some(anchor) = crate::rex_edit::anchor() {
+                        ChatEvent::ForkTab(created.and_then(|id| {
+                            crate::rex_edit::open_chat_tab(&anchor, &id)
+                                .map_err(|err| format!("分岐 {id} のタブを開けません。s から開き直せます: {err}"))
+                        }))
+                    } else {
+                        ChatEvent::Switched(created.and_then(|id| {
+                            session.switch_session(Some(id.clone())).map(|history| (id.clone(), history))
+                                .map_err(|err| format!("分岐 {id} を開けません: {err}"))
+                        }), SessionSwitch::Ordinary)
+                    };
+                    if outgoing.send(event).is_err() { break; }
                     continue;
                 }
                 ChatRequest::SwitchSession(target, intent) => {
@@ -2338,6 +2348,10 @@ fn screen_loop(
                             }
                             Err(err) => session_error = Some(terminal_text(&err)),
                         }
+                    }
+                    Ok(ChatEvent::ForkTab(result)) => {
+                        busy = false;
+                        editor_error = Some(terminal_text(&result.err().unwrap_or_else(|| "分岐先を Rex の別タブで開きました".into())));
                     }
                     Ok(ChatEvent::Switched(result, intent)) => {
                         busy = false;
