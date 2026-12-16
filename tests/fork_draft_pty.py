@@ -42,8 +42,12 @@ def emit(**payload):
 for line in sys.stdin:
     req = json.loads(line)
     method = req['method']
+    if method == 'session/new':
+        Path('new-session').touch()
     if method == 'session/load':
         sid = req['params']['sessionId']
+        with open('loaded', 'a') as log:
+            log.write(sid + '\n')
         assert sid in ('parent', 'child')
         for message_id, text in [('source', 'source text'), ('tail', 'tail text')]:
             emit(method='session/update', params=dict(sessionId=sid, update=dict(
@@ -51,10 +55,13 @@ for line in sys.stdin:
     if method == 'session/prompt':
         with open('prompts', 'a') as log:
             log.write(json.dumps(req['params']) + '\n')
+    sessions = [{'sessionId': 'parent', 'cwd': os.getcwd(), 'title': 'Parent'}]
+    if Path(os.environ['XDG_STATE_HOME'], 'agent-desk/child.branch.json').exists():
+        sessions.append({'sessionId': 'child', 'cwd': os.getcwd(), 'title': 'Child'})
     result = {
         'initialize': {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True, 'sessionCapabilities': {'list': {}}}},
         'session/new': {'sessionId': 'initial'},
-        'session/list': {'sessions': [{'sessionId': 'parent', 'cwd': os.getcwd(), 'title': 'Parent'}]},
+        'session/list': {'sessions': sessions},
         'session/load': {},
         'session/prompt': {'stopReason': 'end_turn'},
     }[method]
@@ -62,19 +69,47 @@ for line in sys.stdin:
 '''
 
 
-def test_fork_draft(executable, sticky=False):
+MOCK_REX = r"""
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert args[:3] == ['--autostart=false', '--timeout', '2s']
+args = args[3:]
+if args == ['block', 'inspect', 'block:parent', '--json']:
+    print(json.dumps({'session_id': 'session:fixture'}))
+else:
+    assert args[:9] == ['window', 'new', '-s', 'session:fixture', 'agent-desk 分岐', '-c', os.getcwd(), '--shell=none', '--json'], args
+    assert args[9] == '--' and args[11:] == ['--tui', '--session', 'child'], args
+    Path('rex-command').write_text(json.dumps(args[10:]))
+    if os.environ.get('MOCK_REX_FAIL') == '1':
+        sys.exit('mock failure')
+    print(json.dumps({'window_id': 'window:child'}))
+"""
+
+
+def test_fork_draft(executable, sticky=False, rex=False, target=None):
     with tempfile.TemporaryDirectory(prefix='agent-desk-fork-') as directory:
         root = Path(directory)
         mock = root / 'fx'
         mock.write_text(f'#!{sys.executable}\n' + MOCK_FX)
         mock.chmod(0o700)
+        if rex:
+            mock_rex = root / 'rex'
+            mock_rex.write_text(f'#!{sys.executable}\n' + MOCK_REX)
+            mock_rex.chmod(0o700)
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 145, 0, 0))
         # PATH を偽の fx のみにして、失敗時も本物のモデルに接続しない。
         try:
-            process = subprocess.Popen([str(executable), '--tui'], cwd=root,
+            launch = [str(executable), '--tui']
+            if target:
+                launch += ['--session', target]
+            process = subprocess.Popen(launch, cwd=root,
                 stdin=slave, stdout=slave, stderr=slave,
-                env={**os.environ, 'PATH': directory, 'XDG_STATE_HOME': str(root / 'state'), 'TERM': 'xterm-256color'})
+                env={**os.environ, 'PATH': directory, 'XDG_STATE_HOME': str(root / 'state'), 'TERM': 'xterm-256color',
+                    'TERM_PROGRAM': 'rex' if rex else 'test', 'REX_BLOCK': 'block:parent' if rex else '',
+                    'MOCK_REX_FAIL': str(int(rex == 'fail'))})
         finally:
             os.close(slave)
         decoder = codecs.getincrementaldecoder('utf-8')()
@@ -123,53 +158,76 @@ def test_fork_draft(executable, sticky=False):
         try:
             wait_for(lambda screen: 'Ready' in screen and cursor_visible)
             assert (root / 'mock-started').exists()
-            escape()
-            send(b's')
-            wait_for(lambda screen: 'Parent' in screen)
-            send(b'j\r')
-            wait_for(lambda screen: 'tail text' in screen and cursor_visible)
-            escape()
-            if sticky:
-                send(b'k\r')
-                wait_for(lambda screen: 'source text' in screen and 'tail text' not in screen)
-                send(b'vlllll\r')
-                wait_for(lambda screen: 'source' in screen and 'z:' in screen)
-                send(b'y')
-                wait_for(lambda screen: '> source' in screen and cursor_visible)
+            if target:
+                assert not (root / 'new-session').exists()
+                assert (root / 'loaded').read_text().splitlines() == [target]
+                wait_for(lambda screen: 'tail text' in screen and cursor_visible)
                 assert not (root / 'prompts').exists()
-                escape()
-                send(b'z')
-                wait_for(lambda screen: '質問入力' in screen)
-                send(b'What does it mean?\r')
-                wait_for(lambda screen: 'Sticky answer' in screen and 'Second line' in screen)
-                send(b'\ry')
-                wait_for(lambda screen: cursor_visible and 'Sticky answer' in screen)
-                assert not (root / 'prompts').exists()
-                assert (root / 'sticky-calls').read_text().splitlines() == ['called']
-                saved = root / 'state/agent-desk/parent.sticky.json'
-                assert saved.is_file() and 'Sticky answer' in saved.read_text()
-                send(b'\r')
-                prompts = root / 'prompts'
-                wait_for(lambda _: prompts.exists() and prompts.stat().st_size > 0)
-                [sent] = [json.loads(line) for line in prompts.read_text().splitlines()]
-                assert sent['sessionId'] == 'parent', sent
-                assert sent['prompt'][0]['text'] == '> source\n\n> source\n\n質問: What does it mean?\n\n回答:\n> Sticky answer\n> Second line\n\n', sent
             else:
-                send(b'kf')
-                wait_for(lambda screen: 'tail text' in screen and cursor_visible)
-                prompts = root / 'prompts'
-                send(b'\r')
                 escape()
-                send(b'u')
-                wait_for(lambda screen: 'source text' in screen and 'tail text' not in screen)
-                assert not prompts.exists(), '空の下書きで session/prompt が送信された'
-                send(b'vlllllf')
+                send(b's')
+                wait_for(lambda screen: 'Parent' in screen)
+                send(b'j\r')
                 wait_for(lambda screen: 'tail text' in screen and cursor_visible)
-                send(b'explicit request\r')
-                wait_for(lambda _: prompts.exists() and prompts.stat().st_size > 0)
-                [sent] = [json.loads(line) for line in prompts.read_text().splitlines()]
-                assert sent['sessionId'] == 'child'
-                assert sent['prompt'][0]['text'] == 'explicit request'
+                escape()
+                if rex:
+                    send(b'kf')
+                    wait_for(lambda screen: 's から開き直せます' in screen if rex == 'fail' else '別タブで開きました' in screen)
+                    assert json.loads((root / 'rex-command').read_text()) == [str(executable), '--tui', '--session', 'child']
+                    assert (root / 'loaded').read_text().splitlines() == ['parent']
+                    assert (root / 'state/agent-desk/child.branch.json').exists()
+                    assert not (root / 'prompts').exists()
+                elif sticky:
+                    send(b'k\r')
+                    wait_for(lambda screen: 'source text' in screen and 'tail text' not in screen)
+                    send(b'vlllll\r')
+                    wait_for(lambda screen: 'source' in screen and 'z:' in screen)
+                    send(b'y')
+                    wait_for(lambda screen: '> source' in screen and cursor_visible)
+                    assert not (root / 'prompts').exists()
+                    escape()
+                    send(b'z')
+                    wait_for(lambda screen: '質問入力' in screen)
+                    send(b'What does it mean?\r')
+                    wait_for(lambda screen: 'Sticky answer' in screen and 'Second line' in screen)
+                    send(b'\ry')
+                    wait_for(lambda screen: cursor_visible and 'Sticky answer' in screen)
+                    assert not (root / 'prompts').exists()
+                    assert (root / 'sticky-calls').read_text().splitlines() == ['called']
+                    saved = root / 'state/agent-desk/parent.sticky.json'
+                    assert saved.is_file() and 'Sticky answer' in saved.read_text()
+                    send(b'\r')
+                    prompts = root / 'prompts'
+                    wait_for(lambda _: prompts.exists() and prompts.stat().st_size > 0)
+                    [sent] = [json.loads(line) for line in prompts.read_text().splitlines()]
+                    assert sent['sessionId'] == 'parent', sent
+                    assert sent['prompt'][0]['text'] == '> source\n\n> source\n\n質問: What does it mean?\n\n回答:\n> Sticky answer\n> Second line\n\n', sent
+                else:
+                    send(b'kf')
+                    wait_for(lambda screen: 'tail text' in screen and cursor_visible)
+                    prompts = root / 'prompts'
+                    send(b'\r')
+                    escape()
+                    send(b'uiunsent')
+                    wait_for(lambda screen: 'unsent' in screen and cursor_visible)
+                    escape()
+                    send(b's')
+                    wait_for(lambda screen: 'Child' in screen and '分岐元の発言へ' in ''.join(screen.split()))
+                    assert (root / 'loaded').read_text().splitlines() == ['parent', 'child']
+                    send(b'u')
+                    wait_for(lambda screen: '入力・コメントを破棄' in ''.join(screen.split()))
+                    assert (root / 'loaded').read_text().splitlines() == ['parent', 'child']
+                    send(b'\r')
+                    wait_for(lambda screen: 'source text' in screen and 'tail text' not in screen)
+                    assert (root / 'loaded').read_text().splitlines() == ['parent', 'child', 'parent']
+                    assert not prompts.exists(), '空の下書きで session/prompt が送信された'
+                    send(b'vlllllf')
+                    wait_for(lambda screen: 'tail text' in screen and cursor_visible)
+                    send(b'explicit request\r')
+                    wait_for(lambda _: prompts.exists() and prompts.stat().st_size > 0)
+                    [sent] = [json.loads(line) for line in prompts.read_text().splitlines()]
+                    assert sent['sessionId'] == 'child'
+                    assert sent['prompt'][0]['text'] == 'explicit request'
             send(b'\x03\x03')
             deadline = time.monotonic() + 3
             while process.poll() is None and time.monotonic() < deadline:
@@ -192,3 +250,7 @@ if __name__ == '__main__':
     test_fork_draft(executable, sticky=True)
     print('引用返信・付箋の単発回答・下書き転記: OK')
     print('引用なしの分岐・分岐元への復帰・明示的な送信: OK')
+    test_fork_draft(executable, rex=True)
+    test_fork_draft(executable, rex='fail')
+    test_fork_draft(executable, target='child')
+    print('Rex 別タブ起動・失敗時の分岐保持・子セッションの直接読込: OK')
