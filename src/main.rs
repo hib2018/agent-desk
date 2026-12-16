@@ -25,13 +25,21 @@ struct Message {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    match std::env::args().nth(1).as_deref() {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
         Some("--demo") => return Ok(tui::run_demo()?),
-        Some("--tui") => return tui::run_chat(),
+        Some("--tui") => {
+            let target = match (args.next(), args.next(), args.next()) {
+                (None, None, None) => None,
+                (Some(flag), Some(id), None) if flag == "--session" && !id.is_empty() => Some(id),
+                _ => return Err("使い方: agent-desk --tui [--session ID]".into()),
+            };
+            return tui::run_chat(target);
+        }
         _ => {}
     }
 
-    let mut session = fx::FxSession::connect(None, None)?;
+    let (mut session, _) = fx::FxSession::connect(None, None, None)?;
 
     let result = chat(&mut session);
     let closed = session.close();

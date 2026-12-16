@@ -229,15 +229,17 @@ fn tool_status_updates_one_row_without_erasing_title() {
     assert_eq!(tools[0].target.as_deref(), Some("src/tui.rs"));
 }
 
-pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_chat(target: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let (diagnostics, log) = Diagnostics::open()?;
-    let mut session = FxSession::connect(Some(log), Some(workspace::note_instructions())).map_err(|err| {
+    let (mut session, history) = FxSession::connect(Some(log), Some(workspace::note_instructions()), target).map_err(|err| {
         io::Error::other(format!("{err}（fx の診断ログ: {:?}）", diagnostics.path))
     })?;
     let abort = session.abort_handle();
     let initial_session = session.id().to_owned();
     let (requests, incoming) = mpsc::channel();
     let (outgoing, events) = mpsc::channel();
+    outgoing.send(ChatEvent::Switched(Ok((initial_session.clone(), history)), SessionSwitch::Ordinary))
+        .map_err(io::Error::other)?;
 
     // ACP の応答待ちで画面操作を止めないよう、通信は別スレッドに任せる。
     let worker = std::thread::spawn(move || {
@@ -2185,7 +2187,7 @@ fn screen_loop(
     let mut leaf_job = None::<crate::rex_edit::Job<()>>;
     let mut composer_width = 0;
     let mut composing = chat.is_some();
-    let mut busy = false;
+    let mut busy = chat.is_some();
     let mut reply_index = None;
     let mut after_tool = false;
     let mut tool_markers = BTreeMap::<usize, Vec<usize>>::new();
@@ -2211,7 +2213,7 @@ fn screen_loop(
     let mut quote_preview: Option<Quote> = None;
 
     let mut comments: Vec<Comment> = Vec::new();
-    let mut stickies = sticky::Book::load(&current_session, &message);
+    let mut stickies = sticky::Book::default();
     let mut sticky_view = None::<sticky::View>;
     let mut comments_unsaved = false;
     let mut comments_write_blocked = false;

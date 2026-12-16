@@ -287,7 +287,11 @@ pub struct FxSession {
 }
 
 impl FxSession {
-    pub fn connect(log: Option<std::fs::File>, session_instructions: Option<String>) -> Result<Self, Box<dyn Error>> {
+    pub fn connect(
+        log: Option<std::fs::File>,
+        session_instructions: Option<String>,
+        target: Option<String>,
+    ) -> Result<(Self, SessionHistory), Box<dyn Error>> {
         let fx_stderr = match (log, std::env::var_os("AGENT_DESK_FX_LOG")) {
             (Some(file), _) => Stdio::from(file),
             (None, Some(path)) => Stdio::from(
@@ -311,14 +315,8 @@ impl FxSession {
         let output = child.stdout.take().ok_or("fxの標準出力なし")?;
         let mut reader = BufReader::new(output);
 
-        let (session_id, capabilities) = match initialize(&mut input, &mut reader)
-            .and_then(|capabilities| {
-                let id = new_session(&mut input, &mut reader, 2, &capabilities, session_instructions.as_deref())?;
-                Ok((id, capabilities))
-            })
-        {
-            Ok(session) => session,
-            
+        let capabilities = match initialize(&mut input, &mut reader) {
+            Ok(capabilities) => capabilities,
             Err(error) => {
                 drop(input);
                 drop(reader);
@@ -327,16 +325,22 @@ impl FxSession {
             }
         };
 
-        Ok(Self {
+        let mut session = Self {
             child: Arc::new(Mutex::new(child)),
             input: Arc::new(Mutex::new(input)),
             reader,
-            session_id,
+            session_id: String::new(),
             capabilities,
             session_instructions,
-            // 初期化とセッション作成で使った要求 ID 1 と 2 は再利用しない。
-            next_request_id: 3,
-        })
+            next_request_id: 2,
+        };
+        match session.switch_session(target) {
+            Ok(history) => Ok((session, history)),
+            Err(error) => {
+                let _ = session.close();
+                Err(error)
+            }
+        }
     }
 
     pub fn id(&self) -> &str {
