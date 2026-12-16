@@ -19,6 +19,14 @@ MOCK_FX = r'''
 import json, os, sys
 from pathlib import Path
 
+if 'ask' in sys.argv[1:]:
+    assert '--no-save' in sys.argv and 'first_call_tool_choice=none' in sys.argv and 'max_agent_steps=1' in sys.argv
+    assert json.load(sys.stdin) == {'quote': 'source', 'question': 'What does it mean?'}
+    assert Path.cwd().name.startswith('agent-desk-sticky-')
+    with (Path(os.environ['XDG_STATE_HOME']).parent / 'sticky-calls').open('a') as log:
+        log.write('called\n')
+    print(json.dumps({'exit_code': 0, 'final_output': 'Sticky answer\nSecond line'}))
+    sys.exit()
 if sys.argv[1:] == ['usage', '--json']:
     print('{}')
     sys.exit()
@@ -54,7 +62,7 @@ for line in sys.stdin:
 '''
 
 
-def test_fork_draft(executable):
+def test_fork_draft(executable, sticky=False):
     with tempfile.TemporaryDirectory(prefix='agent-desk-fork-') as directory:
         root = Path(directory)
         mock = root / 'fx'
@@ -121,19 +129,56 @@ def test_fork_draft(executable):
             send(b'j\r')
             wait_for(lambda screen: 'tail text' in screen and cursor_visible)
             escape()
-            send(b'k\r')
-            wait_for(lambda screen: 'source text' in screen and 'tail text' not in screen)
-            send(b'vlllllf')
-            wait_for(lambda screen: '❯ > source' in screen)
-            prompts = root / 'prompts'
-            assert not prompts.exists(), '分岐を開いただけで session/prompt が送信された'
-            send(b'\r')
-            wait_for(lambda _: prompts.exists() and prompts.stat().st_size > 0)
-            [sent] = [json.loads(line) for line in prompts.read_text().splitlines()]
-            assert sent['sessionId'] == 'child'
-            assert sent['prompt'][0]['text'].strip() == '> source'
+            if sticky:
+                send(b'k\r')
+                wait_for(lambda screen: 'source text' in screen and 'tail text' not in screen)
+                send(b'vlllll\r')
+                wait_for(lambda screen: 'source' in screen and 'z:' in screen)
+                send(b'y')
+                wait_for(lambda screen: '> source' in screen and cursor_visible)
+                assert not (root / 'prompts').exists()
+                escape()
+                send(b'z')
+                wait_for(lambda screen: '質問入力' in screen)
+                send(b'What does it mean?\r')
+                wait_for(lambda screen: 'Sticky answer' in screen and 'Second line' in screen)
+                send(b'\ry')
+                wait_for(lambda screen: cursor_visible and 'Sticky answer' in screen)
+                assert not (root / 'prompts').exists()
+                assert (root / 'sticky-calls').read_text().splitlines() == ['called']
+                saved = root / 'state/agent-desk/parent.sticky.json'
+                assert saved.is_file() and 'Sticky answer' in saved.read_text()
+                send(b'\r')
+                prompts = root / 'prompts'
+                wait_for(lambda _: prompts.exists() and prompts.stat().st_size > 0)
+                [sent] = [json.loads(line) for line in prompts.read_text().splitlines()]
+                assert sent['sessionId'] == 'parent', sent
+                assert sent['prompt'][0]['text'] == '> source\n\n> source\n\n質問: What does it mean?\n\n回答:\n> Sticky answer\n> Second line\n\n', sent
+            else:
+                send(b'kf')
+                wait_for(lambda screen: 'tail text' in screen and cursor_visible)
+                prompts = root / 'prompts'
+                send(b'\r')
+                escape()
+                send(b'u')
+                wait_for(lambda screen: 'source text' in screen and 'tail text' not in screen)
+                assert not prompts.exists(), '空の下書きで session/prompt が送信された'
+                send(b'vlllllf')
+                wait_for(lambda screen: 'tail text' in screen and cursor_visible)
+                send(b'explicit request\r')
+                wait_for(lambda _: prompts.exists() and prompts.stat().st_size > 0)
+                [sent] = [json.loads(line) for line in prompts.read_text().splitlines()]
+                assert sent['sessionId'] == 'child'
+                assert sent['prompt'][0]['text'] == 'explicit request'
             send(b'\x03\x03')
-            assert process.wait(timeout=3) == 0
+            deadline = time.monotonic() + 3
+            while process.poll() is None and time.monotonic() < deadline:
+                if select.select([master], [], [], 0.1)[0]:
+                    try:
+                        os.read(master, 65536)
+                    except OSError:
+                        break
+            assert process.wait(timeout=1) == 0
         finally:
             if process.poll() is None:
                 process.kill()
@@ -142,5 +187,8 @@ def test_fork_draft(executable):
 
 
 if __name__ == '__main__':
-    test_fork_draft(Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/agent-desk').resolve())
-    print('分岐時は下書きのみ、Enter 後に分岐先へ1回送信: OK')
+    executable = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/agent-desk').resolve()
+    test_fork_draft(executable)
+    test_fork_draft(executable, sticky=True)
+    print('引用返信・付箋の単発回答・下書き転記: OK')
+    print('引用なしの分岐・分岐元への復帰・明示的な送信: OK')

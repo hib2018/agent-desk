@@ -43,19 +43,19 @@ impl.Bind(ref.component("prop_review_cli")) { owns = [impl.glob("tools/prop-revi
 ael.Invariant("fork_requires_explicit_send") {
     title = "会話の分岐では送信しない"
     category = "safety"
-    statement = "分岐先を開くと引用は下書きに入り、ユーザーが送信するまで session/prompt は発行しない。"
+    statement = "分岐先を開いても、ユーザーが送信するまで session/prompt は発行しない。"
     scope = [ref.component("terminal_ui")]
 }
 
 ael.Operation(ref.component("terminal_ui"), "open_fork") {
-    title = "引用から会話を分岐する"
-    statement = "現在の会話を複製し、分岐先の入力欄に選択箇所を引用として入れる。"
-    pre = ["応答中ではなく、空でない引用範囲を選択している。"]
-    post = ["分岐先を開き、引用を下書きとして表示する。"]
+    title = "会話を分岐する"
+    statement = "現在の会話を複製し、選択中の発言を親チャットへの戻り先として記録する。"
+    pre = ["応答中ではなく、発言を選択しており、下書き・添付・未保存コメントがない。"]
+    post = ["空の入力欄で分岐先を開き、引用やコメントは送信しない。"]
     preserves = [ref.invariant("fork_requires_explicit_send")]
 }
 
-impl.Bind(ref.component("terminal_ui")) { owns = [impl.glob("src/tui.rs"), impl.glob("src/tui/review.rs")] }
+impl.Bind(ref.component("terminal_ui")) { owns = [impl.glob("src/tui.rs"), impl.glob("src/tui/review.rs"), impl.glob("src/tui/sticky.rs")] }
 impl.Bind(ref.component("fx_connection")) { owns = [impl.glob("src/fx.rs")] }
 impl.Bind(ref.component("cli")) { owns = [impl.glob("src/main.rs")] }
 impl.Bind(ref.component("workspace_tools")) {

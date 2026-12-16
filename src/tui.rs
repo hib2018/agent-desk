@@ -1,4 +1,5 @@
 mod review;
+mod sticky;
 
 use crate::attachment::{Attachment, MAX_ATTACHMENTS, MAX_IMAGE_BYTES};
 use crate::workspace::{self, NOTE_PATH, skill_name_char};
@@ -265,7 +266,7 @@ pub fn run_chat() -> Result<(), Box<dyn std::error::Error>> {
                             .map(|history| (id.clone(), history))
                             .map_err(|err| format!("分岐 {id} を開けません: {err}").into())
                     })().map_err(|err| err.to_string());
-                    if outgoing.send(ChatEvent::Switched(result, SessionSwitch::Fork(branch))).is_err() { break; }
+                    if outgoing.send(ChatEvent::Switched(result, SessionSwitch::Ordinary)).is_err() { break; }
                     continue;
                 }
                 ChatRequest::SwitchSession(target, intent) => {
@@ -511,6 +512,7 @@ struct BodyCursor {
     col: usize,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct Quote {
     message_id: usize,
     byte_range: Range<usize>,
@@ -587,6 +589,7 @@ impl Branch {
         if let Some((index, _)) = exact.next() {
             return exact.next().is_none().then(|| (index, self.range.clone()));
         }
+        if self.range.is_empty() { return None; }
         // 再生時に発言の境界が変わっても、引用が一意なら復元できる。
         let mut matches = same_role().flat_map(|(index, entry)| {
             entry.text.match_indices(self.quote()).map(move |(at, text)| (index, at..at + text.len()))
@@ -611,13 +614,14 @@ fn read_branch(session: &str) -> io::Result<Option<Branch>> {
     if bytes.len() as u64 > COMMENT_LIMIT { return Err(io::Error::other("分岐情報が大きすぎます")); }
     let (parent, user, text, start, end): (String, bool, String, usize, usize) = serde_json::from_slice(&bytes)?;
     branch_path(&parent)?;
-    if parent == session || !text.get(start..end).is_some_and(|quote| !quote.trim().is_empty()) {
+    // 空範囲は発言だけを指し、旧形式の引用付き分岐も読み込む。
+    if parent == session || ((start, end) != (0, 0) && !text.get(start..end).is_some_and(|quote| !quote.trim().is_empty())) {
         return Err(io::Error::other("分岐元の情報が不正です"));
     }
     Ok(Some(Branch { parent, user, text, range: start..end }))
 }
 
-enum SessionSwitch { Ordinary, Fork(Branch), Origin(Branch) }
+enum SessionSwitch { Ordinary, Origin(Branch) }
 
 struct SessionRow {
     entry: SessionInfo,
@@ -645,8 +649,10 @@ fn session_rows(entries: Vec<SessionInfo>, branches: &BTreeMap<String, Branch>) 
             let tree = if id == root {
                 format!("main  {}", entry.title)
             } else {
-                let quote = branches[id].quote().split_whitespace().collect::<Vec<_>>().join(" ");
-                let label: String = terminal_text(&quote).chars().take(48).collect();
+                let branch = &branches[id];
+                let title = if branch.range.is_empty() { &entry.title } else { branch.quote() };
+                let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+                let label: String = terminal_text(&title).chars().take(48).collect();
                 format!("{indent}{}{label}", if last { "└─ " } else { "├─ " })
             };
             rows.push(SessionRow { entry, tree: Some(tree) });
@@ -1464,6 +1470,29 @@ fn multiple_comment_labels_follow_quotes_when_rewrapped() {
     }
 }
 
+fn safe_sticky_text(text: &str) -> String {
+    text.lines().map(terminal_text).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn quote_draft_appends_without_replacing_unsent_text() {
+    let mut input = Composer::default();
+    input.paste("書きかけ");
+    input.cursor = 0;
+    append_quote_draft(&mut input, &format!("{}\n", sticky::quoted("一行目\n二行目")));
+    assert_eq!(input.text, "書きかけ\n\n> 一行目\n> 二行目\n\n");
+    assert_eq!(input.cursor, input.text.len());
+}
+
+fn append_quote_draft(input: &mut Composer, text: &str) {
+    input.cursor = input.text.len();
+    if !input.text.is_empty() && !input.text.ends_with("\n\n") {
+        if !input.text.ends_with('\n') { input.paste("\n"); }
+        input.paste("\n");
+    }
+    input.paste(text);
+}
+
 fn quote_text<'a>(messages: &'a [Message], quote: &Quote) -> Option<&'a str> {
     messages.iter().find(|entry| entry.id == quote.message_id)?.text.get(quote.byte_range.clone())
 }
@@ -2182,6 +2211,8 @@ fn screen_loop(
     let mut quote_preview: Option<Quote> = None;
 
     let mut comments: Vec<Comment> = Vec::new();
+    let mut stickies = sticky::Book::load(&current_session, &message);
+    let mut sticky_view = None::<sticky::View>;
     let mut comments_unsaved = false;
     let mut comments_write_blocked = false;
     let mut comments_top: usize = 0;
@@ -2205,6 +2236,22 @@ fn screen_loop(
     loop {
         spec.poll();
         proposal_review.poll();
+        if let Some(view) = &mut sticky_view && let Some(job) = &view.job {
+            let result = match job.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(io::Error::other("質問の処理が終了しました"))),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                view.job = None;
+                view.error = match result {
+                    Ok(answer) => stickies.save(&current_session, &message, view.quote.clone(), &view.question, &answer)
+                        .err().map(|err| format!("回答を保存できません: {err}")),
+                    Err(err) => Some(format!("回答を取得できません: {err}")),
+                };
+                comments_top = 0;
+            }
+        }
         if let Some(result) = quota_job.as_ref().map(mpsc::Receiver::try_recv) {
             match result {
                 Ok(value) => { quota = value; quota_job = None; }
@@ -2308,6 +2355,7 @@ fn screen_loop(
                                 selection_anchor = None;
                                 quote_preview = None;
                                 comments.clear();
+                                stickies = sticky::Book::load(&current_session, &message);
                                 comments_unsaved = false;
                                 comments_write_blocked = false;
                                 match comment_path(&current_session).and_then(|path| restore_comments(&path, &message)) {
@@ -2338,18 +2386,13 @@ fn screen_loop(
                                 composing = true;
                                 origin_range = None;
                                 match intent {
-                                    SessionSwitch::Fork(branch) => {
-                                        let quote = branch.quote().lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n");
-                                        input.text = format!("{quote}\n\n");
-                                        input.cursor = input.text.len();
-                                    }
                                     SessionSwitch::Origin(branch) => {
                                         composing = false;
                                         if let Some((index, range)) = branch.locate(&message) {
                                             selected = index;
                                             opened = Some(index);
                                             follow_tail = false;
-                                            origin_range = Some(range);
+                                            origin_range = (!range.is_empty()).then_some(range);
                                         } else {
                                             editor_error = Some("親チャットを開きましたが、分岐元の発言を特定できません".into());
                                         }
@@ -2463,7 +2506,7 @@ fn screen_loop(
         let mut render_screen = |frame: &mut ratatui::Frame<'_>| {
             compact = frame.area().width < SPLIT_MIN_WIDTH;
             if !compact { workspace_only = false; }
-            let needs_workspace = send_preview.is_some() || draft.is_some() || push_pending
+            let needs_workspace = send_preview.is_some() || draft.is_some() || sticky_view.is_some() || push_pending
                 || commit_job.is_some() || matches!(workspace_view, Workspace::Skills | Workspace::Sessions);
             let [area, workspace] = pane_areas(frame.area(), workspace_only || needs_workspace);
 
@@ -2510,7 +2553,7 @@ fn screen_loop(
                 if !bottom.is_empty() {
                     frame.render_widget(Line::styled("─".repeat(usize::from(bottom.width)), Style::default().fg(Color::White)), bottom);
                 }
-                if composing && !editing_draft && send_preview.is_none() && workspace_view != Workspace::Sessions
+                if composing && !editing_draft && send_preview.is_none() && sticky_view.is_none() && workspace_view != Workspace::Sessions
                     && row - input.top < usize::from(composer.height) && composer.width > 0
                 {
                     frame.set_cursor_position((composer.x + (column + 2).min(composer.width - 1), composer.y + (row - input.top) as u16));
@@ -2576,11 +2619,16 @@ fn screen_loop(
                 if chat.is_some() {
                     let percent = |remaining: Option<u8>| remaining.map_or_else(|| "—".to_owned(), |value| format!("{value}%"));
                     append_section(&mut lines, width, "Codex 利用枠・残り", &format!("5時間 {} / 週間 {}", percent(quota.five_hours), percent(quota.week)));
-                    append_section(&mut lines, width, "会話", "入力（i） / 会話へ（Esc）\n送信（Enter）");
+                    append_section(&mut lines, width, "会話", "入力（i） / 会話へ（Esc）\n送信（Enter）\n会話を分岐（f） / 分岐元へ（u）");
                 }
-                append_section(&mut lines, width, "コメント", "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 選択（v）\n引用（Enter） / コメント（c）\n選択から分岐（f） / 分岐元へ（u）");
+                let quote_keys = if chat.is_some() {
+                    "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 範囲選択（v）\n引用を開く（Enter）\n返信の下書き（y） / 付箋（z）\nコメント（c）\n保存済みコメントを一括送信（b）"
+                } else {
+                    "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 範囲選択（v）\n引用を開く（Enter） / コメント（c）"
+                };
+                append_section(&mut lines, width, "引用・コメント", quote_keys);
                 if chat.is_some() {
-                    append_section(&mut lines, width, "作業スペース", "ログ（a） / 一括送信（b）\nセッション（s） / スキル（$）");
+                    append_section(&mut lines, width, "作業スペース", "ログ（a） / セッション（s） / スキル（$）");
                 }
                 append_section(&mut lines, width, "共通", "スクロール（PgUp/PgDn）\n終了（Ctrl+C ×2）");
                 append_section(&mut lines, width, "作業ツール", "Note（n） / Git（t）\n仕様差分（d） / コードを開く（g）\nLeaf 差分（D） / 応答（L）");
@@ -2737,6 +2785,8 @@ fn screen_loop(
             } else {
                 let title = if send_preview.is_some() {
                     "送信内容の確認".to_owned()
+                } else if sticky_view.is_some() {
+                    "引用の付箋".to_owned()
                 } else if chat.is_some() && !busy && draft.is_none() && !comments.is_empty() {
                     format!("コメント {}件 · b: 一括送信", comments.len())
                 } else {
@@ -2751,17 +2801,33 @@ fn screen_loop(
                 let mut lines = Vec::new();
                 if let Some(prompt) = &send_preview {
                     lines.extend(panel_lines(prompt, width));
+                } else if let Some(view) = &sticky_view {
+                    if let Some(answer) = stickies.answers().find_map(|(quote, pair)| (quote == &view.quote).then_some(pair)) {
+                        append_section(&mut lines, width, "回答済み · y: チャットの下書きへ / Esc: 戻る",
+                            &format!("質問: {}\n\n{}", terminal_text(&answer.0), safe_sticky_text(&answer.1)));
+                    } else if view.job.is_some() {
+                        append_section(&mut lines, width, "回答待ち · Esc: 中止", &view.question);
+                    } else {
+                        append_section(&mut lines, width, "質問入力 · Enter: 付箋に質問 / Esc: 戻る", &format!("› {}▏", view.question));
+                    }
+                    if let Some(error) = &view.error { append_section(&mut lines, width, "付箋", &terminal_text(error)); }
+                    if let Some(quote) = quote_text(&message, &view.quote) { append_section(&mut lines, width, "引用", quote); }
                 } else {
                     if let Some(quote) = quote_preview.as_ref().and_then(|quote| quote_text(&message, quote)) {
                         if let Some(text) = &draft {
                             append_section(&mut lines, width, "コメント入力", &format!("› {text}▏\n\n{quote}"));
                         } else {
-                            append_section(&mut lines, width, "引用プレビュー · c: コメント", quote);
+                            append_section(&mut lines, width, "引用 · y: 返信の下書き / z: 付箋 / c: コメント", quote);
                         }
                     }
                     for (index, comment) in comments.iter().enumerate().rev() {
                         let quote = quote_text(&message, &comment.quote).unwrap_or("（引用を表示できません）");
                         append_section(&mut lines, width, &format!("#{} コメント", index + 1), &format!("{}\n\n引用: {quote}", comment.text));
+                    }
+                    for (quote, (question, answer)) in stickies.answers().rev() {
+                        if let Some(text) = quote_text(&message, quote) {
+                            append_section(&mut lines, width, "付箋 · 回答済み", &format!("引用: {text}\n質問: {}\n\n{}", terminal_text(&question), safe_sticky_text(&answer)));
+                        }
                     }
                     if lines.is_empty() {
                         lines.extend(panel_lines("コメントはまだありません。", width)
@@ -2901,6 +2967,7 @@ fn screen_loop(
         let timeout = if busy || commit_job.is_some() {
             Some(Duration::from_millis(30))
         } else if rex_editor.is_some() || leaf_job.is_some() || (quota_visible && quota_job.is_some())
+            || sticky_view.as_ref().is_some_and(|view| view.job.is_some())
             || (workspace_view == Workspace::Spec && spec.job.is_some())
             || (workspace_view == Workspace::Review && proposal_review.waiting()) {
             Some(Duration::from_millis(100))
@@ -2941,6 +3008,15 @@ fn screen_loop(
                 if !name.is_empty() && name.chars().all(skill_name_char) && skill_name.len() + name.len() <= 64 {
                     skill_name.push_str(name);
                     skill_selected = 0;
+                }
+                continue;
+            }
+            Some(Event::Paste(text)) if sticky_view.is_some() => {
+                if let Some(view) = &mut sticky_view && view.job.is_none() && !stickies.has(&view.quote) {
+                    for ch in text.chars().map(|ch| if ch.is_whitespace() { ' ' } else { ch }).filter(|ch| !ch.is_control()) {
+                        if view.question.len() + ch.len_utf8() > 8192 { break; }
+                        view.question.push(ch);
+                    }
                 }
                 continue;
             }
@@ -3063,6 +3139,42 @@ fn screen_loop(
                     input = std::mem::take(&mut editor.buffer);
                 }
                 draft_editor = None;
+            }
+            continue;
+        }
+
+        if let Some(view) = &mut sticky_view {
+            match key.code {
+                KeyCode::Esc if view.job.is_some() => {
+                    view.job = None;
+                    view.error = Some("質問を中止しました".into());
+                }
+                KeyCode::Esc => { sticky_view = None; comments_top = 0; }
+                KeyCode::PageUp => comments_top = comments_top.saturating_sub(10),
+                KeyCode::PageDown => comments_top = comments_top.saturating_add(10),
+                KeyCode::Char('y') if key.modifiers.is_empty() && stickies.has(&view.quote) => {
+                    if let Some((question, answer)) = stickies.answers().find_map(|(quote, pair)| (quote == &view.quote).then_some(pair))
+                        && let Some(quote) = quote_text(&message, &view.quote)
+                    {
+                        append_quote_draft(&mut input, &format!("{}\n質問: {question}\n\n回答:\n{}\n", sticky::quoted(quote), sticky::quoted(&answer)));
+                        sticky_view = None;
+                        workspace_only = false;
+                        composing = true;
+                    }
+                }
+                _ if view.job.is_some() || stickies.has(&view.quote) => {}
+                KeyCode::Enter if key.kind == KeyEventKind::Press && key.modifiers.is_empty() && !view.question.trim().is_empty() => {
+                    if let Some(error) = &stickies.error {
+                        view.error = Some(error.clone());
+                    } else if let Some(quote) = quote_text(&message, &view.quote) {
+                        view.error = None;
+                        view.job = Some(sticky::ask(quote.to_owned(), view.question.trim().to_owned()));
+                    }
+                }
+                KeyCode::Backspace => { view.question.pop(); }
+                KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !ch.is_control() && view.question.len() + ch.len_utf8() <= 8192 => view.question.push(ch),
+                _ => {}
             }
             continue;
         }
@@ -3576,6 +3688,23 @@ fn screen_loop(
             continue;
         }
 
+        if shortcut && chat.is_some() && workspace_view == Workspace::Comments
+            && matches!(key.code, KeyCode::Char('y' | 'z'))
+            && let Some(quote) = &quote_preview
+        {
+            if key.code == KeyCode::Char('y') {
+                if let Some(text) = quote_text(&message, quote) {
+                    append_quote_draft(&mut input, &format!("{}\n", sticky::quoted(text)));
+                    workspace_only = false;
+                    composing = true;
+                }
+            } else if !busy {
+                sticky_view = Some(sticky::View::new(quote.clone()));
+                comments_top = 0;
+            }
+            continue;
+        }
+
         if compact && workspace_only {
             if chat.is_some() && key.code == KeyCode::Char('i') && shortcut {
                 workspace_only = false;
@@ -3681,20 +3810,16 @@ fn screen_loop(
                 }
             }
 
-            (Some(index), KeyCode::Char('f')) if shortcut && !busy => {
-                if let (Some(chat), Some(anchor)) = (&chat, selection_anchor) {
+            (index, KeyCode::Char('f')) if shortcut && !busy => {
+                if let (Some(chat), Some(entry)) = (&chat, message.get(index.unwrap_or(selected))) {
                     if !input.text.is_empty() || !attachments.is_empty() || comments_unsaved {
                         editor_error = Some("分岐する前に下書き・未保存のコメントを整理してください".into());
                         continue;
                     }
-                    let entry = &message[index];
-                    let range = selected_range(&entry.text, text_width(&entry.role, viewport_width), anchor, (cursor.row, cursor.col));
-                    if let Some(range) = range.filter(|range| entry.text.get(range.clone()).is_some_and(|text| !text.trim().is_empty())) {
-                        let branch = Branch { parent: current_session.clone(), user: entry.role == Role::User, text: entry.text.clone(), range };
-                        match chat.requests.send(ChatRequest::Fork(branch)) {
-                            Ok(()) => busy = true,
-                            Err(_) => editor_error = Some("fx との接続が切れています".into()),
-                        }
+                    let branch = Branch { parent: current_session.clone(), user: entry.role == Role::User, text: entry.text.clone(), range: 0..0 };
+                    match chat.requests.send(ChatRequest::Fork(branch)) {
+                        Ok(()) => busy = true,
+                        Err(_) => editor_error = Some("fx との接続が切れています".into()),
                     }
                 }
             }
@@ -3737,6 +3862,7 @@ fn screen_loop(
                     });
                     if quote_preview.is_some() {
                         workspace_view = Workspace::Comments;
+                        workspace_only = compact;
                         comments_top = 0;
                     }
                 }
