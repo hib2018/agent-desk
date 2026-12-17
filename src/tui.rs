@@ -2650,9 +2650,9 @@ fn screen_loop(
                     append_section(&mut lines, width, "会話", "入力（i） / 会話へ（Esc）\n送信（Enter）\n会話を分岐（f）");
                 }
                 let quote_keys = if chat.is_some() {
-                    "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 範囲選択（v）\n引用を開く（Enter）\n返信の下書き（y） / 付箋（z）\nコメント（c）\n保存済みコメントを一括送信（b）"
+                    "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 範囲選択（v）\n原文をコピー（Y）\n引用を開く（Enter）\n返信の下書き（y） / 付箋（z）\nコメント（c）\n保存済みコメントを一括送信（b）"
                 } else {
-                    "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 範囲選択（v）\n引用を開く（Enter） / コメント（c）"
+                    "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 範囲選択（v）\n原文をコピー（Y）\n引用を開く（Enter） / コメント（c）"
                 };
                 append_section(&mut lines, width, "引用・コメント", quote_keys);
                 if chat.is_some() {
@@ -3396,6 +3396,25 @@ fn screen_loop(
         if !composing && draft.is_none() && send_preview.is_none() && key.kind == KeyEventKind::Press
             && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
         {
+            if key.code == KeyCode::Char('Y') && !history_area.is_empty() {
+                let text = message.get(opened.unwrap_or(selected)).and_then(|entry| {
+                    if let (Some(_), Some(anchor)) = (opened, selection_anchor) {
+                        let range = selected_range(&entry.text, text_width(&entry.role, viewport_width),
+                            anchor, (cursor.row, cursor.col))?;
+                        entry.text.get(range)
+                    } else {
+                        Some(entry.text.as_str())
+                    }
+                });
+                editor_error = Some(match text.filter(|text| !text.is_empty()) {
+                    Some(text) => match workspace::copy_text(text) {
+                        Ok(()) => "クリップボードにコピーしました".into(),
+                        Err(err) => format!("コピー: {err}"),
+                    },
+                    None => "コピーする本文がありません".into(),
+                });
+                continue;
+            }
             let document = match key.code {
                 KeyCode::Char('D') => Some(Ok(crate::leaf::Document::CodeDiff)),
                 KeyCode::Char('L') if !history_area.is_empty() => Some(crate::leaf::turn_text(
