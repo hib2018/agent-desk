@@ -5,6 +5,7 @@ use crate::attachment::{Attachment, MAX_ATTACHMENTS, MAX_IMAGE_BYTES};
 use crate::workspace::{self, NOTE_PATH, skill_name_char};
 use crate::fx::{FxSession, SessionHistory, PermissionRequest, PromptCancel, PromptEvent, PromptRejected, SessionInfo, ToolUpdate, terminal_text};
 use crate::{Message, Role};
+use crate::rex_edit::{ProgramStatus, State as RexState};
 use crossterm::{cursor::SetCursorStyle, execute};
 use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::style::{Modifier, Style, Color};
@@ -2159,6 +2160,7 @@ fn screen_loop(
     mut chat: Option<ChatConnection>,
 ) -> io::Result<bool> {
     let focus_style = terminal_focus_style();
+    let mut rex_status = chat.is_some().then(ProgramStatus::new);
     let mut workspace_view = Workspace::Home;
     let mut workspace_only = false;
     let mut compact = false;
@@ -2319,6 +2321,7 @@ fn screen_loop(
                         notices.push_back(notice);
                     }
                     Ok(ChatEvent::Started(cancel)) => {
+                        if let Some(status) = &mut rex_status { status.set(RexState::Working); }
                         if cancelling {
                             cancel.send()?;
                         } else {
@@ -2329,9 +2332,11 @@ fn screen_loop(
                         let choice = if cancelling {
                             None
                         } else {
+                            if let Some(status) = &mut rex_status { status.set(RexState::Permission); }
                             let ControlFlow::Continue(choice) = confirm_permission(terminal, &request, &mut quit_keys)? else {
                                 return Ok(busy);
                             };
+                            if choice.is_some() && let Some(status) = &mut rex_status { status.set(RexState::Working); }
                             choice
                         };
                         cancelling |= choice.is_none();
@@ -2358,6 +2363,7 @@ fn screen_loop(
                         busy = false;
                         match result {
                             Ok((id, history)) => {
+                                if let Some(status) = &mut rex_status { status.set(RexState::Idle); }
                                 current_session = id;
                                 tool_markers.clear();
                                 message = history.messages.into_iter().enumerate().map(|(id, item)| {
@@ -2427,6 +2433,13 @@ fn screen_loop(
                         }
                     }
                     Ok(ChatEvent::Done(result)) => {
+                        if let Some(status) = &mut rex_status {
+                            status.set(match &result {
+                                Ok(false) => RexState::Done,
+                                Ok(true) => RexState::Idle,
+                                Err(_) => RexState::Error,
+                            });
+                        }
                         busy = false;
                         turn_active = false;
                         prompt_cancel = None;

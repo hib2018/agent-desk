@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::fs;
-use std::io;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -57,6 +57,58 @@ pub(crate) fn anchor() -> Option<String> {
     std::env::var("REX_BLOCK")
         .ok()
         .filter(|id| id.starts_with("block:"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    Idle,
+    Working,
+    Permission,
+    Done,
+    Error,
+}
+
+pub(crate) struct ProgramStatus {
+    enabled: bool,
+    last: Option<State>,
+}
+
+impl ProgramStatus {
+    pub fn new() -> Self {
+        Self {
+            enabled: anchor().is_some() && io::stdout().is_terminal(),
+            last: None,
+        }
+    }
+
+    pub fn set(&mut self, state: State) {
+        if !self.enabled || self.last == Some(state) {
+            return;
+        }
+        let pairs = match state {
+            State::Idle => "state=idle",
+            State::Working => "state=working",
+            State::Permission => "state=blocked:kind=permission",
+            State::Done => "state=done",
+            State::Error => "state=error",
+        };
+        let mut output = io::stdout().lock();
+        // OSC 7501 には固定の状態だけを載せ、操作の詳細やチャット本文は渡さない。
+        if write!(output, "\x1b]7501;{pairs}:app=agent-desk\x1b\\")
+            .and_then(|()| output.flush())
+            .is_ok()
+        {
+            self.last = Some(state);
+        }
+    }
+}
+
+impl Drop for ProgramStatus {
+    fn drop(&mut self) {
+        if matches!(self.last, Some(State::Working | State::Permission)) {
+            self.set(State::Idle);
+        }
+    }
 }
 
 pub(crate) fn program_path(program: &str) -> Option<PathBuf> {
