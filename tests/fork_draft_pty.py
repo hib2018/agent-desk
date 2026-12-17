@@ -49,7 +49,10 @@ for line in sys.stdin:
         with open('loaded', 'a') as log:
             log.write(sid + '\n')
         assert sid in ('parent', 'child')
-        for message_id, text in [('source', 'source text'), ('tail', 'tail text')]:
+        messages = [('source', 'source text'), ('tail', 'tail text')]
+        if os.environ.get('MOCK_COPY'):
+            messages = [('source', '日本語 **太字**'), ('tail', '# 見出し\n\n`raw`')]
+        for message_id, text in messages:
             emit(method='session/update', params=dict(sessionId=sid, update=dict(
                 sessionUpdate='agent_message_chunk', messageId=message_id, content=dict(type='text', text=text))))
     if method == 'session/prompt':
@@ -111,7 +114,7 @@ else:
 """
 
 
-def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False):
+def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False, copy=False):
     with tempfile.TemporaryDirectory(prefix='agent-desk-fork-') as directory:
         root = Path(directory)
         mock = root / 'fx'
@@ -126,6 +129,10 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
             mock_nvim.write_text(f'#!{sys.executable}\nraise AssertionError("Neovim must be launched in Rex")\n')
             mock_nvim.chmod(0o700)
             (root / '.agent-desk-note.md').write_text('Original note\n')
+        if copy:
+            mock_copy = root / 'pbcopy'
+            mock_copy.write_text(f'#!{sys.executable}\nimport sys\nfrom pathlib import Path\nPath("clipboard").write_bytes(sys.stdin.buffer.read())\n')
+            mock_copy.chmod(0o700)
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 145, 0, 0))
         # PATH を偽の fx のみにして、失敗時も本物のモデルに接続しない。
@@ -137,7 +144,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                 stdin=slave, stdout=slave, stderr=slave,
                 env={**os.environ, 'PATH': directory, 'XDG_STATE_HOME': str(root / 'state'), 'TERM': 'xterm-256color',
                     'TERM_PROGRAM': 'rex' if rex else 'test', 'REX_BLOCK': 'block:parent' if rex else '',
-                    'MOCK_REX_FAIL': str(int(rex == 'fail')), 'MOCK_NOTE_TURN': '1' if note else ''})
+                    'MOCK_REX_FAIL': str(int(rex == 'fail')), 'MOCK_NOTE_TURN': '1' if note else '', 'MOCK_COPY': '1' if copy else ''})
         finally:
             os.close(slave)
         decoder = codecs.getincrementaldecoder('utf-8')()
@@ -186,7 +193,23 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
         try:
             wait_for(lambda screen: 'Ready' in screen and cursor_visible)
             assert (root / 'mock-started').exists()
-            if note:
+            if copy:
+                clipboard = root / 'clipboard'
+                send(b'draft Y stays')
+                wait_for(lambda screen: 'draft Y stays' in screen)
+                assert not clipboard.exists()
+                escape()
+                send(b'Y')
+                wait_for(lambda screen: 'クリップボードにコピーしました' in ''.join(screen.split()))
+                assert clipboard.read_bytes() == '# 見出し\n\n`raw`'.encode()
+                send(b'k\r')
+                wait_for(lambda screen: '日本語' in screen and '見出し' not in screen)
+                send(b'vlY')
+                wait_for(lambda _: clipboard.read_bytes() == '日本'.encode())
+                send(b'i')
+                wait_for(lambda screen: 'draft Y stays' in screen and cursor_visible)
+                assert not (root / 'prompts').exists()
+            elif note:
                 send(b'check ongoing note edit\r')
                 wait_for(lambda screen: 'thinking' in ''.join(screen.split()))
                 escape()
@@ -305,3 +328,5 @@ if __name__ == '__main__':
     test_fork_draft(executable, rex=True, note=True)
     test_fork_draft(executable, note=True)
     print('応答中の Rex Note 編集・保存反映・Rex 外の編集制限: OK')
+    test_fork_draft(executable, target='parent', copy=True)
+    print('発言の Markdown 原文・日本語の選択範囲をコピー: OK')
