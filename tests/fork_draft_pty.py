@@ -39,6 +39,7 @@ Path('mock-started').touch()
 def emit(**payload):
     print(json.dumps(dict(jsonrpc='2.0', **payload)), flush=True)
 
+status_turn = 0
 for line in sys.stdin:
     req = json.loads(line)
     method = req['method']
@@ -58,6 +59,27 @@ for line in sys.stdin:
     if method == 'session/prompt':
         with open('prompts', 'a') as log:
             log.write(json.dumps(req['params']) + '\n')
+        if os.environ.get('MOCK_STATUS'):
+            status_turn += 1
+            if status_turn == 2:
+                emit(id=req['id'], error=dict(code=-32000, message='private failure details'))
+                continue
+            sid = req['params']['sessionId']
+            emit(id=500, method='session/request_permission', params=dict(sessionId=sid,
+                toolCall=dict(toolCallId='sample', title='private tool details'),
+                options=[dict(optionId='once', name='Yes', kind='allow_once')]))
+            response = json.loads(sys.stdin.readline())
+            if status_turn == 1:
+                assert response['result']['outcome'] == {'outcome': 'selected', 'optionId': 'once'}
+                for text in ['one chunk', 'another chunk']:
+                    emit(method='session/update', params=dict(sessionId=sid, update=dict(
+                        sessionUpdate='agent_message_chunk', content=dict(type='text', text=text))))
+            else:
+                assert response['method'] == '$/cancel_request'
+                response = json.loads(sys.stdin.readline())
+                assert response['result']['outcome'] == {'outcome': 'cancelled'}
+                emit(id=req['id'], result={'stopReason': 'cancelled'})
+                continue
         if os.environ.get('MOCK_NOTE_TURN'):
             for marker, text in [('note-open', 'reply during edit'), ('note-finish', 'reply complete')]:
                 deadline = time.monotonic() + 8
@@ -114,7 +136,7 @@ else:
 """
 
 
-def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False, copy=False):
+def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False, copy=False, status=False):
     with tempfile.TemporaryDirectory(prefix='agent-desk-fork-') as directory:
         root = Path(directory)
         mock = root / 'fx'
@@ -144,11 +166,12 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                 stdin=slave, stdout=slave, stderr=slave,
                 env={**os.environ, 'PATH': directory, 'XDG_STATE_HOME': str(root / 'state'), 'TERM': 'xterm-256color',
                     'TERM_PROGRAM': 'rex' if rex else 'test', 'REX_BLOCK': 'block:parent' if rex else '',
-                    'MOCK_REX_FAIL': str(int(rex == 'fail')), 'MOCK_NOTE_TURN': '1' if note else '', 'MOCK_COPY': '1' if copy else ''})
+                    'MOCK_REX_FAIL': str(int(rex == 'fail')), 'MOCK_NOTE_TURN': '1' if note else '', 'MOCK_COPY': '1' if copy else '', 'MOCK_STATUS': '1' if status else ''})
         finally:
             os.close(slave)
         decoder = codecs.getincrementaldecoder('utf-8')()
-        token_pattern = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b(?!\[).|[^\x1b]')
+        token_pattern = re.compile(r'\x1b\][^\x1b\x07]*(?:\x1b\\|\x07)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b(?![\[\]]).|[^\x1b]')
+        statuses = []
         pending, x, y, cells = '', 1, 1, {}
         cursor_visible = False
 
@@ -171,6 +194,8 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                     value = token[0]
                     if position := re.fullmatch(r'\x1b\[(\d*);?(\d*)H', value):
                         y, x = (int(item or '1') for item in position.groups())
+                    elif value.startswith('\x1b]7501;'):
+                        statuses.append(value[7:-2])
                     elif value == '\x1b[2J':
                         cells.clear()
                     elif value in ('\x1b[?25l', '\x1b[?25h'):
@@ -193,7 +218,21 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
         try:
             wait_for(lambda screen: 'Ready' in screen and cursor_visible)
             assert (root / 'mock-started').exists()
-            if copy:
+            if status:
+                send(b'private prompt\r')
+                wait_for(lambda screen: 'private tool details' in screen)
+                send(b'1\r')
+                wait_for(lambda screen: 'another chunk' in screen and 'Ready' in screen)
+                send(b'fail\r')
+                wait_for(lambda screen: 'private failure details' in screen)
+                send(b'\r')
+                wait_for(lambda screen: 'private tool details' in screen)
+                send(b'\x1b')
+                wait_for(lambda screen: 'Cancelled' in screen and 'private tool details' not in screen)
+                expected = ['idle', 'working', 'blocked:kind=permission', 'working', 'done',
+                            'working', 'error', 'working', 'blocked:kind=permission', 'idle'] if rex else []
+                assert statuses == [f'state={state}:app=agent-desk' for state in expected], statuses
+            elif copy:
                 clipboard = root / 'clipboard'
                 send(b'draft Y stays')
                 wait_for(lambda screen: 'draft Y stays' in screen)
@@ -330,3 +369,6 @@ if __name__ == '__main__':
     print('応答中の Rex Note 編集・保存反映・Rex 外の編集制限: OK')
     test_fork_draft(executable, target='parent', copy=True)
     print('発言の Markdown 原文・日本語の選択範囲をコピー: OK')
+    test_fork_draft(executable, rex=True, status=True)
+    test_fork_draft(executable, status=True)
+    print('Rex OSC 7501 の状態遷移・中止・Rex 外で送信なし: OK')
