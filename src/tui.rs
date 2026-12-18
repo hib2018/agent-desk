@@ -3,7 +3,7 @@ mod sticky;
 
 use crate::attachment::{Attachment, MAX_ATTACHMENTS, MAX_IMAGE_BYTES};
 use crate::workspace::{self, NOTE_PATH, skill_name_char};
-use crate::fx::{FxSession, SessionHistory, PermissionRequest, PromptCancel, PromptEvent, PromptRejected, SessionInfo, ToolUpdate, terminal_text};
+use crate::fx::{FxSession, ModelOptions, SessionHistory, PermissionRequest, PromptCancel, PromptEvent, PromptRejected, SessionInfo, ToolUpdate, terminal_text};
 use crate::{Message, Role};
 use crate::rex_edit::{ProgramStatus, State as RexState};
 use crossterm::{cursor::SetCursorStyle, execute};
@@ -34,6 +34,7 @@ enum ChatEvent {
     Done(Result<bool, String>),
     Sessions(Result<(Vec<SessionRow>, usize), String>),
     ForkTab(Result<(), String>),
+    ModelChanged(Result<ModelOptions, String>),
     Switched(Result<(String, SessionHistory), String>, SessionSwitch),
 }
 
@@ -128,6 +129,7 @@ enum ChatRequest {
     ListSessions,
     SwitchSession(Option<String>, SessionSwitch),
     Fork(Branch),
+    SetModel(String),
 }
 
 struct ChatConnection {
@@ -258,6 +260,11 @@ pub fn run_chat(target: Option<String>) -> Result<(), Box<dyn std::error::Error>
                     if outgoing.send(ChatEvent::Sessions(result)).is_err() {
                         break;
                     }
+                    continue;
+                }
+                ChatRequest::SetModel(id) => {
+                    let result = session.set_model(&id).map_err(|err| err.to_string());
+                    if outgoing.send(ChatEvent::ModelChanged(result)).is_err() { break; }
                     continue;
                 }
                 ChatRequest::Fork(branch) => {
@@ -2017,6 +2024,7 @@ enum Workspace {
     Activity,
     Sessions,
     Skills,
+    Models,
     Note,
     Git,
     Spec,
@@ -2169,6 +2177,9 @@ fn screen_loop(
     let mut skill_diagnostics: Option<String> = None;
     let mut skills = Vec::new();
     let mut skill_selected: usize = 0;
+    let mut models = None::<ModelOptions>;
+    let mut model_selected = 0usize;
+    let mut model_error = None::<String>;
     let mut extra_top = 0usize;
     let mut git_text = String::new();
     let mut push_pending = false;
@@ -2359,12 +2370,25 @@ fn screen_loop(
                         busy = false;
                         editor_error = Some(terminal_text(&result.err().unwrap_or_else(|| "分岐先を Rex の別タブで開きました".into())));
                     }
+                    Ok(ChatEvent::ModelChanged(result)) => {
+                        busy = false;
+                        match result {
+                            Ok(options) => {
+                                model_selected = options.choices.iter().position(|id| *id == options.current).unwrap_or(0);
+                                models = Some(options);
+                                model_error = None;
+                            }
+                            Err(err) => model_error = Some(terminal_text(&err)),
+                        }
+                    }
                     Ok(ChatEvent::Switched(result, intent)) => {
                         busy = false;
                         match result {
                             Ok((id, history)) => {
                                 if let Some(status) = &mut rex_status { status.set(RexState::Idle); }
                                 current_session = id;
+                                models = history.model;
+                                model_error = None;
                                 tool_markers.clear();
                                 message = history.messages.into_iter().enumerate().map(|(id, item)| {
                                     if !item.markers.is_empty() { tool_markers.insert(id, item.markers); }
@@ -2548,7 +2572,7 @@ fn screen_loop(
             compact = frame.area().width < SPLIT_MIN_WIDTH;
             if !compact { workspace_only = false; }
             let needs_workspace = send_preview.is_some() || draft.is_some() || sticky_view.is_some() || push_pending
-                || commit_job.is_some() || matches!(workspace_view, Workspace::Skills | Workspace::Sessions);
+                || commit_job.is_some() || matches!(workspace_view, Workspace::Skills | Workspace::Sessions | Workspace::Models);
             let [area, workspace] = pane_areas(frame.area(), workspace_only || needs_workspace);
 
             let area = area.inner(Margin::new(1, 0));
@@ -2715,6 +2739,26 @@ fn screen_loop(
                 extra_top = extra_top.min(lines.len().saturating_sub(height));
                 let visible: Vec<_> = lines.into_iter().skip(extra_top).take(height).collect();
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
+            } else if workspace_view == Workspace::Models {
+                let block = workspace_panel("モデル（Enter: 切替 / Esc: 戻る）");
+                let inner = block.inner(workspace);
+                let width = usize::from(inner.width).max(1);
+                let mut lines = Vec::new();
+                if let Some(options) = &models {
+                    lines.extend(panel_lines(&format!("現在: {}", terminal_text(&options.current)), width));
+                    if busy { lines.push(Line::raw("処理中はモデルを切り替えられません")); }
+                    if let Some(err) = &model_error { lines.extend(panel_lines(err, width)); }
+                    let room = usize::from(inner.height).saturating_sub(lines.len());
+                    let top = model_selected.saturating_sub(room.saturating_sub(1));
+                    lines.extend(options.choices.iter().enumerate().skip(top).take(room).map(|(index, id)| {
+                        let marker = if id == &options.current { "● " } else { "  " };
+                        let line = Line::raw(format!("{marker}{}", terminal_text(id)));
+                        if index == model_selected { line.style(focus_style) } else { line }
+                    }));
+                } else {
+                    lines.extend(panel_lines("このセッションはモデル切り替えに対応していません。", width));
+                }
+                frame.render_widget(Paragraph::new(lines).block(block), workspace);
             } else if workspace_view == Workspace::Skills {
                 let block = workspace_panel("スキル候補（Tab: 追加 / ?: 診断 / Esc: 戻る）");
                 let inner = block.inner(workspace);
@@ -3140,6 +3184,13 @@ fn screen_loop(
                             spec.navigate(mouse.kind == MouseEventKind::ScrollDown, count);
                             continue;
                         }
+                        Workspace::Models => {
+                            if let Some(options) = &models {
+                                scroll(&mut model_selected, count);
+                                model_selected = model_selected.min(options.choices.len().saturating_sub(1));
+                            }
+                            continue;
+                        }
                         Workspace::Skills | Workspace::Note | Workspace::Git => &mut extra_top,
                     };
                     scroll(offset, 3 * count);
@@ -3248,6 +3299,32 @@ fn screen_loop(
                 KeyCode::PageUp | KeyCode::PageDown => {}
                 _ => continue,
             }
+        }
+
+        if workspace_view == Workspace::Models {
+            if key.modifiers.is_empty() {
+                match key.code {
+                    KeyCode::Esc => { workspace_view = Workspace::Home; workspace_only = false; }
+                    KeyCode::Up | KeyCode::Char('k') => model_selected = model_selected.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if let Some(options) = &models {
+                            model_selected = (model_selected + 1).min(options.choices.len().saturating_sub(1));
+                        }
+                    }
+                    KeyCode::Enter if !busy && key.kind == KeyEventKind::Press => {
+                        if let (Some(chat), Some(options)) = (&chat, &models)
+                            && let Some(id) = options.choices.get(model_selected).filter(|id| *id != &options.current)
+                        {
+                            match chat.requests.send(ChatRequest::SetModel(id.clone())) {
+                                Ok(()) => { busy = true; model_error = None; }
+                                Err(_) => model_error = Some("fx との接続が切れています".into()),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
         }
 
         if workspace_view == Workspace::Skills {
@@ -3409,6 +3486,13 @@ fn screen_loop(
         if !composing && draft.is_none() && send_preview.is_none() && key.kind == KeyEventKind::Press
             && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
         {
+            if key.code == KeyCode::Char('M') && chat.is_some() {
+                model_selected = models.as_ref().and_then(|options| options.choices.iter().position(|id| *id == options.current)).unwrap_or(0);
+                model_error = None;
+                workspace_view = Workspace::Models;
+                workspace_only = compact;
+                continue;
+            }
             if key.code == KeyCode::Char('Y') && !history_area.is_empty() {
                 let text = message.get(opened.unwrap_or(selected)).and_then(|entry| {
                     if let (Some(_), Some(anchor)) = (opened, selection_anchor) {

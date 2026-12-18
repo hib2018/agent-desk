@@ -248,8 +248,40 @@ pub struct HistoryMessage {
     message_id: Option<String>,
 }
 
+pub struct ModelOptions {
+    pub current: String,
+    pub choices: Vec<String>,
+}
+
+impl ModelOptions {
+    fn parse(result: &Value) -> Option<Self> {
+        let model = result["configOptions"].as_array()?.iter()
+            .find(|option| option["id"] == "model" && option["type"] == "select")?;
+        let current = model["currentValue"].as_str()?.to_owned();
+        let mut seen = HashSet::new();
+        let choices = model["options"].as_array()?.iter().filter_map(|option| option["value"].as_str())
+            .filter(|id| !id.is_empty() && seen.insert(*id)).map(str::to_owned).collect::<Vec<_>>();
+        (!current.is_empty() && !choices.is_empty()).then_some(Self { current, choices })
+    }
+}
+
+#[test]
+fn model_options_use_only_the_reported_model_choices() {
+    assert!(ModelOptions::parse(&json!({})).is_none());
+    let result = json!({ "configOptions": [
+        { "id": "provider", "type": "select", "currentValue": "codex", "options": [{ "value": "codex" }] },
+        { "id": "model", "type": "select", "currentValue": "one", "options": [
+            { "value": "one" }, { "value": "one" }, { "value": "two" }, { "value": 3 }
+        ] }
+    ] });
+    let options = ModelOptions::parse(&result).unwrap();
+    assert_eq!(options.current, "one");
+    assert_eq!(options.choices, ["one", "two"]);
+}
+
 #[derive(Default)]
 pub struct SessionHistory {
+    pub model: Option<ModelOptions>,
     pub messages: Vec<HistoryMessage>,
     pub tools: VecDeque<ToolUpdate>,
 }
@@ -389,15 +421,15 @@ impl FxSession {
         let request_id = self.take_request_id();
         let mut history = SessionHistory::default();
         let mut after_tool = false;
-        let id = match target {
-            None => new_session(&mut *lock_input(&self.input)?, &mut self.reader, request_id,
-                &self.capabilities, self.session_instructions.as_deref())?,
+        let result = match &target {
+            None => session_request(&mut *lock_input(&self.input)?, &mut self.reader, request_id,
+                "session/new", new_session_params(&current_cwd()?, &self.capabilities, self.session_instructions.as_deref()), |_| {})?,
             Some(id) => {
                 let params = json!({ "sessionId": id, "cwd": current_cwd()?, "mcpServers": [] });
                 session_request(&mut *lock_input(&self.input)?, &mut self.reader, request_id,
                     "session/load", params, |params| {
-                        if params["sessionId"].as_str() != Some(&id) { return; }
-                        replay_message(&mut history.messages, &mut after_tool, &id, params);
+                        if params["sessionId"].as_str() != Some(id.as_str()) { return; }
+                        replay_message(&mut history.messages, &mut after_tool, id, params);
                         let update = &params["update"];
                         if matches!(update["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update"))
                             && let Some(tool) = ToolUpdate::parse(update)
@@ -405,12 +437,23 @@ impl FxSession {
                             if history.tools.len() >= 200 { history.tools.pop_front(); }
                             history.tools.push_back(tool);
                         }
-                    })?;
-                id
+                    })?
             }
         };
-        self.session_id = id;
+        history.model = ModelOptions::parse(&result);
+        self.session_id = match target {
+            Some(id) => id,
+            None => result["sessionId"].as_str().filter(|id| !id.is_empty()).ok_or("セッション ID がありません")?.to_owned(),
+        };
         Ok(history)
+    }
+
+    pub fn set_model(&mut self, id: &str) -> Result<ModelOptions, Box<dyn Error>> {
+        let request_id = self.take_request_id();
+        let params = json!({ "sessionId": self.session_id, "configId": "model", "value": id });
+        let result = session_request(&mut *lock_input(&self.input)?, &mut self.reader, request_id,
+            "session/set_config_option", params, |_| {})?;
+        ModelOptions::parse(&result).ok_or_else(|| "fx の応答にモデル設定がありません".into())
     }
 
     fn take_request_id(&mut self) -> u64 {
@@ -569,19 +612,6 @@ fn initialize(
 fn current_cwd() -> Result<String, Box<dyn Error>> {
     Ok(std::env::current_dir()?.into_os_string().into_string()
         .map_err(|_| "現在のディレクトリをUTF-8に変換できない")?)
-}
-
-fn new_session(
-    input: &mut ChildStdin,
-    reader: &mut BufReader<ChildStdout>,
-    id: u64,
-    capabilities: &Value,
-    instructions: Option<&str>,
-) -> Result<String, Box<dyn Error>> {
-    let params = new_session_params(&current_cwd()?, capabilities, instructions);
-    let result = session_request(input, reader, id, "session/new", params, |_| {})?;
-    result["sessionId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned)
-        .ok_or_else(|| "セッション ID がありません".into())
 }
 
 fn new_session_params(cwd: &str, capabilities: &Value, instructions: Option<&str>) -> Value {

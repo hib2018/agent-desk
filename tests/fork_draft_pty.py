@@ -40,9 +40,27 @@ def emit(**payload):
     print(json.dumps(dict(jsonrpc='2.0', **payload)), flush=True)
 
 status_turn = 0
+current_model = 'model-a'
+
+def model_config():
+    return {'configOptions': [{'id': 'model', 'type': 'select', 'currentValue': current_model,
+        'options': [{'value': mid} for mid in ['model-a', 'model-b', 'model-rejected']]}]}
+
 for line in sys.stdin:
     req = json.loads(line)
     method = req['method']
+    if method == 'session/set_config_option':
+        assert os.environ.get('MOCK_MODELS')
+        params = req['params']
+        assert params['sessionId'] == 'parent' and params['configId'] == 'model'
+        with open('model-changes', 'a') as log:
+            log.write(params['value'] + '\n')
+        if params['value'] == 'model-rejected':
+            emit(id=req['id'], error=dict(code=-32602, message='model not available'))
+        else:
+            current_model = params['value']
+            emit(id=req['id'], result=model_config())
+        continue
     if method == 'session/new':
         Path('new-session').touch()
     if method == 'session/load':
@@ -98,6 +116,10 @@ for line in sys.stdin:
         'session/load': {},
         'session/prompt': {'stopReason': 'end_turn'},
     }[method]
+    if os.environ.get('MOCK_MODELS') and method in ('session/new', 'session/load'):
+        result.update(model_config())
+    if os.environ.get('MOCK_MODELS') and method == 'session/prompt':
+        assert current_model == 'model-b'
     emit(id=req['id'], result=result)
 '''
 
@@ -136,7 +158,7 @@ else:
 """
 
 
-def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False, copy=False, status=False):
+def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False, copy=False, status=False, models=False):
     with tempfile.TemporaryDirectory(prefix='agent-desk-fork-') as directory:
         root = Path(directory)
         mock = root / 'fx'
@@ -166,7 +188,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                 stdin=slave, stdout=slave, stderr=slave,
                 env={**os.environ, 'PATH': directory, 'XDG_STATE_HOME': str(root / 'state'), 'TERM': 'xterm-256color',
                     'TERM_PROGRAM': 'rex' if rex else 'test', 'REX_BLOCK': 'block:parent' if rex else '',
-                    'MOCK_REX_FAIL': str(int(rex == 'fail')), 'MOCK_NOTE_TURN': '1' if note else '', 'MOCK_COPY': '1' if copy else '', 'MOCK_STATUS': '1' if status else ''})
+                    'MOCK_REX_FAIL': str(int(rex == 'fail')), 'MOCK_NOTE_TURN': '1' if note else '', 'MOCK_COPY': '1' if copy else '', 'MOCK_STATUS': '1' if status else '', 'MOCK_MODELS': '1' if models else ''})
         finally:
             os.close(slave)
         decoder = codecs.getincrementaldecoder('utf-8')()
@@ -218,7 +240,31 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
         try:
             wait_for(lambda screen: 'Ready' in screen and cursor_visible)
             assert (root / 'mock-started').exists()
-            if status:
+            if models:
+                wait_for(lambda screen: 'tail text' in screen and cursor_visible)
+                send(b'keep this draft')
+                wait_for(lambda screen: 'keep this draft' in screen)
+                escape()
+                send(b'M')
+                wait_for(lambda screen: '現在:model-a' in ''.join(screen.split()) and 'model-b' in screen)
+                send(b'j\r')
+                wait_for(lambda screen: '現在:model-b' in ''.join(screen.split()))
+                send(b'j\r')
+                wait_for(lambda screen: 'model not available' in screen)
+                assert '現在:model-b' in ''.join(''.join(cells.get((row, col), '') for row in range(1, 29) for col in range(1, 146)).split())
+                assert (root / 'model-changes').read_text().splitlines() == ['model-b', 'model-rejected']
+                assert (root / 'loaded').read_text().splitlines() == ['parent']
+                assert not (root / 'prompts').exists()
+                send(b'\x1b')
+                wait_for(lambda screen: 'モデル（Enter' not in screen)
+                send(b'i')
+                wait_for(lambda screen: 'keep this draft' in screen and cursor_visible)
+                send(b'\r')
+                prompts = root / 'prompts'
+                wait_for(lambda _: prompts.exists() and prompts.stat().st_size > 0)
+                [sent] = [json.loads(line) for line in prompts.read_text().splitlines()]
+                assert sent['sessionId'] == 'parent' and sent['prompt'][0]['text'] == 'keep this draft'
+            elif status:
                 send(b'private prompt\r')
                 wait_for(lambda screen: 'private tool details' in screen)
                 send(b'1\r')
@@ -372,3 +418,5 @@ if __name__ == '__main__':
     test_fork_draft(executable, rex=True, status=True)
     test_fork_draft(executable, status=True)
     print('Rex OSC 7501 の状態遷移・中止・Rex 外で送信なし: OK')
+    test_fork_draft(executable, target='parent', models=True)
+    print('モデル切替・失敗時の保持・下書きとセッションの維持: OK')
