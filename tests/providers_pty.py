@@ -427,6 +427,11 @@ def test_providers(executable, fail=False, handoff=False, fx_only=False):
                 test_handoff()
                 stop()
                 return
+            if fail:
+                (root / 'keep.png').write_bytes(b'\x89PNG\r\n\x1a\nTEST')
+                send(b'\x1b[200~keep.png\x1b[201~')
+                wait_for('keep.png')
+                (root / 'keep.png').unlink()
             send(b'KeepThisDraft')
             wait_for('KeepThisDraft')
             sessions('＋ 新規会話 · fx  Tab 切替', '● FxSession')
@@ -457,6 +462,8 @@ def test_providers(executable, fail=False, handoff=False, fx_only=False):
                 send(b'\r')
                 wait_for('FxReply', 'Ready')
                 assert (root / 'fx-prompts').read_text().splitlines() == ['KeepThisDraft']
+                _, image = json.loads((root / 'fx-blocks').read_text())
+                assert image['type'] == 'image' and image['data'] == 'iVBORw0KGgpURVNU', image
                 assert not (root / 'pi-prompts').exists()
             else:
                 screen = wait_for('Ready', cursor=True)

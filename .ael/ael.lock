@@ -10,7 +10,7 @@
     "invariant.handoff_requires_confirmation": {
       "verifier_files": {
         "tests/providers_pty.py": {
-          "content_hash": "54d2b7964ec3a736147d8b4d52c7664fa13fab0ad7c56b0dc23daa5dab7d5e81"
+          "content_hash": "2741f4412c6bad6d9efe1771c84cecae83277e9d3d4ee44b20cebecb8ae7bc91"
         }
       }
     },
