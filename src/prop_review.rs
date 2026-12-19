@@ -144,6 +144,68 @@ impl Review {
         })
     }
 
+    // この画面が保存した形式だけを読み戻し、項目順や判定の不一致は許容しない。
+    pub fn reopen(root: &Path, name: &str) -> io::Result<Self> {
+        let mut review = Self::open(root, name)?;
+        let result = read_text(&review_dir(root, name)?.join(RESULT))?;
+        let mut lines = result.lines();
+        for item in &mut review.items {
+            let invalid = || io::Error::other("提案と保存結果が一致しません");
+            if lines.next() != Some(&item.topic) {
+                return Err(invalid());
+            }
+            item.answer = match lines
+                .next()
+                .and_then(|line| line.strip_prefix("Approval/Comment:"))
+            {
+                Some("Approved") => Answer::Approved,
+                Some("") => Answer::Pending,
+                Some(value) => Answer::Comment(serde_json::from_str(
+                    value.strip_prefix("Comment: ").ok_or_else(invalid)?,
+                )?),
+                None => return Err(invalid()),
+            };
+            if lines.next() != Some("") {
+                return Err(invalid());
+            }
+        }
+        if result != review.result_text()? {
+            return Err(io::Error::other("保存結果の形式が異なります"));
+        }
+        review.saved = true;
+        Ok(review)
+    }
+
+    pub fn fingerprint(&self, root: &Path, prompt: &str) -> io::Result<String> {
+        let path = review_dir(root, &self.name)?;
+        self.check_source(&path)?;
+        let result = self.result_text()?;
+        if !self.saved || result != read_text(&path.join(RESULT))? {
+            return Err(io::Error::other("保存後にレビュー結果が変わりました"));
+        }
+        let payload = serde_json::to_vec(&(&self.name, &self.source, result, prompt))?;
+        // -w を指定せず、会話本文を Git オブジェクトとして保存しない。
+        let mut child = Command::new("git")
+            .current_dir(root)
+            .args(["hash-object", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let written = child.stdin.take().unwrap().write_all(&payload);
+        let output = child.wait_with_output()?;
+        written?;
+        if !output.status.success() {
+            return Err(io::Error::other("提案の版を確認できません"));
+        }
+        let digest = String::from_utf8(output.stdout).map_err(io::Error::other)?;
+        let digest = digest.trim();
+        if !matches!(digest.len(), 40 | 64) || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::other("不正な Git ハッシュです"));
+        }
+        Ok(digest.to_owned())
+    }
+
     fn check_source(&self, path: &Path) -> io::Result<()> {
         if read_text(&path.join(PROPOSAL))? != self.source {
             return Err(io::Error::other(
@@ -343,6 +405,10 @@ fn saves_compatible_results_without_replacing_an_existing_or_stale_review() {
         io::ErrorKind::AlreadyExists
     );
     assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+    let reopened = Review::reopen(&root, "review.123").unwrap();
+    let digest = review.fingerprint(&root, "依頼").unwrap();
+    assert_eq!(reopened.fingerprint(&root, "依頼").unwrap(), digest);
+    assert_ne!(reopened.fingerprint(&root, "別の依頼").unwrap(), digest);
     assert!(list(&root).unwrap().is_empty());
     let prompt = review.request(&root).unwrap();
     assert!(

@@ -68,8 +68,13 @@ for line in sys.stdin:
         sid = req['params']['sessionId']
         with open('loaded', 'a') as log:
             log.write(sid + '\n')
-        assert sid in ('parent', 'child')
+        assert sid in ('parent', 'child', 'initial')
         messages = [('source', 'source text'), ('tail', 'tail text')]
+        if os.environ.get('MOCK_REVIEW'):
+            prompt = json.loads(Path('prompts').read_text())['prompt'][0]['text']
+            emit(method='session/update', params=dict(sessionId=sid, update=dict(
+                sessionUpdate='user_message_chunk', messageId='req', content=dict(type='text', text=prompt))))
+            messages = [('reply', 'replayed ' + sid)]
         if os.environ.get('MOCK_COPY'):
             messages = [('source', '日本語 **太字**'), ('tail', '# 見出し\n\n`raw`')]
         for message_id, text in messages:
@@ -81,6 +86,9 @@ for line in sys.stdin:
         if os.environ.get('MOCK_REVIEW') == 'reject':
             emit(id=req['id'], error=dict(code=-32000, message='review rejected'))
             continue
+        if os.environ.get('MOCK_REVIEW') in ('implement', 'revise'):
+            emit(method='session/update', params=dict(sessionId=req['params']['sessionId'], update=dict(
+                sessionUpdate='agent_message_chunk', content=dict(type='text', text='review reply'))))
         if os.environ.get('MOCK_STATUS'):
             status_turn += 1
             if status_turn == 2:
@@ -111,6 +119,8 @@ for line in sys.stdin:
                 emit(method='session/update', params=dict(sessionId=req['params']['sessionId'], update=dict(
                     sessionUpdate='agent_message_chunk', content=dict(type='text', text=text + '\n'))))
     sessions = [{'sessionId': 'parent', 'cwd': os.getcwd(), 'title': 'Parent'}]
+    if os.environ.get('MOCK_REVIEW'):
+        sessions.append({'sessionId': 'initial', 'cwd': os.getcwd(), 'title': 'Original'})
     if Path(os.environ['XDG_STATE_HOME'], 'agent-desk/child.branch.json').exists():
         sessions.append({'sessionId': 'child', 'cwd': os.getcwd(), 'title': 'Child'})
     result = {
@@ -176,6 +186,8 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
             folder.mkdir(parents=True)
             proposal = folder / 'proposal.txt'
             source = 'Check panel\nApproval/Comment:\n\nAdd tests\nApproval/Comment:\n\n'
+            if review == 'revise':
+                source = source.replace('Check panel', 'Check panel ' + '長い提案' * 240 + ' ENDDETAIL')
             proposal.write_text(source)
         if rex:
             mock_rex = root / 'rex'
@@ -201,7 +213,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                 stdin=slave, stdout=slave, stderr=slave,
                 env={**os.environ, 'PATH': directory, 'XDG_STATE_HOME': str(root / 'state'), 'TERM': 'xterm-256color',
                     'TERM_PROGRAM': 'rex' if rex else 'test', 'REX_BLOCK': 'block:parent' if rex else '',
-                    'MOCK_REVIEW': str(review), 'MOCK_REX_FAIL': str(int(rex == 'fail')), 'MOCK_NOTE_TURN': '1' if note else '', 'MOCK_COPY': '1' if copy else '', 'MOCK_STATUS': '1' if status else '', 'MOCK_MODELS': '1' if models else ''})
+                    'MOCK_REVIEW': review or '', 'MOCK_REX_FAIL': str(int(rex == 'fail')), 'MOCK_NOTE_TURN': '1' if note else '', 'MOCK_COPY': '1' if copy else '', 'MOCK_STATUS': '1' if status else '', 'MOCK_MODELS': '1' if models else ''})
         finally:
             os.close(slave)
         decoder = codecs.getincrementaldecoder('utf-8')()
@@ -265,6 +277,10 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                 wait_for(lambda screen: 'review.123' in screen)
                 send(b'\r')
                 wait_for(lambda screen: 'Check panel' in screen)
+                if review == 'revise':
+                    wait_for(lambda screen: '…' in screen and 'PgUp/PgDn' in screen and 'ENDDETAIL' not in screen)
+                    send(b'\x1b[6~' * 15)
+                    wait_for(lambda screen: 'ENDDETAIL' in screen)
                 send(b'ajas\r' if review == 'implement' else b'ajcfix wording\rs\r')
                 wait_for(lambda screen: 'この会話で続ける' in ''.join(screen.split()))
                 assert not prompts.exists()
@@ -273,7 +289,10 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                 send(b'\x1b')
                 wait_for(lambda screen: 'この会話で続ける' in ''.join(screen.split()))
                 send(b'ytry narrow layout\r')
-                wait_for(lambda screen: '送信確認' in ''.join(screen.split()) and 'try narrow layout' in screen)
+                wait_for(lambda screen: '送信確認' in ''.join(screen.split()))
+                if review == 'revise':
+                    send(b'\x1b[6~' * 12)
+                wait_for(lambda screen: 'try narrow layout' in screen)
                 assert not prompts.exists()
                 if review == 'implement':
                     proposal.write_text(source.replace('panel', 'other'))
@@ -291,7 +310,45 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                     send(b'\r\r')
                     wait_for(lambda screen: '送信確認' in ''.join(screen.split()))
                 else:
-                    wait_for(lambda screen: prompts.exists() and prompts.stat().st_size and 'Ready' in screen and 'keep draft' in screen)
+                    wait_for(lambda screen: '提案を紐づけました' in ''.join(screen.split()) and 'keep draft' in screen)
+                    send(b'R')
+                    wait_for(lambda screen: '動作未確認' in ''.join(screen.split()) and '2/2' in ''.join(screen.split()))
+                    send(b'kvmanual check passed\r')
+                    wait_for(lambda screen: 'manual check passed' in screen and '1/2' in ''.join(screen.split()))
+                    send(b'd')
+                    wait_for(lambda screen: '仕様差分·AEL' in ''.join(screen.split()))
+                    send(b'R')
+                    wait_for(lambda screen: 'manual check passed' in screen and '1/2' in ''.join(screen.split()))
+                    send(b'a')
+                    wait_for(lambda screen: 'アクティビティ' in ''.join(screen.split()))
+                    send(b'R')
+                    wait_for(lambda screen: 'manual check passed' in screen and '1/2' in ''.join(screen.split()))
+                    send(b'q')
+                    wait_for(lambda screen: cursor_visible and 'manual check passed' in screen)
+                    send(b'\x1b[A' * (40 if review == 'revise' else 9))
+                    wait_for(lambda screen: 'keep draft' in screen)
+                    escape()
+                    send(b's')
+                    wait_for(lambda screen: 'Original' in screen)
+                    send(b'j\r\r')
+                    wait_for(lambda screen: 'replayed parent' in screen and cursor_visible)
+                    escape()
+                    send(b'R')
+                    wait_for(lambda screen: '未紐づけ' in ''.join(screen.split()))
+                    send(b's')
+                    wait_for(lambda screen: 'Original' in screen)
+                    send(b'jj\r')
+                    wait_for(lambda screen: 'replayed initial' in screen and cursor_visible)
+                    escape()
+                    send(b'R')
+                    wait_for(lambda screen: 'manual check passed' in screen)
+                    send(b'\x1b')
+                    wait_for(lambda screen: 'manual check passed' not in screen)
+                    proposal.write_text(source.replace('panel', 'other'))
+                    send(b'R')
+                    wait_for(lambda screen: '未紐づけ' in ''.join(screen.split()))
+                if review == 'reject':
+                    assert not list((root / 'state/agent-desk').glob('*.turn-*.json'))
                 [sent] = [json.loads(line) for line in prompts.read_text().splitlines()]
                 text = sent['prompt'][0]['text']
                 assert sent['sessionId'] == 'initial' and 'keep draft' not in text and 'try narrow layout' in text

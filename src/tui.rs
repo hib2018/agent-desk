@@ -1329,18 +1329,14 @@ fn home_cards(
         quotes.push(("b", "保存済みコメントを一括送信"));
     }
     home_shortcuts(&mut lines, width, Color::Magenta, "引用・コメント", &quotes);
-    home_shortcuts(
-        &mut lines,
-        width,
-        Color::Green,
-        "プレビュー・コード",
-        &[
-            ("D", "Leaf 差分"),
-            ("L", "Leaf 応答"),
-            ("g", "コード位置を開く"),
-            ("o", "リンク・画像"),
-        ],
-    );
+    let preview = [
+        ("D", "Leaf 差分"),
+        ("L", "Leaf 応答"),
+        ("g", "コード位置を開く"),
+        ("o", "リンク・画像"),
+        ("R", "元の提案を確認"),
+    ];
+    home_shortcuts(&mut lines, width, Color::Green, "プレビュー・コード", if live { &preview } else { &preview[..4] });
     home_shortcuts(
         &mut lines,
         width,
@@ -2416,6 +2412,7 @@ struct SpecView {
     detail_top: usize,
     message: Option<String>,
     job: Option<mpsc::Receiver<SpecUpdate>>,
+    preferred_entity: Option<String>,
 }
 
 impl SpecView {
@@ -2443,8 +2440,14 @@ impl SpecView {
         let Some(result) = self.job.as_ref().map(mpsc::Receiver::try_recv) else { return; };
         self.message = match result {
             Ok(SpecUpdate::Review(result)) => match result {
-                Ok(review) => { self.review = Some(review); None }
-                Err(err) => Some(format!("AEL 差分の取得に失敗: {err}")),
+                Ok(review) => {
+                    self.review = Some(review);
+                    if let Some(key) = self.preferred_entity.take()
+                        && let Some(index) = self.report().and_then(|r| r.rows.iter().position(|row| row.entity.as_ref() == Some(&key)))
+                    { self.selected = index; }
+                    None
+                }
+                Err(err) => { self.preferred_entity = None; Some(format!("AEL 差分の取得に失敗: {err}")) }
             },
             Ok(SpecUpdate::Anchor(index, result)) => {
                 let message = match result {
@@ -2851,6 +2854,12 @@ fn screen_loop(
                             match result {
                                 Ok(was_cancelled) => {
                                     cancelled = was_cancelled;
+                                    if !was_cancelled {
+                                        editor_error = Some(match proposal_review.link_turn(&current_session, &message, turn_message) {
+                                            Ok(()) => "提案を紐づけました · R で確認".into(),
+                                            Err(err) => format!("応答完了 · 提案は未紐づけ: {}", terminal_text(&err.to_string())),
+                                        });
+                                    }
                                     proposal_review = review::ReviewPane::default();
                                 }
                                 Err(err) => {
@@ -2968,7 +2977,7 @@ fn screen_loop(
             compact = frame.area().width < SPLIT_MIN_WIDTH;
             if !compact { workspace_only = false; }
             let needs_workspace = send_preview.is_some() || draft.is_some() || sticky_view.is_some() || push_pending
-                || commit_job.is_some() || matches!(workspace_view, Workspace::Skills | Workspace::Sessions | Workspace::Models);
+                || commit_job.is_some() || matches!(workspace_view, Workspace::Skills | Workspace::Sessions | Workspace::Models | Workspace::Review);
             let [area, workspace] = pane_areas(frame.area(), workspace_only || needs_workspace);
 
             let area = area.inner(Margin::new(1, 0));
@@ -3936,6 +3945,37 @@ fn screen_loop(
         }
 
         if workspace_view == Workspace::Review {
+            if proposal_review.inspecting() && key.kind == KeyEventKind::Press
+                && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+            {
+                match key.code {
+                    KeyCode::Char('D') => {
+                        editor_error = open_leaf(terminal, chat.is_some(), busy, &mut leaf_job, crate::leaf::Document::CodeDiff)?;
+                        continue;
+                    }
+                    KeyCode::Char('d') => {
+                        spec.preferred_entity = proposal_review.spec_key();
+                        spec.refresh();
+                        workspace_view = Workspace::Spec;
+                        continue;
+                    }
+                    KeyCode::Char('a') => {
+                        activity_top = 0;
+                        workspace_view = Workspace::Activity;
+                        continue;
+                    }
+                    KeyCode::Char('q') => {
+                        if let Some(question) = proposal_review.question() {
+                            append_quote_draft(&mut input, &question);
+                            composing = true;
+                            workspace_view = Workspace::Home;
+                            workspace_only = false;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if proposal_review.has_request() {
                 if !busy && let Some(chat) = &chat
                     && let Some(prompt) = proposal_review.request_key(key, &current_session, right_area.width)
@@ -3969,6 +4009,24 @@ fn screen_loop(
         if !composing && draft.is_none() && send_preview.is_none() && key.kind == KeyEventKind::Press
             && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
         {
+            if key.code == KeyCode::Char('R') && chat.is_some() {
+                if review_sending || proposal_review.has_request() {
+                    editor_error = Some("レビュー依頼を送信中、または再確認待ちです".into());
+                } else {
+                    match review::ReviewPane::from_turn(&current_session, &message, opened.unwrap_or(selected)) {
+                        Ok(mut pane) => {
+                            pane.restore_selection(&proposal_review);
+                            proposal_review = pane;
+                            workspace_view = Workspace::Review;
+                            workspace_only = compact;
+                        }
+                        Err(err) => editor_error = Some(if err.kind() == io::ErrorKind::NotFound {
+                            "このターンは未紐づけ、または提案が見つかりません".into()
+                        } else { format!("未紐づけ: {}", terminal_text(&err.to_string())) }),
+                    }
+                }
+                continue;
+            }
             if key.code == KeyCode::Char('M') && chat.is_some() {
                 model_selected = models.as_ref().and_then(|options| options.choices.iter().position(|id| *id == options.current)).unwrap_or(0);
                 model_error = None;

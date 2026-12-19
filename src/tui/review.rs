@@ -1,11 +1,12 @@
 use super::{
-    Composer, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Line, Paragraph, Rect, Style,
-    panel_lines, state_dir, terminal_text, workspace_panel, write_private_state,
+    Color, Composer, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Line, Modifier, Paragraph,
+    Rect, Span, Style, panel_lines, state_dir, terminal_text, workspace_panel, write_private_state,
 };
 use crate::prop_review::{self, Answer, Review};
+use crate::{Message, Role};
 use ratatui::Frame;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -27,9 +28,47 @@ impl RequestDraft {
     }
 }
 
+struct TurnLink {
+    path: PathBuf,
+    data: serde_json::Value,
+}
+
+impl TurnLink {
+    fn save(&self) -> io::Result<()> {
+        write_private_state(&self.path, &serde_json::to_vec(&self.data)?)
+    }
+
+    fn result(&self) -> &str {
+        self.data["result"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .unwrap_or("動作未確認")
+    }
+}
+
+fn turn<'a>(
+    session: &str,
+    messages: &'a [Message],
+    index: usize,
+) -> io::Result<(PathBuf, usize, &'a str)> {
+    let history = messages
+        .get(..=index)
+        .ok_or_else(|| io::Error::other("発言がありません"))?;
+    let mut users = history.iter().filter(|m| m.role == Role::User);
+    let prompt = users
+        .next_back()
+        .ok_or_else(|| io::Error::other("依頼がありません"))?;
+    let number = users.count() + 1;
+    let path = super::comment_path(session)?.with_extension(format!("turn-{number}.json"));
+    Ok((path, number, &prompt.text))
+}
+
 #[derive(Default)]
 pub(super) struct ReviewPane {
     root: PathBuf,
+    linked: Option<TurnLink>,
+    evidence: Option<Composer>,
+    detail_top: usize,
     names: Vec<String>,
     review: Option<Review>,
     selected: usize,
@@ -53,9 +92,103 @@ fn link_path(root: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 impl ReviewPane {
+    pub(super) fn link_turn(
+        &self,
+        session: &str,
+        messages: &[Message],
+        index: usize,
+    ) -> io::Result<()> {
+        let (path, number, prompt) = turn(session, messages, index)?;
+        let review = self
+            .review
+            .as_ref()
+            .ok_or_else(|| io::Error::other("提案がありません"))?;
+        let digest = review.fingerprint(&self.root, prompt)?;
+        let data = serde_json::json!({
+            "cwd": std::env::current_dir()?, "root": self.root, "session": session, "turn": number,
+            "proposal": format!("prop-review-tmp/{}/proposal.txt", review.name),
+            "digest": digest, "selected": self.selected,
+        });
+        TurnLink { path, data }.save()
+    }
+
+    pub(super) fn from_turn(session: &str, messages: &[Message], index: usize) -> io::Result<Self> {
+        let (path, number, prompt) = turn(session, messages, index)?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)?
+            .take(65537)
+            .read_to_end(&mut bytes)?;
+        let mismatch = || io::Error::other("依頼と提案の版が一致しません");
+        if bytes.len() > 65536 {
+            return Err(mismatch());
+        }
+        let data: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let cwd = std::env::current_dir()?;
+        let root = crate::ael::git_root(&cwd)?;
+        if data["cwd"] != serde_json::to_value(cwd)?
+            || data["root"] != serde_json::to_value(&root)?
+            || data["session"] != session
+            || data["turn"] != number
+        {
+            return Err(mismatch());
+        }
+        let name = data["proposal"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("prop-review-tmp/"))
+            .and_then(|s| s.strip_suffix("/proposal.txt"))
+            .ok_or_else(mismatch)?;
+        let mut review = Review::reopen(&root, name)?;
+        if data["digest"] != review.fingerprint(&root, prompt)? {
+            return Err(mismatch());
+        }
+        let notice = review
+            .load_links(&root, &link_path(&root, name)?)
+            .err()
+            .map(|e| e.to_string());
+        let selected =
+            (data["selected"].as_u64().unwrap_or_default() as usize).min(review.items.len() - 1);
+        Ok(Self {
+            root,
+            selected,
+            notice,
+            review: Some(review),
+            linked: Some(TurnLink { path, data }),
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn restore_selection(&mut self, previous: &Self) {
+        if let (Some(link), Some(old)) = (&self.linked, &previous.linked)
+            && link.path == old.path
+            && link.data["digest"] == old.data["digest"]
+        {
+            self.selected = previous.selected;
+            self.detail_top = previous.detail_top;
+        }
+    }
+
+    pub(super) fn inspecting(&self) -> bool {
+        self.linked.is_some() && self.evidence.is_none() && !self.waiting()
+    }
+
+    pub(super) fn spec_key(&self) -> Option<String> {
+        self.review.as_ref()?.links.get(&self.selected).cloned()
+    }
+
+    pub(super) fn question(&self) -> Option<String> {
+        let review = self.review.as_ref()?;
+        let link = self.linked.as_ref()?;
+        Some(format!(
+            "提案 {} · 項目 {}\n{}\n確認結果: {}\n\n",
+            review.name,
+            self.selected + 1,
+            super::sticky::quoted(&review.items[self.selected].topic),
+            link.result()
+        ))
+    }
+
     pub(super) fn reload(&mut self) {
-        self.names.clear();
-        self.selected = 0;
+        *self = Self::default();
         self.notice = (|| -> io::Result<()> {
             self.root = crate::ael::git_root(&std::env::current_dir()?)?;
             self.names = prop_review::list(&self.root)?;
@@ -132,10 +265,14 @@ impl ReviewPane {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
-        let input = match &mut self.request {
-            Some(draft) if !draft.confirming => Some(&mut draft.note),
-            Some(_) => None,
-            None => self.editor.as_mut().map(|(_, input)| input),
+        let input = if let Some(input) = &mut self.evidence {
+            Some(input)
+        } else {
+            match &mut self.request {
+                Some(draft) if !draft.confirming => Some(&mut draft.note),
+                Some(_) => None,
+                None => self.editor.as_mut().map(|(_, input)| input),
+            }
         };
         if let Some(input) = input {
             let text: String = text
@@ -150,7 +287,12 @@ impl ReviewPane {
     }
 
     pub(super) fn move_selection(&mut self, down: bool, step: usize) {
-        if self.request.is_some() || self.editor.is_some() || self.saving || self.waiting() {
+        if self.evidence.is_some()
+            || self.request.is_some()
+            || self.editor.is_some()
+            || self.saving
+            || self.waiting()
+        {
             return;
         }
         let n = self
@@ -162,6 +304,7 @@ impl ReviewPane {
         } else {
             self.selected.saturating_sub(step)
         };
+        self.detail_top = 0;
         self.discard = false;
         self.notice = None;
     }
@@ -224,6 +367,54 @@ impl ReviewPane {
     pub(super) fn key(&mut self, key: KeyEvent, width: u16, session: Option<&str>) -> bool {
         if self.waiting() {
             return false;
+        }
+        if let Some(link) = &mut self.linked {
+            if let Some(input) = &mut self.evidence {
+                match key.code {
+                    KeyCode::Esc => self.evidence = None,
+                    KeyCode::Enter
+                        if key.modifiers.is_empty() && key.kind == KeyEventKind::Press =>
+                    {
+                        let previous = link.data["result"].take();
+                        link.data["result"] = input.text.trim().into();
+                        match link.save() {
+                            Ok(()) => {
+                                self.evidence = None;
+                                self.detail_top = 0;
+                                self.notice = None;
+                            }
+                            Err(err) => {
+                                link.data["result"] = previous;
+                                self.notice = Some(err.to_string());
+                            }
+                        }
+                    }
+                    _ if input.text.len() < 8192
+                        || matches!(key.code, KeyCode::Backspace | KeyCode::Delete) =>
+                    {
+                        input.edit(key, width)
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            match key.code {
+                KeyCode::Esc => {
+                    *self = Self::default();
+                    return true;
+                }
+                KeyCode::Char('v') => {
+                    let text = link.data["result"].as_str().unwrap_or_default().to_owned();
+                    self.evidence = Some(Composer {
+                        cursor: text.len(),
+                        text,
+                        ..Composer::default()
+                    });
+                    return false;
+                }
+                KeyCode::Char('y') => return false,
+                _ => {}
+            }
         }
         if let Some((link, input)) = &mut self.editor {
             match (key.code, key.modifiers) {
@@ -292,6 +483,8 @@ impl ReviewPane {
             self.discard = false;
         }
         match key.code {
+            KeyCode::PageDown => self.detail_top = self.detail_top.saturating_add(3),
+            KeyCode::PageUp => self.detail_top = self.detail_top.saturating_sub(3),
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(true, 1),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(false, 1),
             KeyCode::Esc if self.review.is_none() => return true,
@@ -300,8 +493,9 @@ impl ReviewPane {
                 self.review = None;
                 self.dirty = false;
                 self.discard = false;
+                let row = self.proposal_row;
                 self.reload();
-                self.selected = self.proposal_row.min(self.names.len().saturating_sub(1));
+                self.selected = row.min(self.names.len().saturating_sub(1));
             }
             KeyCode::Enter if self.review.is_none() && key.kind == KeyEventKind::Press => {
                 if let Some(name) = self.names.get(self.selected) {
@@ -312,6 +506,7 @@ impl ReviewPane {
                                 .err()
                                 .map(|err| format!("関連付けの読み込み: {err}"));
                             self.link_write_blocked = self.notice.is_some();
+                            self.detail_top = 0;
                             self.review = Some(review);
                             self.proposal_row = self.selected;
                             self.selected = 0;
@@ -399,7 +594,11 @@ impl ReviewPane {
     }
 
     pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, focus: Style) {
-        let block = workspace_panel("提案レビュー · prop-review");
+        let block = workspace_panel(if let Some(link) = &self.linked {
+            format!("提案の確認 · ターン {}", link.data["turn"])
+        } else {
+            "提案レビュー · prop-review".to_owned()
+        });
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let (width, height) = (usize::from(inner.width).max(1), usize::from(inner.height));
@@ -463,13 +662,37 @@ impl ReviewPane {
         }
         let mut details = Vec::new();
         let labels: Vec<_> = if let Some(review) = &self.review {
-            lines.push(Line::raw(review.name.clone()));
-            let help = if self.saving {
+            let bold = Style::default().add_modifier(Modifier::BOLD);
+            let approved = review
+                .items
+                .iter()
+                .filter(|i| matches!(i.answer, Answer::Approved))
+                .count();
+            let comments = review
+                .items
+                .iter()
+                .filter(|i| matches!(i.answer, Answer::Comment(_)))
+                .count();
+            let pending = review.items.len() - approved - comments;
+            lines.push(Line::from(vec![
+                Span::styled(review.name.clone(), bold.fg(Color::Cyan)),
+                Span::raw(format!("   {} / {}", self.selected + 1, review.items.len())),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(format!("承認 {approved}   "), bold.fg(Color::Green)),
+                Span::styled(format!("指摘 {comments}   "), bold.fg(Color::Yellow)),
+                Span::raw(format!("未確認 {pending}")),
+            ]));
+            let help = if self.editor.is_some() || self.evidence.is_some() {
+                ""
+            } else if self.saving {
                 "レビュー結果を保存しますか？ Enter / Esc"
             } else if self.discard {
                 "未保存の判定を破棄: Esc をもう一度"
             } else if self.waiting() {
                 "AEL の仕様を確認中…"
+            } else if self.linked.is_some() {
+                "D コード差分 · d 仕様差分 · a ログ\nv 動作確認を記録 · q 再質問 · Esc 戻る\nD は HEAD 比・既存変更を含む（未追跡は除外）"
             } else if review.saved {
                 if review.approved() {
                     "保存済み · y この会話で続ける（実装依頼） · Esc 一覧"
@@ -477,27 +700,68 @@ impl ReviewPane {
                     "保存済み · y この会話で続ける（改訂依頼） · Esc 一覧"
                 }
             } else {
-                "a 承認 · c コメント · x 未確認 · l 紐づけ · o 仕様 · s 保存"
+                "j/k 選択   a 承認   c コメント   x 未確認\nl 紐づけ   o 仕様   s 保存       Esc 戻る"
             };
-            lines.extend(panel_lines(help, width));
+            lines.extend(
+                panel_lines(help, width).map(|l| l.style(Style::default().fg(Color::Cyan))),
+            );
+            lines.push(Line::styled(
+                "─".repeat(width),
+                Style::default().fg(Color::DarkGray),
+            ));
+            if let Some(link) = &self.linked {
+                details.extend(
+                    panel_lines(
+                        &format!("動作確認: {}", terminal_text(link.result())),
+                        width,
+                    )
+                    .map(|l| l.style(bold.fg(Color::Yellow))),
+                );
+            }
             let item = &review.items[self.selected];
             if let Some(key) = review.links.get(&self.selected) {
                 details.extend(panel_lines(&format!("AEL: {}", terminal_text(key)), width));
             }
             details.extend(panel_lines(&terminal_text(&item.topic), width));
             if let Answer::Comment(comment) = &item.answer {
-                details.extend(panel_lines(&terminal_text(comment), width));
+                details.extend(
+                    panel_lines(&format!("指摘: {}", terminal_text(comment)), width)
+                        .map(|l| l.style(Style::default().fg(Color::Yellow))),
+                );
             }
             review
                 .items
                 .iter()
-                .map(|item| {
-                    let label = match item.answer {
-                        Answer::Approved => "承認",
-                        Answer::Comment(_) => "指摘",
-                        Answer::Pending => "未確認",
+                .enumerate()
+                .map(|(i, item)| {
+                    let (label, color) = match item.answer {
+                        Answer::Approved => ("承認  ", Color::Green),
+                        Answer::Comment(_) => ("指摘  ", Color::Yellow),
+                        Answer::Pending => ("未確認", Color::Blue),
                     };
-                    Line::raw(format!("{label}  {}", terminal_text(&item.topic)))
+                    let marker = if i == self.selected { "›" } else { " " };
+                    let mut row = Line::from(vec![
+                        Span::styled(format!("{marker} {:02}  ", i + 1), bold),
+                        Span::styled(format!("{label}  "), bold.fg(color)),
+                    ]);
+                    let topic = terminal_text(&item.topic);
+                    let room = width.saturating_sub(row.width());
+                    if Span::raw(&topic).width() > room {
+                        let mut used = 0;
+                        let span = Span::raw(&topic);
+                        let short: String = span
+                            .styled_graphemes(Style::default())
+                            .map(|g| g.symbol)
+                            .take_while(|symbol| {
+                                used += Span::raw(*symbol).width();
+                                used < room
+                            })
+                            .collect();
+                        row.spans.push(Span::raw(format!("{short}…")));
+                    } else {
+                        row.spans.push(Span::raw(topic));
+                    }
+                    row
                 })
                 .collect()
         } else {
@@ -518,7 +782,20 @@ impl ReviewPane {
                 .join("\n");
             lines.extend(panel_lines(&safe, width).take(height.saturating_sub(lines.len() + 2)));
         }
-        if let Some((link, input)) = &self.editor {
+        if let Some(input) = &self.evidence {
+            lines.extend(panel_lines(
+                "テスト・手動確認の結果（Enter 保存 / Esc 取消）",
+                width,
+            ));
+            lines.extend(panel_lines(
+                &format!(
+                    "{}▏{}",
+                    terminal_text(&input.text[..input.cursor]),
+                    terminal_text(&input.text[input.cursor..])
+                ),
+                width,
+            ));
+        } else if let Some((link, input)) = &self.editor {
             lines.push(Line::raw(if *link {
                 "AEL の仕様 ID（Enter: 確定 / 空欄: 解除）"
             } else {
@@ -532,7 +809,10 @@ impl ReviewPane {
             lines.extend(panel_lines(&text, width));
         } else {
             let room = height.saturating_sub(lines.len());
-            let detail_height = details.len().min(room / 2);
+            let detail_height = (details.len() + usize::from(!details.is_empty())).min(
+                room.saturating_sub(1)
+                    .min((room / 2).max(room.saturating_sub(labels.len())).max(2)),
+            );
             let list_height = room - detail_height;
             let top = self.selected.saturating_sub(list_height.saturating_sub(1));
             lines.extend(
@@ -549,7 +829,29 @@ impl ReviewPane {
                         }
                     }),
             );
-            lines.extend(details.into_iter().take(detail_height));
+            if detail_height > 0 {
+                let count = detail_height - 1;
+                self.detail_top = self.detail_top.min(details.len().saturating_sub(count));
+                let title = format!(
+                    "項目 {:02} · 詳細{}",
+                    self.selected + 1,
+                    if details.len() > count {
+                        "  PgUp/PgDn"
+                    } else {
+                        ""
+                    }
+                );
+                lines.push(Line::styled(
+                    format!(
+                        "{title} {}",
+                        "─".repeat(width.saturating_sub(Span::raw(&title).width() + 1))
+                    ),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                lines.extend(details.into_iter().skip(self.detail_top).take(count));
+            }
         }
         frame.render_widget(Paragraph::new(lines), inner);
     }
