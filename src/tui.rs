@@ -938,10 +938,6 @@ fn rex_appearance_respects_explicit_modes_and_the_system_mode() {
 
 const QUOTE_BG: Color = Color::Rgb(66, 101, 87);
 
-fn pane_header(title: impl Into<Line<'static>>) -> Block<'static> {
-    Block::default().title(title).title_style(Style::default().add_modifier(Modifier::BOLD))
-}
-
 fn tool_status<'a>(tools: &'a [ToolUpdate], turn_tools: &BTreeSet<String>, writing: bool) -> Option<std::borrow::Cow<'a, str>> {
     let mut current = tools.iter().rev().filter(|tool| turn_tools.contains(&tool.id));
     let mut active = current.clone().filter(|tool| matches!(tool.status.as_deref(), None | Some("pending" | "in_progress")));
@@ -1095,7 +1091,7 @@ fn narrow_layout_gives_the_visible_pane_the_full_width() {
 }
 
 fn workspace_panel(title: impl Into<Line<'static>>) -> Block<'static> {
-    pane_header(title)
+    Block::default().title(title).title_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
         .borders(Borders::LEFT)
         .border_style(Style::default().fg(Color::DarkGray))
         .padding(Padding::horizontal(1))
@@ -1106,11 +1102,7 @@ fn panel_lines(text: &str, width: usize) -> impl Iterator<Item = Line<'static>> 
 }
 
 fn append_section(lines: &mut Vec<Line<'static>>, width: usize, title: &str, body: &str) {
-    if !lines.is_empty() {
-        lines.push(Line::raw(""));
-    }
-    let heading = Style::default().add_modifier(Modifier::BOLD);
-    lines.extend(panel_lines(title, width).map(|line| line.style(heading)));
+    section_heading(lines, width, Color::Cyan, title);
     lines.extend(panel_lines(body, width));
 }
 
@@ -1211,7 +1203,7 @@ fn workspace_navigation(
     lines
 }
 
-fn home_heading(lines: &mut Vec<Line<'static>>, width: usize, color: Color, title: &'static str) {
+fn section_heading(lines: &mut Vec<Line<'static>>, width: usize, color: Color, title: &str) {
     if !lines.is_empty() {
         lines.push(Line::default());
     }
@@ -1228,6 +1220,59 @@ fn home_heading(lines: &mut Vec<Line<'static>>, width: usize, color: Color, titl
     }
 }
 
+fn picker_row(mut line: Line<'static>, selected: bool, focus: Style) -> Line<'static> {
+    let marker = if selected { "› " } else { "  " };
+    line.spans
+        .insert(0, Span::styled(marker, Style::default().fg(Color::Cyan)));
+    if selected {
+        line.style(focus.add_modifier(Modifier::BOLD))
+    } else {
+        line
+    }
+}
+
+fn git_status_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    let mut rows = text.lines();
+    let Some(branch) = rows.next().and_then(|s| s.strip_prefix("## ")) else {
+        return panel_lines(text, width).collect();
+    };
+    let mut lines = Vec::new();
+    section_heading(&mut lines, width, Color::Cyan, "ブランチ");
+    lines.extend(panel_lines(branch, width));
+    section_heading(
+        &mut lines,
+        width,
+        Color::Magenta,
+        &format!("変更 · {} 件", rows.clone().count()),
+    );
+    for row in rows {
+        let color = match row.as_bytes().get(..2) {
+            Some(b"??") => Color::Blue,
+            Some(code) if code.contains(&b'U') || code.contains(&b'D') || code == b"AA" => {
+                Color::Red
+            }
+            Some(code) if code[1] != b' ' => Color::Yellow,
+            _ => Color::Green,
+        };
+        lines.extend(panel_lines(row, width).map(|line| line.style(Style::default().fg(color))));
+    }
+    lines
+}
+
+#[test]
+fn git_status_keeps_index_columns_and_paths() {
+    let lines = git_status_lines("## main...origin/main\n M src/main.rs\n?? test file\n", 32);
+    assert_eq!(lines[1].to_string(), "main...origin/main");
+    assert!(lines[3].to_string().contains("変更 · 2 件"));
+    assert_eq!(lines[4].to_string(), " M src/main.rs");
+    assert_eq!(lines[5].to_string(), "?? test file");
+    assert_ne!(lines[4].style.fg, lines[5].style.fg);
+    assert_eq!(
+        git_status_lines("Git: error", 32)[0].to_string(),
+        "Git: error"
+    );
+}
+
 fn home_shortcuts(
     lines: &mut Vec<Line<'static>>,
     width: usize,
@@ -1235,7 +1280,7 @@ fn home_shortcuts(
     title: &'static str,
     items: &[(&'static str, &'static str)],
 ) {
-    home_heading(lines, width, color, title);
+    section_heading(lines, width, color, title);
     let key_width = items
         .iter()
         .map(|(key, _)| key.chars().count())
@@ -1278,7 +1323,7 @@ fn home_cards(
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if live {
-        home_heading(&mut lines, width, Color::Cyan, "Codex 利用枠・残り");
+        section_heading(&mut lines, width, Color::Cyan, "Codex 利用枠・残り");
         for (label, remaining) in [("5時間", five_hours), ("週間 ", week)] {
             let percent = remaining.map_or_else(|| "—".to_owned(), |value| format!("{value}%"));
             if width < 22 {
@@ -2496,18 +2541,25 @@ impl SpecView {
     }
 
     fn render(&mut self, frame: &mut ratatui::Frame, area: Rect, focus: Style) {
-        let block = workspace_panel("仕様差分 · AEL（Esc: 戻る）");
+        let block = workspace_panel("仕様差分 · AEL · Esc 戻る");
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let (height, width) = (usize::from(inner.height), usize::from(inner.width).max(1));
         if height == 0 { return; }
-        let mut lines = vec![Line::raw(if self.detail {
+        let help = if self.report().is_none_or(|report| report.rows.is_empty()) {
+            "r 更新"
+        } else if self.detail {
             "PgUp/PgDn 詳細 · g コード · q 質問 · r 更新"
-        } else { "j/k 選択 · Enter 詳細 · g コード · q 質問 · r 更新" })];
+        } else { "j/k 選択 · Enter 詳細 · g コード · q 質問 · r 更新" };
+        let mut lines: Vec<_> = panel_lines(help, width).map(|line| line.style(Style::default().fg(Color::Cyan))).collect();
         if let Some(report) = self.report() {
-            lines.push(Line::raw(format!("基準 {} → 作業ツリー", report.base.chars().take(12).collect::<String>())));
-            lines.push(Line::raw(terminal_text(&report.check)));
-            if report.rows.is_empty() { lines.push(Line::raw("仕様差分・診断なし")); }
+            lines.extend(panel_lines(&format!("基準 {} → 作業ツリー", report.base.chars().take(12).collect::<String>()), width));
+            lines.extend(panel_lines(&terminal_text(&report.check), width));
+            if report.rows.is_empty() {
+                lines.push(Line::styled("仕様差分・診断なし", Style::default().add_modifier(Modifier::DIM)));
+            } else if height > lines.len() + 4 {
+                section_heading(&mut lines, width, Color::Magenta, &format!("変更・診断 · {} 件", report.rows.len()));
+            }
             let mut details = Vec::new();
             if self.detail && let Some(row) = report.rows.get(self.selected) {
                 if let Some(note) = &self.message { details.extend(panel_lines(note, width)); }
@@ -2518,12 +2570,13 @@ impl SpecView {
             }
             let room = height.saturating_sub(lines.len());
             let detail_height = details.len().min(room / 2);
-            let list_height = room - detail_height;
+            let divider = detail_height > 0 && room >= 4;
+            let list_height = room - detail_height - usize::from(divider);
             let top = self.selected.saturating_sub(list_height.saturating_sub(1));
             lines.extend(report.rows.iter().enumerate().skip(top).take(list_height).map(|(i, row)| {
-                let line = Line::raw(row.title.clone());
-                if i == self.selected { line.style(focus) } else { line }
+                picker_row(Line::raw(row.title.clone()), i == self.selected, focus)
             }));
+            if divider { lines.push(Line::styled("─".repeat(width), Style::default().fg(Color::DarkGray))); }
             self.detail_top = self.detail_top.min(details.len().saturating_sub(detail_height));
             lines.extend(details.into_iter().skip(self.detail_top).take(detail_height));
         } else if let Some(crate::ael::Review::Unsupported(note)) = &self.review {
@@ -3093,9 +3146,9 @@ fn screen_loop(
                 spec.render(frame, workspace, focus_style);
             } else if matches!(workspace_view, Workspace::Note | Workspace::Git) {
                 let (title, text) = match &note {
-                    Some(Ok(note)) if note.is_empty() => ("Note（e: 編集）", format!("{NOTE_PATH}\n\nまだメモはありません。")),
-                    Some(Ok(note)) => ("Note（e: 編集）", note.clone()),
-                    Some(Err(err)) => ("Note（e: 編集）", format!("{NOTE_PATH}: {err}")),
+                    Some(Ok(note)) if note.is_empty() => ("Note  ·  e 編集", format!("{NOTE_PATH}\n\nまだメモはありません。")),
+                    Some(Ok(note)) => ("Note  ·  e 編集", note.clone()),
+                    Some(Err(err)) => ("Note  ·  e 編集", format!("{NOTE_PATH}: {err}")),
                     None => {
                         let text = if commit_job.is_some() {
                             match &commit_state {
@@ -3111,7 +3164,7 @@ fn screen_loop(
                         } else {
                             git_text.clone()
                         };
-                        ("Git（m: fcom / u: push）", text)
+                        ("Git  ·  m fcom  /  u push", text)
                     },
                 };
                 let reviewing_commit = commit_job.is_some() && matches!(commit_state, CommitState::Review(_));
@@ -3120,32 +3173,45 @@ fn screen_loop(
                 let inner = block.inner(workspace);
                 let height = usize::from(inner.height);
                 commit_plan_visible = reviewing_commit && height > 0 && inner.width > 0;
-                let lines: Vec<_> = panel_lines(&text, usize::from(inner.width).max(1)).collect();
+                let width = usize::from(inner.width).max(1);
+                let note_body;
+                let lines = if matches!(&note, Some(Ok(value)) if !value.is_empty()) {
+                    note_body = Message { id: 0, role: Role::Agent, text, attachments: Vec::new() };
+                    quote_lines(&note_body, width, &[], false, &[])
+                } else if note.is_none() && commit_job.is_none() && !push_pending && git_result.is_none() {
+                    git_status_lines(&text, width)
+                } else {
+                    panel_lines(&text, width).collect()
+                };
                 extra_top = extra_top.min(lines.len().saturating_sub(height));
                 let visible: Vec<_> = lines.into_iter().skip(extra_top).take(height).collect();
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
             } else if workspace_view == Workspace::Models {
-                let block = workspace_panel("モデル（Enter: 切替 / Esc: 戻る）");
+                let block = workspace_panel("モデル · Enter 切替 · Esc 戻る");
                 let inner = block.inner(workspace);
                 let width = usize::from(inner.width).max(1);
                 let mut lines = Vec::new();
                 if let Some(options) = &models {
-                    lines.extend(panel_lines(&format!("現在: {}", terminal_text(&options.current)), width));
+                    lines.extend(panel_lines(&format!("現在: {}", terminal_text(&options.current)), width)
+                        .map(|line| line.style(Style::default().fg(Color::Green))));
                     if busy { lines.push(Line::raw("処理中はモデルを切り替えられません")); }
-                    if let Some(err) = &model_error { lines.extend(panel_lines(err, width)); }
+                    if let Some(err) = &model_error { lines.extend(panel_lines(err, width).map(|line| line.style(Style::default().fg(Color::Red)))); }
+                    if usize::from(inner.height) > lines.len() + 3 {
+                        section_heading(&mut lines, width, Color::Magenta, &format!("候補 · {} 件", options.choices.len()));
+                    }
                     let room = usize::from(inner.height).saturating_sub(lines.len());
                     let top = model_selected.saturating_sub(room.saturating_sub(1));
                     lines.extend(options.choices.iter().enumerate().skip(top).take(room).map(|(index, id)| {
                         let marker = if id == &options.current { "● " } else { "  " };
-                        let line = Line::raw(format!("{marker}{}", terminal_text(id)));
-                        if index == model_selected { line.style(focus_style) } else { line }
+                        let line = Line::from(vec![Span::styled(marker, Style::default().fg(Color::Green)), Span::raw(terminal_text(id))]);
+                        picker_row(line, index == model_selected, focus_style)
                     }));
                 } else {
                     lines.extend(panel_lines("このセッションはモデル切り替えに対応していません。", width));
                 }
                 frame.render_widget(Paragraph::new(lines).block(block), workspace);
             } else if workspace_view == Workspace::Skills {
-                let block = workspace_panel("スキル候補（Tab: 追加 / ?: 診断 / Esc: 戻る）");
+                let block = workspace_panel(if skill_diagnostics.is_some() { "スキル診断 · Esc 戻る" } else { "スキル · Tab 追加 · ? 診断 · Esc 戻る" });
                 let inner = block.inner(workspace);
                 let width = usize::from(inner.width).max(1);
                 let height = usize::from(inner.height);
@@ -3156,74 +3222,83 @@ fn screen_loop(
                     lines = lines.into_iter().skip(top).take(height).collect();
                     extra_top = top;
                 } else {
-                    lines.push(Line::raw(format!("検索: {skill_name}▏")));
                     let matches: Vec<_> = matching_skills(&skills, &skill_name).collect();
                     skill_selected = skill_selected.min(matches.len().saturating_sub(1));
-                    if matches.is_empty() {
+                    lines.extend(panel_lines(&format!("検索: {skill_name}▏  {} 件", matches.len()), width));
+                    let mut detail = Vec::new();
+                    if let Some(skill) = matches.get(skill_selected) {
+                        let source = if skill.ambiguous { format!("同名 · {} · 追加不可", skill.source) } else { skill.source.clone() };
+                        section_heading(&mut detail, width, if skill.ambiguous { Color::Yellow } else { Color::Magenta }, &source);
+                        detail.extend(panel_lines(&skill.description, width));
+                    } else {
                         lines.push(Line::raw(if skill_name.is_empty() { "候補なし · 名前を入力" } else { "候補なし · Tab で手動指定" }));
                     }
-                    let visible = height.saturating_sub(1);
+                    let room = height.saturating_sub(lines.len());
+                    detail.truncate(room / 2);
+                    let visible = room - detail.len();
                     let top = skill_selected.saturating_sub(visible.saturating_sub(1));
                     for (index, skill) in matches.into_iter().enumerate().skip(top).take(visible) {
-                        let source = if skill.ambiguous { format!("同名 · {}", skill.source) } else { skill.source.clone() };
-                        let label = format!("${}  {source}  {}", skill.name, skill.description);
-                        let style = if index == skill_selected { focus_style } else { Style::default() };
-                        lines.push(Line::raw(label).style(style));
+                        let label = Line::from(vec![
+                            Span::styled(format!("${}  ", skill.name), Style::default().fg(Color::Cyan)),
+                            Span::raw(if skill.ambiguous { "同名".to_owned() } else { skill.source.clone() }),
+                        ]);
+                        lines.push(picker_row(label, index == skill_selected, focus_style));
                     }
+                    lines.extend(detail);
                 }
                 frame.render_widget(Paragraph::new(lines).block(block), workspace);
             } else if workspace_view == Workspace::Sessions {
-                let status = if busy {
-                    "セッション · 読み込み中".to_owned()
-                } else if confirm_switch || confirm_origin.is_some() {
-                    "入力・コメントを破棄（Enter）".to_owned()
-                } else if let Some(error) = &session_error {
-                    terminal_text(error)
-                } else {
-                    "セッション（Enter 開く / u 分岐元の発言へ）".to_owned()
-                };
-                let block = workspace_panel(status);
+                let block = workspace_panel(format!("セッション  ·  {} 件", visible_sessions.len()));
                 let inner = block.inner(workspace);
                 let height = usize::from(inner.height);
-                let mut header = vec![Line::raw(if filtered || filter.editing() {
-                    "/ 検索 · t 表示名変更"
-                } else { "/ 検索 · t 表示名変更 · h/l 閉じる/開く" })];
+                let width = usize::from(inner.width).max(1);
+                let mut header = Vec::new();
+                if busy {
+                    header.push(Line::raw("読み込み中…"));
+                } else if confirm_switch || confirm_origin.is_some() {
+                    header.extend(panel_lines("入力・コメントを破棄（Enter）", width).map(|line| line.style(Style::default().fg(Color::Yellow))));
+                } else if let Some(error) = &session_error {
+                    header.extend(panel_lines(&terminal_text(error), width).take(height.saturating_sub(1)).map(|line| line.style(Style::default().fg(Color::Red))));
+                } else if !filter.editing() {
+                    let help = if filtered { "Enter 開く · u 分岐元の発言へ\n/ 検索 · t 表示名変更" }
+                        else { "Enter 開く · u 分岐元の発言へ\n/ 検索 · t 表示名変更 · h/l 開閉" };
+                    header.extend(panel_lines(help, width).map(|line| line.style(Style::default().fg(Color::Cyan))));
+                }
                 if let Some(title) = &filter.rename {
-                    header.push(Line::raw("Enter 保存 · 空欄で元に戻す · Esc 取消"));
+                    header.extend(panel_lines("Enter 保存 · 空欄で元に戻す · Esc 取消", width));
                     header.extend(wrap_lines(&format!("表示名: {title}▏"), usize::from(inner.width).max(1)).into_iter().map(Line::raw));
                 } else if filter.searching || filtered {
                     let prompt = format!("検索: {}{}", filter.query, if filter.searching { "▏ Enter 確定" } else { " · Esc 解除" });
                     header.extend(wrap_lines(&prompt, usize::from(inner.width).max(1)).into_iter().map(Line::raw));
                 }
                 let height = height.saturating_sub(header.len());
-                let mut lines = if filtered { vec![] } else { vec![Line::raw("新規会話")] };
+                let mut lines = if filtered { vec![] } else { vec![picker_row(Line::raw("＋ 新規会話"), selected_session.is_none(), focus_style)] };
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs() as i64);
                 let mut focus_row = 0;
                 let current_parent = sessions.iter().find(|r| r.entry.id == current_session).and_then(|r| r.parent);
                 for &index in &visible_sessions {
                     let row = &sessions[index];
                     if !filtered && index == grouped_sessions && grouped_sessions != 0 {
-                        lines.push(Line::raw("ほかのセッション"));
+                        lines.push(Line::styled("  ほかのセッション", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)));
                     }
                     if Some(index) == selected_session { focus_row = lines.len(); }
                     let session = &row.entry;
                     let active = if session.id == current_session { "● " } else if Some(index) == current_parent { "親 " } else { "  " };
                     let age = now.zip(session.updated_at).map(|(now, updated)| session_age(now, updated));
-                    lines.push(Line::raw(if !filtered && let Some(tree) = &row.tree {
-                        let fold = if row.folded { "▶ " } else { "" };
-                        let quote = row.legacy_quote.as_ref().map_or(String::new(), |q| format!(" · {q}"));
-                        format!("{active}{tree}{fold}{}{quote}", row.title())
+                    let mut line = Line::from(Span::styled(active, Style::default().fg(if active == "● " { Color::Green } else { Color::Yellow })));
+                    if !filtered && let Some(tree) = &row.tree {
+                        line.spans.push(Span::styled(tree.clone(), Style::default().fg(Color::Cyan)));
+                        if row.folded { line.spans.push(Span::raw("▶ ")); }
                     } else if let Some(age) = age {
-                        format!("{active}{age}  {}", row.title())
-                    } else {
-                        format!("{active}{}", row.title())
-                    }));
+                        line.spans.push(Span::styled(format!("{age}  "), Style::default().add_modifier(Modifier::DIM)));
+                    }
+                    line.spans.push(Span::raw(row.title().to_owned()));
+                    if !filtered && row.tree.is_some() && let Some(quote) = &row.legacy_quote {
+                        line.spans.push(Span::raw(format!(" · {quote}")));
+                    }
+                    lines.push(picker_row(line, Some(index) == selected_session, focus_style));
                 }
-                if lines.is_empty() {
-                    lines.push(Line::raw("該当なし"));
-                } else {
-                    lines[focus_row].style = focus_style;
-                }
+                if lines.is_empty() { lines.push(Line::raw("該当なし")); }
                 let top = focus_row.saturating_sub(height.saturating_sub(1));
                 header.extend(lines.into_iter().skip(top).take(height));
                 frame.render_widget(Paragraph::new(header).block(block), workspace);
@@ -3243,28 +3318,37 @@ fn screen_loop(
                     let notices = notices.iter().rev().map(String::as_str).collect::<Vec<_>>().join("\n\n");
                     append_section(&mut lines, width, "fx の通知", &notices);
                 }
-                let mut content = String::new();
+                section_heading(&mut lines, width, Color::Magenta, &format!("ツール操作 · {} 件", tools.len()));
                 for tool in tools.iter().rev() {
                     let kind = match tool.kind.as_deref() {
                         Some("execute") => "run",
                         Some(kind) => kind,
                         None => "tool",
                     };
-                    let status = match tool.status.as_deref() {
-                        Some("pending") => "待機",
-                        Some("in_progress") => "実行中",
-                        Some("completed") => "完了",
-                        Some("failed") => "失敗",
-                        Some(status) => status,
-                        None => "状態不明",
+                    let (status, color) = match tool.status.as_deref() {
+                        Some("pending") => ("待機", Color::Yellow),
+                        Some("in_progress") => ("実行中", Color::Cyan),
+                        Some("completed") => ("完了", Color::Green),
+                        Some("failed") => ("失敗", Color::Red),
+                        Some(status) => (status, Color::Reset),
+                        None => ("状態不明", Color::Reset),
                     };
+                    let prefix = format!("{status}  [{kind}]  ");
                     let title = tool_label(tool, true);
-                    content.push_str(&format!("[{kind}] {status} · {title}\n"));
+                    let offset = Span::raw(&prefix).width();
+                    if offset + 10 <= width {
+                        for (i, mut line) in panel_lines(&title, width - offset).enumerate() {
+                            let label = if i == 0 { prefix.clone() } else { " ".repeat(offset) };
+                            line.spans.insert(0, Span::styled(label, Style::default().fg(color)));
+                            lines.push(line);
+                        }
+                    } else {
+                        lines.extend(panel_lines(&format!("{prefix}{title}"), width));
+                    }
                 }
                 if tools.is_empty() {
-                    content.push_str("ツール通知なし\n");
+                    lines.push(Line::styled("ツール通知なし", Style::default().add_modifier(Modifier::DIM)));
                 }
-                append_section(&mut lines, width, "ツール操作", &content);
                 let diagnostic_text = if diagnostics.is_empty() { "このセッションの診断なし" } else { diagnostics };
                 append_section(&mut lines, width, "診断ログ · 最新 16 KiB", &format!("{log:?}\n\n{diagnostic_text}"));
                 let height = usize::from(inner.height);
