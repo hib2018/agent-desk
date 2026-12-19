@@ -129,14 +129,22 @@ else:
         emit(type='response', id=req['id'], command=kind, success=not failure, data=data)
         if kind == 'prompt':
             emit(type='message_update', assistantMessageEvent=dict(type='text_delta', delta='PiReply'))
+            if not handoff:
+                import time
+                for _ in range(800):
+                    if Path('finish-pi').exists():
+                        break
+                    time.sleep(0.01)
+                else:
+                    raise TimeoutError('Pi response not released')
             emit(type='agent_settled', aborted=False)
 '''
 
 
-def test_providers(executable, fail=False, handoff=False):
+def test_providers(executable, fail=False, handoff=False, fx_only=False):
     with tempfile.TemporaryDirectory(prefix='agent-desk-providers-') as directory:
         root = Path(directory)
-        for name in ('fx', 'pi'):
+        for name in (('fx',) if fx_only else ('fx', 'pi')):
             mock = root / name
             mock.write_text(f'#!{sys.executable}\n' + MOCK)
             mock.chmod(0o700)
@@ -214,7 +222,12 @@ def test_providers(executable, fail=False, handoff=False):
 
         def stop():
             send(b'\x03\x03')
-            assert process.wait(timeout=8) == 0
+            # 最後の再描画で擬似端末の出力が詰まると終了キーを処理できない。
+            deadline = time.monotonic() + 7
+            while process.poll() is None and time.monotonic() < deadline:
+                if select.select([master], [], [], 0.1)[0]:
+                    os.read(master, 65536)
+            assert process.wait(timeout=1) == 0
 
         def comments(ours, theirs):
             send(b'\x1b')
@@ -379,7 +392,16 @@ def test_providers(executable, fail=False, handoff=False):
                 assert (root / 'pi-start').read_text().splitlines() == ['new']
                 no_prompts()
                 send(b'PromptForPi\r')
-                wait_for('PiReply', 'Ready')
+                wait_for('PiReply')
+                send(b'\x1b')
+                wait_for(cursor=False)
+                send(b'siStillHere')
+                wait_for('StillHere', cursor=True, absent='新規会話')
+                assert not (root / 'fx-load').exists()
+                (root / 'finish-pi').touch()
+                wait_for('PiReply', 'Ready', 'StillHere')
+                send(b'\x7f' * len('StillHere'))
+                wait_for(absent='StillHere')
                 screen = sessions('＋ 新規会話 · Pi  Tab 切替', 'Pi · ' + SESSION, 'FxSession')
                 assert any('●' in row and f'Pi · {SESSION}' in row for row in screen.splitlines()), screen
                 send(b'j\r')
