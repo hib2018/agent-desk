@@ -9,6 +9,24 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
+struct RequestDraft {
+    session: String,
+    prompt: String,
+    note: Composer,
+    confirming: bool,
+    top: usize,
+}
+
+impl RequestDraft {
+    fn text(&self) -> String {
+        if self.note.text.trim().is_empty() {
+            self.prompt.clone()
+        } else {
+            format!("{}\n\n追記: {}", self.prompt, self.note.text.trim())
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ReviewPane {
     root: PathBuf,
@@ -17,6 +35,7 @@ pub(super) struct ReviewPane {
     selected: usize,
     proposal_row: usize,
     editor: Option<(bool, Composer)>,
+    request: Option<RequestDraft>,
     dirty: bool,
     saving: bool,
     discard: bool,
@@ -113,7 +132,12 @@ impl ReviewPane {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
-        if let Some((_, input)) = &mut self.editor {
+        let input = match &mut self.request {
+            Some(draft) if !draft.confirming => Some(&mut draft.note),
+            Some(_) => None,
+            None => self.editor.as_mut().map(|(_, input)| input),
+        };
+        if let Some(input) = input {
             let text: String = text
                 .chars()
                 .take(4096)
@@ -126,7 +150,7 @@ impl ReviewPane {
     }
 
     pub(super) fn move_selection(&mut self, down: bool, step: usize) {
-        if self.editor.is_some() || self.saving || self.waiting() {
+        if self.request.is_some() || self.editor.is_some() || self.saving || self.waiting() {
             return;
         }
         let n = self
@@ -142,7 +166,62 @@ impl ReviewPane {
         self.notice = None;
     }
 
-    pub(super) fn key(&mut self, key: KeyEvent, width: u16) -> bool {
+    pub(super) fn has_request(&self) -> bool {
+        self.request.is_some()
+    }
+
+    pub(super) fn failed(&mut self, error: &str) {
+        if let Some(draft) = &mut self.request {
+            draft.confirming = false;
+        }
+        self.notice = Some(format!("送信できません: {error}"));
+    }
+
+    pub(super) fn request_key(
+        &mut self,
+        key: KeyEvent,
+        session: &str,
+        width: u16,
+    ) -> Option<String> {
+        let review = self.review.as_ref()?;
+        let draft = self.request.as_mut()?;
+        self.notice = None;
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) if draft.confirming => draft.confirming = false,
+            (KeyCode::Esc, _) => self.request = None,
+            (KeyCode::PageUp, _) => draft.top = draft.top.saturating_sub(5),
+            (KeyCode::PageDown, _) => draft.top = draft.top.saturating_add(5),
+            (KeyCode::Enter, KeyModifiers::NONE)
+                if !draft.confirming && key.kind == KeyEventKind::Press =>
+            {
+                draft.confirming = true;
+                draft.top = 0;
+            }
+            (KeyCode::Char('s'), KeyModifiers::NONE)
+                if draft.confirming && key.kind == KeyEventKind::Press =>
+            {
+                if session != draft.session {
+                    self.failed("送信先が変わりました");
+                } else {
+                    match review.request(&self.root) {
+                        Ok(prompt) if prompt == draft.prompt => return Some(draft.text()),
+                        Ok(_) => self.failed("依頼内容が変わりました"),
+                        Err(err) => self.failed(&err.to_string()),
+                    }
+                }
+            }
+            _ if !draft.confirming
+                && (draft.note.text.len() < 8192
+                    || matches!(key.code, KeyCode::Backspace | KeyCode::Delete)) =>
+            {
+                draft.note.edit(key, width)
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub(super) fn key(&mut self, key: KeyEvent, width: u16, session: Option<&str>) -> bool {
         if self.waiting() {
             return false;
         }
@@ -241,6 +320,26 @@ impl ReviewPane {
                     }
                 }
             }
+            KeyCode::Char('y') if key.kind == KeyEventKind::Press => {
+                if let Some(review) = self.review.as_ref().filter(|review| review.saved) {
+                    self.notice = match session {
+                        None => Some("接続中の会話が待機状態のときに使えます".into()),
+                        Some(session) => match review.request(&self.root) {
+                            Ok(prompt) => {
+                                self.request = Some(RequestDraft {
+                                    session: session.into(),
+                                    prompt,
+                                    note: Composer::default(),
+                                    confirming: false,
+                                    top: 0,
+                                });
+                                None
+                            }
+                            Err(err) => Some(err.to_string()),
+                        },
+                    };
+                }
+            }
             KeyCode::Char('r') if self.review.is_none() => self.reload(),
             KeyCode::Char('o') if key.kind == KeyEventKind::Press => {
                 if let Some(key) = self
@@ -299,12 +398,69 @@ impl ReviewPane {
         false
     }
 
-    pub(super) fn render(&self, frame: &mut Frame, area: Rect, focus: Style) {
+    pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, focus: Style) {
         let block = workspace_panel("提案レビュー · prop-review");
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let (width, height) = (usize::from(inner.width).max(1), usize::from(inner.height));
         let mut lines = Vec::new();
+        if let Some(draft) = &mut self.request {
+            lines.extend(panel_lines(
+                if draft.confirming {
+                    "送信確認 · s 送信 / Esc 編集 / PgUp・PgDn"
+                } else {
+                    "下書き · Enter 確認 / Esc 取消 / PgUp・PgDn"
+                },
+                width,
+            ));
+            lines.extend(panel_lines(
+                &format!("宛先: {}", terminal_text(&draft.session)),
+                width,
+            ));
+            if let Some(notice) = &self.notice {
+                lines.extend(panel_lines(&terminal_text(notice), width));
+            }
+            if !draft.confirming {
+                let note = &draft.note;
+                let edit = format!(
+                    "追記: {}▏{}",
+                    &note.text[..note.cursor],
+                    &note.text[note.cursor..]
+                );
+                let edit = edit
+                    .lines()
+                    .map(terminal_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let rows: Vec<_> = panel_lines(&edit, width).collect();
+                let cursor = rows
+                    .iter()
+                    .rposition(|row| row.to_string().contains('▏'))
+                    .unwrap_or(0);
+                let count = (height / 3).max(1);
+                lines.extend(
+                    rows.into_iter()
+                        .skip((cursor + 1).saturating_sub(count))
+                        .take(count),
+                );
+            }
+            let text = if draft.confirming {
+                draft.text()
+            } else {
+                draft.prompt.clone()
+            };
+            let text = text
+                .lines()
+                .map(terminal_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let body: Vec<_> = panel_lines(&text, width).collect();
+            let room = height.saturating_sub(lines.len());
+            draft.top = draft.top.min(body.len().saturating_sub(room));
+            lines.extend(body.into_iter().skip(draft.top).take(room));
+            frame.render_widget(Paragraph::new(lines), inner);
+            return;
+        }
         let mut details = Vec::new();
         let labels: Vec<_> = if let Some(review) = &self.review {
             lines.push(Line::raw(review.name.clone()));
@@ -315,7 +471,11 @@ impl ReviewPane {
             } else if self.waiting() {
                 "AEL の仕様を確認中…"
             } else if review.saved {
-                "保存済み · Esc: 一覧"
+                if review.approved() {
+                    "保存済み · y この会話で続ける（実装依頼） · Esc 一覧"
+                } else {
+                    "保存済み · y この会話で続ける（改訂依頼） · Esc 一覧"
+                }
             } else {
                 "a 承認 · c コメント · x 未確認 · l 紐づけ · o 仕様 · s 保存"
             };

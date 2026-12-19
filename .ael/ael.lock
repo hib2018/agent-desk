@@ -3,7 +3,7 @@
     "invariant.fork_requires_explicit_send": {
       "verifier_files": {
         "tests/fork_draft_pty.py": {
-          "content_hash": "8aeed1334a888719ce22d80c128f7aed2a6a105d2c17acc33c86c97e29f55609"
+          "content_hash": "2809dc3a018923435d2d7c3b13b38ba419b6cf3b50bf4863b4602eef7343e4bb"
         }
       }
     },

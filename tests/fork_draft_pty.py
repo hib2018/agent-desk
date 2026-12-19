@@ -6,6 +6,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -77,6 +78,9 @@ for line in sys.stdin:
     if method == 'session/prompt':
         with open('prompts', 'a') as log:
             log.write(json.dumps(req['params']) + '\n')
+        if os.environ.get('MOCK_REVIEW') == 'reject':
+            emit(id=req['id'], error=dict(code=-32000, message='review rejected'))
+            continue
         if os.environ.get('MOCK_STATUS'):
             status_turn += 1
             if status_turn == 2:
@@ -158,12 +162,21 @@ else:
 """
 
 
-def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False, copy=False, status=False, models=False):
+def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False, copy=False, status=False, models=False, review=False):
     with tempfile.TemporaryDirectory(prefix='agent-desk-fork-') as directory:
         root = Path(directory)
         mock = root / 'fx'
         mock.write_text(f'#!{sys.executable}\n' + MOCK_FX)
         mock.chmod(0o700)
+        if review:
+            (root / 'git').symlink_to(shutil.which('git'))
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            (root / '.git/info/exclude').write_text('/prop-review-tmp/\n')
+            folder = root / 'prop-review-tmp/review.123'
+            folder.mkdir(parents=True)
+            proposal = folder / 'proposal.txt'
+            source = 'Check panel\nApproval/Comment:\n\nAdd tests\nApproval/Comment:\n\n'
+            proposal.write_text(source)
         if rex:
             mock_rex = root / 'rex'
             mock_rex.write_text(f'#!{sys.executable}\n' + MOCK_REX)
@@ -188,7 +201,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                 stdin=slave, stdout=slave, stderr=slave,
                 env={**os.environ, 'PATH': directory, 'XDG_STATE_HOME': str(root / 'state'), 'TERM': 'xterm-256color',
                     'TERM_PROGRAM': 'rex' if rex else 'test', 'REX_BLOCK': 'block:parent' if rex else '',
-                    'MOCK_REX_FAIL': str(int(rex == 'fail')), 'MOCK_NOTE_TURN': '1' if note else '', 'MOCK_COPY': '1' if copy else '', 'MOCK_STATUS': '1' if status else '', 'MOCK_MODELS': '1' if models else ''})
+                    'MOCK_REVIEW': str(review), 'MOCK_REX_FAIL': str(int(rex == 'fail')), 'MOCK_NOTE_TURN': '1' if note else '', 'MOCK_COPY': '1' if copy else '', 'MOCK_STATUS': '1' if status else '', 'MOCK_MODELS': '1' if models else ''})
         finally:
             os.close(slave)
         decoder = codecs.getincrementaldecoder('utf-8')()
@@ -223,6 +236,9 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                     elif value in ('\x1b[?25l', '\x1b[?25h'):
                         cursor_visible = value.endswith('h')
                     elif len(value) == 1 and value.isprintable():
+                        # 全角文字を半角で上書きすると、元の後半セルは空白に戻る。
+                        if cells.get((y, x + 1)) == '':
+                            cells.pop((y, x + 1))
                         cells[y, x] = value
                         x += 1
                         if unicodedata.east_asian_width(value) in ('W', 'F'):
@@ -240,7 +256,53 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
         try:
             wait_for(lambda screen: 'Ready' in screen and cursor_visible)
             assert (root / 'mock-started').exists()
-            if models:
+            if review:
+                prompts = root / 'prompts'
+                send(b'keep draft')
+                wait_for(lambda screen: 'keep draft' in screen)
+                escape()
+                send(b'r')
+                wait_for(lambda screen: 'review.123' in screen)
+                send(b'\r')
+                wait_for(lambda screen: 'Check panel' in screen)
+                send(b'ajas\r' if review == 'implement' else b'ajcfix wording\rs\r')
+                wait_for(lambda screen: 'この会話で続ける' in ''.join(screen.split()))
+                assert not prompts.exists()
+                send(b'y')
+                wait_for(lambda screen: '宛先:initial' in ''.join(screen.split()))
+                send(b'\x1b')
+                wait_for(lambda screen: 'この会話で続ける' in ''.join(screen.split()))
+                send(b'ytry narrow layout\r')
+                wait_for(lambda screen: '送信確認' in ''.join(screen.split()) and 'try narrow layout' in screen)
+                assert not prompts.exists()
+                if review == 'implement':
+                    proposal.write_text(source.replace('panel', 'other'))
+                    send(b's')
+                    wait_for(lambda screen: '提案が変わりました' in ''.join(screen.split()))
+                    assert not prompts.exists()
+                    proposal.write_text(source)
+                    send(b'\r')
+                    wait_for(lambda screen: '送信確認' in ''.join(screen.split()))
+                send(b's')
+                if review == 'reject':
+                    wait_for(lambda screen: '依頼を再確認' in ''.join(screen.split()) and 'keep draft' in screen)
+                    send(b'r')
+                    wait_for(lambda screen: '送信できません' in ''.join(screen.split()) and 'try narrow layout' in screen)
+                    send(b'\r\r')
+                    wait_for(lambda screen: '送信確認' in ''.join(screen.split()))
+                else:
+                    wait_for(lambda screen: prompts.exists() and prompts.stat().st_size and 'Ready' in screen and 'keep draft' in screen)
+                [sent] = [json.loads(line) for line in prompts.read_text().splitlines()]
+                text = sent['prompt'][0]['text']
+                assert sent['sessionId'] == 'initial' and 'keep draft' not in text and 'try narrow layout' in text
+                assert 'review.123' in text and 'Check panel' in text
+                if review == 'implement':
+                    assert text.startswith('実装依頼') and '[承認済み] Add tests' in text
+                else:
+                    assert text.startswith('改訂依頼') and 'fix wording' in text
+            elif models:
+                wait_for(lambda screen: all(label in ''.join(screen.split()) for label in (
+                    'Mモデル', 'Codex利用枠・残り', '5時間', '週間', '保存済みコメントを一括送信', 'Ctrl+C×2終了')))
                 wait_for(lambda screen: 'tail text' in screen and cursor_visible)
                 send(b'keep this draft')
                 wait_for(lambda screen: 'keep this draft' in screen)
@@ -443,3 +505,7 @@ if __name__ == '__main__':
     print('Rex OSC 7501 の状態遷移・中止・Rex 外で送信なし: OK')
     test_fork_draft(executable, target='parent', models=True)
     print('モデル切替・失敗時の保持・下書きとセッションの維持: OK')
+    test_fork_draft(executable, review='revise')
+    test_fork_draft(executable, review='implement')
+    test_fork_draft(executable, review='reject')
+    print('提案レビューの改訂・実装依頼、差し替え拒否、下書き保護: OK')

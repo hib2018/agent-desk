@@ -2631,6 +2631,7 @@ fn screen_loop(
     let mut quota_next = Instant::now();
     let mut spec = SpecView::default();
     let mut proposal_review = review::ReviewPane::default();
+    let mut review_sending = false;
 
     loop {
         spec.poll();
@@ -2760,6 +2761,7 @@ fn screen_loop(
                             Ok((id, history)) => {
                                 if let Some(status) = &mut rex_status { status.set(RexState::Idle); }
                                 current_session = id;
+                                proposal_review = review::ReviewPane::default();
                                 models = history.model;
                                 model_error = None;
                                 tool_markers.clear();
@@ -2845,6 +2847,20 @@ fn screen_loop(
                         turn_tools.clear();
                         reply_index = None;
                         after_tool = false;
+                        if std::mem::take(&mut review_sending) {
+                            match result {
+                                Ok(was_cancelled) => {
+                                    cancelled = was_cancelled;
+                                    proposal_review = review::ReviewPane::default();
+                                }
+                                Err(err) => {
+                                    // 通常の入力欄に復元すると、版の再確認なしで再送できてしまう。
+                                    proposal_review.failed(&err.to_string());
+                                    editor_error = Some(format!("送信: {err} · r で依頼を再確認"));
+                                }
+                            }
+                            continue;
+                        }
                         match result {
                             Ok(was_cancelled) => cancelled = was_cancelled,
                             Err(err) => {
@@ -3920,7 +3936,30 @@ fn screen_loop(
         }
 
         if workspace_view == Workspace::Review {
-            if proposal_review.key(key, right_area.width) {
+            if proposal_review.has_request() {
+                if !busy && let Some(chat) = &chat
+                    && let Some(prompt) = proposal_review.request_key(key, &current_session, right_area.width)
+                {
+                    match chat.send(&mut message, prompt, &mut Vec::new()) {
+                        Ok(index) => selected = index,
+                        Err(err) => { proposal_review.failed(&err.to_string()); continue; }
+                    }
+                    review_sending = true;
+                    workspace_view = Workspace::Home;
+                    workspace_only = false;
+                    opened = None;
+                    selection_anchor = None;
+                    follow_tail = true;
+                    turn_active = true;
+                    separator_clock = Instant::now();
+                    cancelled = false;
+                    turn_message = selected;
+                    busy = true;
+                }
+                continue;
+            }
+            let destination = (chat.is_some() && !busy).then_some(current_session.as_str());
+            if proposal_review.key(key, right_area.width, destination) {
                 workspace_view = Workspace::Home;
                 workspace_only = false;
             }
@@ -4059,7 +4098,11 @@ fn screen_loop(
                 continue;
             }
             KeyCode::Char('r') if shortcut => {
-                proposal_review.reload();
+                if review_sending {
+                    editor_error = Some("レビュー依頼の応答中です".into());
+                    continue;
+                }
+                if !proposal_review.has_request() { proposal_review.reload(); }
                 workspace_view = Workspace::Review;
                 workspace_only = compact;
                 continue;

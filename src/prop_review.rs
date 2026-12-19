@@ -171,24 +171,7 @@ impl Review {
             ));
         }
         self.check_source(&path)?;
-        let mut text = String::new();
-        for item in &self.items {
-            text.push_str(&item.topic);
-            text.push_str("\nApproval/Comment:");
-            match &item.answer {
-                Answer::Pending => {}
-                Answer::Approved => text.push_str("Approved"),
-                Answer::Comment(comment) => {
-                    if comment.is_empty() || comment.len() as u64 > LIMIT {
-                        return Err(io::Error::other("コメントが空か上限を超えています"));
-                    }
-                    text.push_str("Comment: ");
-                    // JSON の引用文字列はここで使う範囲では Go の strconv.Unquote でも読める。
-                    text.push_str(&serde_json::to_string(comment)?);
-                }
-            }
-            text.push_str("\n\n");
-        }
+        let text = self.result_text()?;
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -209,6 +192,73 @@ impl Review {
         result?;
         self.saved = true;
         Ok(())
+    }
+
+    fn result_text(&self) -> io::Result<String> {
+        let mut text = String::new();
+        for item in &self.items {
+            text.push_str(&item.topic);
+            text.push_str("\nApproval/Comment:");
+            match &item.answer {
+                Answer::Pending => {}
+                Answer::Approved => text.push_str("Approved"),
+                Answer::Comment(comment) => {
+                    if comment.is_empty() || comment.len() as u64 > LIMIT {
+                        return Err(io::Error::other("コメントが空か上限を超えています"));
+                    }
+                    text.push_str("Comment: ");
+                    // JSON の引用文字列はここで使う範囲では Go の strconv.Unquote でも読める。
+                    text.push_str(&serde_json::to_string(comment)?);
+                }
+            }
+            text.push_str("\n\n");
+        }
+        Ok(text)
+    }
+
+    pub fn approved(&self) -> bool {
+        !self.items.is_empty()
+            && self
+                .items
+                .iter()
+                .all(|item| matches!(item.answer, Answer::Approved))
+    }
+
+    fn request_kind(&self) -> &'static str {
+        if self.approved() {
+            "実装依頼"
+        } else {
+            "改訂依頼"
+        }
+    }
+
+    pub fn request(&self, root: &Path) -> io::Result<String> {
+        if !self.saved {
+            return Err(io::Error::other("レビュー結果が未保存です"));
+        }
+        let path = review_dir(root, &self.name)?;
+        self.check_source(&path)?;
+        if read_text(&path.join(RESULT))? != self.result_text()? {
+            return Err(io::Error::other("保存後にレビュー結果が変わりました"));
+        }
+        let mut text = format!("{}: {BASE}/{}/{RESULT}\n", self.request_kind(), self.name);
+        if self.approved() {
+            text.push_str("以下の承認範囲だけを実装してください。各項目の動作を確認し、実行したテスト・結果と未確認事項を報告してください。\n");
+        } else {
+            text.push_str("実装せず、承認済みの内容を制約として維持し、指摘と未確認事項を反映した別の提案を作成してください。元の提案・結果は上書きせず、改訂版は全件未確認として再レビューに回してください。\n");
+        }
+        for (i, item) in self.items.iter().enumerate() {
+            let status = match &item.answer {
+                Answer::Pending => "未確認",
+                Answer::Approved => "承認済み",
+                Answer::Comment(_) => "要改訂",
+            };
+            text.push_str(&format!("\n{}. [{status}] {}", i + 1, item.topic));
+            if let Answer::Comment(comment) = &item.answer {
+                text.push_str(&format!("\n   指摘: {}", serde_json::to_string(comment)?));
+            }
+        }
+        Ok(text)
     }
 
     pub fn load_links(&mut self, root: &Path, state: &Path) -> io::Result<()> {
@@ -294,4 +344,29 @@ fn saves_compatible_results_without_replacing_an_existing_or_stale_review() {
     );
     assert_eq!(fs::read_to_string(&output).unwrap(), expected);
     assert!(list(&root).unwrap().is_empty());
+    let prompt = review.request(&root).unwrap();
+    assert!(
+        prompt.starts_with("改訂依頼")
+            && prompt.contains("[要改訂] テストを確認する")
+            && prompt.contains("指摘: ")
+    );
+    fs::write(&output, "changed").unwrap();
+    assert!(review.request(&root).is_err());
+    for (name, approved) in [("review.456", false), ("review.789", true)] {
+        let dir = root.join(BASE).join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(PROPOSAL), source).unwrap();
+        let mut next = Review::open(&root, name).unwrap();
+        assert!(next.request(&root).is_err());
+        next.items[0].answer = Answer::Approved;
+        if approved {
+            next.items[1].answer = Answer::Approved;
+        }
+        next.save(&root).unwrap();
+        let prompt = next.request(&root).unwrap();
+        assert_eq!(prompt.starts_with("実装依頼"), approved);
+        assert_eq!(prompt.contains("[未確認]"), !approved);
+        fs::write(dir.join(PROPOSAL), "changed").unwrap();
+        assert!(next.request(&root).is_err());
+    }
 }
