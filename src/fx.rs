@@ -845,7 +845,7 @@ fn send_prompt(
                 }
 
                 if let Some(message) = frame["error"]["message"].as_str() {
-                    return Err(PromptRejected(format!("session/prompt: {}", terminal_text(message))).into());
+                    return Err(PromptRejected::BeforeTurn(format!("session/prompt: {}", terminal_text(message))).into());
                 }
                 return Err("session/prompt の応答が不正です".into());
             }

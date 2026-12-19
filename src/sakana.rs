@@ -79,7 +79,10 @@ impl AgentBackend for Sakana {
         _: &mut Permissions<'_>,
     ) -> BackendResult<bool> {
         if !images.is_empty() {
-            return Err(PromptRejected("Sakana Code は画像添付に対応していません".into()).into());
+            return Err(PromptRejected::BeforeTurn(
+                "Sakana Code は画像添付に対応していません".into(),
+            )
+            .into());
         }
         self.exec(Command::new("sakana"), message, on_event)
     }
@@ -127,7 +130,7 @@ impl Sakana {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
-                PromptRejected(format!(
+                PromptRejected::BeforeTurn(format!(
                     "Sakana Code を起動できません。sakana の導入と PATH を確認してください: {e}"
                 ))
             })?;
@@ -189,8 +192,10 @@ impl Sakana {
         match result? {
             Outcome::Completed if status.success() => Ok(false),
             Outcome::Interrupted => Ok(true),
-            Outcome::Failed(reason) => Err(PromptRejected(reason.into()).into()),
-            _ => Err(PromptRejected(failure(&String::from_utf8_lossy(&bytes)).into()).into()),
+            Outcome::Failed(reason) => Err(PromptRejected::AfterStart(reason.into()).into()),
+            _ => Err(
+                PromptRejected::AfterStart(failure(&String::from_utf8_lossy(&bytes)).into()).into(),
+            ),
         }
     }
 }
@@ -237,7 +242,7 @@ fn failure(message: &str) -> &'static str {
 
 fn events(reader: impl BufRead, sequence: u64, emit: &mut Events<'_>) -> BackendResult<Outcome> {
     let mut outcome = Outcome::Missing;
-    let invalid = || PromptRejected("Sakana Code の JSONL 応答が不正です".into());
+    let invalid = || PromptRejected::AfterStart("Sakana Code の JSONL 応答が不正です".into());
     for line in reader.lines() {
         let frame: Value = serde_json::from_str(&line?).map_err(|_| invalid())?;
         let item = &frame["item"];

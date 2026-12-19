@@ -70,9 +70,16 @@ if provider == 'fx':
             assert params['sessionId'] == session, req
             text = params['prompt'][0]['text']
             if handoff:
+                if text.startswith('計画:'):
+                    revised = Path('prop-review-tmp/review.456')
+                    revised.mkdir()
+                    (revised / 'proposal.txt').write_text('RevisedItem\nApproval/Comment:\n\n')
+                    (revised / 'title.txt').write_text('RevisedPlan')
                 sessions[session].append(text)
                 record('handoff-prompts', json.dumps([provider, session, text]))
             else:
+                if os.environ['MOCK_PI_FAIL'] == '1':
+                    record('fx-blocks', json.dumps(params['prompt']))
                 record('fx-prompts', text)
             update('agent', 'FxReply')
         result = {
@@ -94,7 +101,8 @@ else:
             session_file = Path(args[args.index('--session') + 1])
             session = json.loads(session_file.read_text().splitlines()[0])['id']
         else:
-            session = f'pi-{len(list(directory.glob("*.jsonl"))) + 1}'
+            # fx と同じ ID・ターン番号でも判定と確認結果を分離する。
+            session = f'fx-{len(list(directory.glob("*.jsonl"))) + 1}'
             session_file = directory / f'{session}.jsonl'
     else:
         session_file = directory / 'fixture.jsonl'
@@ -119,6 +127,11 @@ else:
         else:
             assert kind == 'prompt' and not failure, req
             if handoff:
+                record('pi-attempts', json.dumps(req['message']))
+                if Path('reject-next').exists():
+                    Path('reject-next').unlink()
+                    emit(type='response', id=req['id'], command=kind, success=False)
+                    continue
                 record('handoff-prompts', json.dumps([provider, session, req['message']]))
                 Path('fixture-changes').write_text('MockPiChange\n')
                 for role, text in [('user', req['message']), ('assistant', 'PiReply')]:
@@ -152,7 +165,7 @@ def test_providers(executable, fail=False, handoff=False, fx_only=False):
             git = Path(shutil.which('git')).resolve()
             subprocess.run([git, 'init', '-q'], cwd=root, check=True)
             (root / 'git').symlink_to(git)
-            (root / '.git/info/exclude').write_text('/state/\n/fx\n/pi\n/git\n/handoff-prompts\n/pi-start\n/fx-load\n/pi-load\n/prop-review-tmp/\n')
+            (root / '.git/info/exclude').write_text('/state/\n/fx\n/pi\n/git\n/handoff-prompts\n/pi-attempts\n/reject-next\n/pi-start\n/fx-load\n/pi-load\n/prop-review-tmp/\n')
             folder = root / 'prop-review-tmp/review.123'
             folder.mkdir(parents=True)
             (folder / 'proposal.txt').write_text('PrivateProposalItem\nApproval/Comment:\n\n')
@@ -250,6 +263,25 @@ def test_providers(executable, fail=False, handoff=False, fx_only=False):
             wait_for('PrivateProposalItem')
             send(b'as\r')
             wait_for('保存済み', 'H 引き継ぎ')
+            if fx_only:
+                for number, stage in enumerate(('調査', '計画', '実装', '検証', '実装'), 1):
+                    if number == 3:
+                        send(b'H')
+                        wait_for('計画の再レビュー', 'RevisedPlan')
+                        send(b'\r')
+                        wait_for('未確認 1', 'RevisedItem')
+                        send(b'as\r')
+                        wait_for('保存済み', 'H 引き継ぎ')
+                    send(b'H\x12\r')
+                    wait_for('送信確認', f'{stage} → fx')
+                    assert len(prompts()) == number - 1
+                    send(b's')
+                    wait_for('提案を紐づけました')
+                    send(b'R')
+                    wait_for(f'提案の確認 · ターン {number}')
+                    assert prompts()[-1][:2] == ['fx', 'fx-1'] and prompts()[-1][2].startswith(stage + ':')
+                assert len(prompts()) == 5
+                return
             send(b'y\r')
             wait_for('送信確認')
             assert not prompts()
@@ -262,25 +294,43 @@ def test_providers(executable, fail=False, handoff=False, fx_only=False):
             for stage in ('計画', '実装', '検証', '調査'):
                 send(b'\x0e')
                 wait_for(f'{stage} → fx')
-            send(b'\t\x0f')
+            send(b'\t\x0fRetryNote')
             wait_for('調査 → Pi', 'o+依頼 r-提案・判定 d-差分 v-確認')
             send(b'\r')
-            wait_for('下書き', '宛先: Pi:pi-1', absent='送信確認')
+            wait_for('下書き', '宛先: Pi:fx-1', absent='送信確認')
             assert len(prompts()) == 1, prompts()
             send(b'\r')
             wait_for('送信確認')
             assert len(prompts()) == 1, prompts()
+            (root / 'reject-next').touch()
+            send(b's')
+            wait_for('r で依頼を再確認')
+            send(b'r')
+            wait_for('下書き', '追記: RetryNote', 'Pi が入力を受け付けませんでした', absent='送信確認')
+            attempts = root / 'pi-attempts'
+            assert len(attempts.read_text().splitlines()) == 1 and len(prompts()) == 1
+            send(b'\r')
+            wait_for('送信確認', 'RetryNote')
             send(b's')
             wait_for('提案を紐づけました')
+            first, retry = attempts.read_text().splitlines()
+            assert first == retry
             send(b'R')
-            wait_for('提案の確認', 'B 元 fx-1 #1')
+            wait_for('提案の確認 · ターン 1', 'B 元 fx-1 #1')
             _, (provider, session, text) = prompts()
-            assert (provider, session) == ('pi', 'pi-1'), prompts()
+            assert (provider, session) == ('pi', 'fx-1'), prompts()
             assert text.startswith('調査:') and 'PrivateOriginalRequest' in text, text
             assert 'PrivateProposalItem' not in text and 'PrivateWorkspaceNote' not in text, text
 
+            state = root / 'state/agent-desk'
+            [fx_turn] = state.glob('workspace-*/fx/fx-1.turn-1.json')
+            pi_turn = fx_turn.parent.parent / 'Pi' / fx_turn.name
+            assert json.loads(fx_turn.read_text())['session'] == 'fx-1'
+            assert json.loads(pi_turn.read_text())['session'] == 'Pi:fx-1'
             send(b'vMockEvidence\r')
             wait_for('動作確認: MockEvidence')
+            assert json.loads(pi_turn.read_text())['result'] == 'MockEvidence'
+            assert 'result' not in json.loads(fx_turn.read_text())
             send(b'H')
             wait_for('下書き', '計画 → Pi', 'o-依頼 r-提案・判定 d-差分 v-確認')
             send(b'\t\x12\x04\x16')
@@ -294,7 +344,7 @@ def test_providers(executable, fail=False, handoff=False, fx_only=False):
             send(b's')
             wait_for('提案を紐づけました')
             send(b'R')
-            wait_for('提案の確認', 'B 元 Pi:pi-1 #1')
+            wait_for('提案の確認', 'B 元 Pi:fx-1 #1')
             *_, (provider, session, text) = prompts()
             assert len(prompts()) == 3 and (provider, session) == ('fx', 'fx-2'), prompts()
             assert text.startswith('計画:') and '[承認済み] PrivateProposalItem' in text, text
@@ -304,9 +354,16 @@ def test_providers(executable, fail=False, handoff=False, fx_only=False):
             send(b'B')
             wait_for('提案の確認', 'N 先 fx-2 #1', 'MockEvidence')
             send(b'N')
-            wait_for('提案の確認', 'B 元 Pi:pi-1 #1')
+            wait_for('提案の確認', 'B 元 Pi:fx-1 #1')
             assert len(prompts()) == 3, prompts()
 
+            send(b'H')
+            wait_for('計画の再レビュー', 'RevisedPlan', absent='送信確認')
+            send(b'\rH')
+            wait_for('RevisedItem', '未確認 1', absent='下書き')
+            assert len(prompts()) == 3
+            send(b'as\r')
+            wait_for('保存済み', 'H 引き継ぎ')
             send(b'H')
             wait_for('下書き', '実装 → fx', '実装には全項目の承認と判定の選択が必要です')
             send(b'\r')
@@ -314,11 +371,19 @@ def test_providers(executable, fail=False, handoff=False, fx_only=False):
             assert len(prompts()) == 3, prompts()
             send(b'\x12\r')
             wait_for('送信確認')
+            send(b'\t')
+            wait_for('下書き', '実装 → Pi', absent='送信確認')
+            (root / 'pi').rename(root / 'pi-offline')
+            send(b'\r')
+            wait_for('Pi を起動できません', '下書き')
+            send(b'\t\r')
+            wait_for('送信確認', '実装 → fx', 'RevisedItem')
             assert len(prompts()) == 3, prompts()
             send(b's')
             wait_for('提案を紐づけました')
             send(b'R')
-            wait_for('提案の確認 · ターン 2')
+            wait_for('提案の確認 · ターン 2', 'B 元 fx-2 #1', 'RevisedItem')
+            assert 'RevisedItem' in prompts()[-1][2] and 'PrivateProposalItem' not in prompts()[-1][2]
             assert prompts()[-1][:2] == ['fx', 'fx-2'] and prompts()[-1][2].startswith('実装:'), prompts()
 
             send(b'H\r')
@@ -340,12 +405,19 @@ def test_providers(executable, fail=False, handoff=False, fx_only=False):
             wait_for('下書き', '実装 → fx', '追記: KeepHandoffDraft')
             send(b'\x12\r')
             wait_for('送信確認')
-            proposal = root / 'prop-review-tmp/review.123/proposal.txt'
+            proposal = root / 'prop-review-tmp/review.456/proposal.txt'
             before = proposal.read_text()
-            proposal.write_text(before.replace('PrivateProposalItem', 'ChangedProposalItem'))
+            proposal.write_text(before.replace('RevisedItem', 'ChangedProposalItem'))
             send(b's')
             wait_for('下書き', '開いた後に提案が変わりました', absent='送信確認')
             assert len(prompts()) == 5, prompts()
+            proposal.write_text(before)
+            send(b'\r')
+            wait_for('送信確認', 'KeepHandoffDraft')
+            send(b's')
+            wait_for('提案を紐づけました')
+            assert len(prompts()) == 6 and prompts()[-1][2].startswith('実装:')
+            assert 'KeepHandoffDraft' in prompts()[-1][2]
 
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 76, 0, 0))
@@ -451,3 +523,5 @@ if __name__ == '__main__':
     print('Pi startup failure keeps draft without sending it: OK')
     test_providers(executable, handoff=True)
     print('explicit fx/Pi handoffs, stage selection, and linked evidence: OK')
+    test_providers(executable, handoff=True, fx_only=True)
+    print('single-provider review, implementation, verification and rework: OK')

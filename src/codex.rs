@@ -155,7 +155,7 @@ impl Codex {
                         terminal_text(frame["error"]["message"].as_str().unwrap_or("要求エラー"));
                     let err = format!("Codex {method}: {message}");
                     return if method == "turn/start" {
-                        Err(PromptRejected(err).into())
+                        Err(PromptRejected::BeforeTurn(err).into())
                     } else {
                         Err(err.into())
                     };
@@ -302,7 +302,9 @@ impl AgentBackend for Codex {
         choose: &mut Permissions<'_>,
     ) -> BackendResult<bool> {
         if !images.is_empty() {
-            return Err(PromptRejected("Codex は画像添付に対応していません".into()).into());
+            return Err(
+                PromptRejected::BeforeTurn("Codex は画像添付に対応していません".into()).into(),
+            );
         }
         self.pending.clear();
         let result = self.request(
@@ -350,7 +352,7 @@ impl AgentBackend for Codex {
                 return match p["turn"]["status"].as_str() {
                     Some("completed") => Ok(false),
                     Some("interrupted") => Ok(true),
-                    Some("failed") => Err(PromptRejected(
+                    Some("failed") => Err(PromptRejected::AfterStart(
                         "Codex の応答に失敗しました。モデルと認証設定を確認してください".into(),
                     )
                     .into()),

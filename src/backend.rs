@@ -60,11 +60,17 @@ pub fn connect(
 }
 
 #[derive(Debug)]
-pub struct PromptRejected(pub String);
+pub enum PromptRejected {
+    // 受理されなかった依頼だけを、履歴のターン番号から除く。
+    BeforeTurn(String),
+    AfterStart(String),
+}
 
 impl std::fmt::Display for PromptRejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        match self {
+            Self::BeforeTurn(text) | Self::AfterStart(text) => f.write_str(text),
+        }
     }
 }
 

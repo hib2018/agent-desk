@@ -435,7 +435,11 @@ pub fn run_chat(target: Option<String>) -> Result<(), Box<dyn std::error::Error>
                 }
             }
             disconnected = result.as_ref().is_err_and(|err| !err.is::<PromptRejected>());
-            let diff = before.map(|snapshot| {
+            let refused = matches!(
+                result.as_ref().err().and_then(|err| err.downcast_ref::<PromptRejected>()),
+                Some(PromptRejected::BeforeTurn(_))
+            );
+            let diff = before.filter(|_| !refused).map(|snapshot| {
                 snapshot
                     .and_then(crate::agent_diff::Snapshot::finish)
                     .unwrap_or_else(|err| format!("比較不能: {err}"))

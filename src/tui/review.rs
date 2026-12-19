@@ -100,6 +100,7 @@ fn turn<'a>(
 pub(super) struct ReviewPane {
     root: PathBuf,
     linked: Option<TurnLink>,
+    plan: Option<TurnLink>,
     record_top: Option<usize>,
     evidence: Option<Composer>,
     detail_top: usize,
@@ -171,9 +172,22 @@ impl ReviewPane {
             data["stage"] = route.stage.label().into();
             data["from"] = serde_json::to_value(&route.source)?;
         }
+        if let Some(plan) = &self.plan
+            && route.is_none()
+        {
+            data["from"] = serde_json::json!([plan.data["session"], plan.data["turn"]]);
+            data["stage"] = if review.approved() {
+                "実装"
+            } else {
+                "計画"
+            }
+            .into();
+        }
         TurnLink { path, data }.save()?;
-        if route.is_some()
-            && let Some(link) = &self.linked
+        if let Some(link) = self
+            .plan
+            .as_ref()
+            .or_else(|| route.and(self.linked.as_ref()))
         {
             let bytes = std::fs::File::open(&link.path)?.take(RECORD_LIMIT as u64 + 1);
             let mut data: serde_json::Value = serde_json::from_reader(bytes)?;
@@ -287,6 +301,12 @@ impl ReviewPane {
         })()
         .err()
         .map(|err| err.to_string());
+    }
+
+    fn refresh_list(&mut self) {
+        let plan = self.plan.take();
+        self.reload();
+        self.plan = plan;
     }
 
     pub(super) fn waiting(&self) -> bool {
@@ -411,6 +431,12 @@ impl ReviewPane {
         self.notice = Some(format!("送信できません: {error}"));
     }
 
+    fn needs_review(&self) -> bool {
+        self.linked
+            .as_ref()
+            .is_some_and(|link| link.data["stage"] == "計画")
+    }
+
     pub(super) fn handoff(&mut self, session: &str, owners: &Assignments) {
         if self.editor.is_some()
             || self.evidence.is_some()
@@ -420,28 +446,38 @@ impl ReviewPane {
         {
             return;
         }
-        let Some(review) = self.review.as_ref().filter(|r| r.saved) else {
-            return;
-        };
         if let Some(draft) = self.paused.take() {
             self.request = Some(draft);
             self.notice = None;
             return;
         }
         self.notice = (|| -> io::Result<()> {
+            let Some(review) = self.review.as_ref().filter(|r| r.saved) else {
+                return Ok(());
+            };
             let current = Provider::split(session)?.0;
             if !matches!(current, Provider::Fx | Provider::Pi) {
                 return Err(io::Error::other("引き継ぎは fx と Pi のみ対応しています"));
             }
-            let source = self.linked.as_ref().and_then(|l| {
+            if self.needs_review() {
+                let proposals = prop_review::list(&self.root)?;
+                let plan = self.linked.take();
+                *self = Self {
+                    plan,
+                    root: self.root.clone(),
+                    proposals,
+                    ..Self::default()
+                };
+                return Ok(());
+            }
+            let origin = self.linked.as_ref().or(self.plan.as_ref());
+            let source = origin.and_then(|l| {
                 Some((
                     l.data["session"].as_str()?.to_owned(),
                     l.data["turn"].as_u64()? as usize,
                 ))
             });
-            let previous = self
-                .linked
-                .as_ref()
+            let previous = origin
                 .and_then(|l| l.data["stage"].as_str())
                 .unwrap_or_default();
             let route = Handoff::new(review, &self.root, source, previous, current, owners)?;
@@ -491,7 +527,7 @@ impl ReviewPane {
         self.notice = None;
         if let Some(route) = &mut draft.route {
             let current = Provider::split(session).ok()?.0;
-            let changed = if !draft.confirming && key.kind == KeyEventKind::Press {
+            let changed = if key.kind == KeyEventKind::Press {
                 match (key.code, key.modifiers) {
                     (KeyCode::Tab, _) => {
                         route.assign(owners);
@@ -515,7 +551,11 @@ impl ReviewPane {
                 || key.code == KeyCode::Enter
                 || (draft.confirming && key.code == KeyCode::Char('s'))
             {
-                let field = |name: &str| self.linked.as_ref()?.data[name].as_str();
+                if changed {
+                    draft.confirming = false;
+                }
+                let field =
+                    |name: &str| self.linked.as_ref().or(self.plan.as_ref())?.data[name].as_str();
                 match route.prompt(review, &self.root, field("diff"), field("result")) {
                     Ok(prompt) if changed => {
                         draft.prompt = prompt;
@@ -526,13 +566,16 @@ impl ReviewPane {
                         if prompt == draft.prompt
                             && route.target == current
                             && draft.session == session => {}
-                    Ok(_) => {
+                    Ok(prompt) => {
+                        draft.prompt = prompt;
                         self.failed("宛先または内容が変わりました");
                         return None;
                     }
                     Err(err) => {
                         draft.confirming = false;
-                        draft.prompt.clear();
+                        if changed {
+                            draft.prompt.clear();
+                        }
                         self.notice = Some(err.to_string());
                         return None;
                     }
@@ -726,7 +769,7 @@ impl ReviewPane {
                 self.dirty = false;
                 self.discard = false;
                 let row = self.proposal_row;
-                self.reload();
+                self.refresh_list();
                 self.selected = row.min(self.proposals.len().saturating_sub(1));
             }
             KeyCode::Enter if self.review.is_none() && key.kind == KeyEventKind::Press => {
@@ -769,7 +812,7 @@ impl ReviewPane {
                     };
                 }
             }
-            KeyCode::Char('r') if self.review.is_none() => self.reload(),
+            KeyCode::Char('r') if self.review.is_none() => self.refresh_list(),
             KeyCode::Char('o') if key.kind == KeyEventKind::Press => {
                 if let Some(key) = self
                     .review
@@ -830,6 +873,8 @@ impl ReviewPane {
     pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, focus: Style) {
         let block = workspace_panel(if let Some(link) = &self.linked {
             format!("提案の確認 · ターン {}", link.data["turn"])
+        } else if let Some(plan) = &self.plan {
+            format!("計画の再レビュー · ターン {}", plan.data["turn"])
         } else {
             "提案レビュー · prop-review".to_owned()
         });
@@ -1024,7 +1069,12 @@ impl ReviewPane {
                 Style::default().fg(Color::DarkGray),
             ));
             if review.saved && !review.all_rejected() {
-                lines.extend(panel_lines("H 引き継ぎ", width));
+                let action = if self.needs_review() {
+                    "H 計画の再レビュー"
+                } else {
+                    "H 引き継ぎ"
+                };
+                lines.extend(panel_lines(action, width));
             }
             if let Some(link) = &self.linked {
                 for (field, label) in [("from", "B 元"), ("to", "N 先")] {
@@ -1077,6 +1127,12 @@ impl ReviewPane {
                 })
                 .collect()
         } else {
+            if self.plan.is_some() {
+                lines.extend(panel_lines(
+                    "この計画で作成された提案を選択してください。前の判定は引き継ぎません。",
+                    width,
+                ));
+            }
             lines.push(Line::raw("j/k 選択 · Enter 開く · r 更新 · Esc 戻る"));
             if self.proposals.is_empty() {
                 lines.push(Line::raw("未レビューの提案はありません"));

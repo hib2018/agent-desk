@@ -290,7 +290,9 @@ impl AgentBackend for Pi {
         _: &mut Permissions<'_>,
     ) -> BackendResult<bool> {
         if !images.is_empty() {
-            return Err(PromptRejected("Pi は画像添付に対応していません".into()).into());
+            return Err(
+                PromptRejected::BeforeTurn("Pi は画像添付に対応していません".into()).into(),
+            );
         }
         self.sequence += 1;
         let id = self.sequence.to_string();
@@ -321,9 +323,10 @@ impl AgentBackend for Pi {
                 Some("response") if frame["id"] == id && frame["command"] == "prompt" => {
                     match frame["success"].as_bool() {
                         Some(false) => {
-                            return Err(
-                                PromptRejected("Pi が入力を受け付けませんでした".into()).into()
-                            );
+                            return Err(PromptRejected::BeforeTurn(
+                                "Pi が入力を受け付けませんでした".into(),
+                            )
+                            .into());
                         }
                         Some(true) => accepted = true,
                         None => return Err("Pi の prompt 応答が不正です".into()),
@@ -384,7 +387,7 @@ impl AgentBackend for Pi {
                 }
                 pending.take();
                 if failed && !cancelled {
-                    return Err(PromptRejected(
+                    return Err(PromptRejected::AfterStart(
                         "Pi の応答に失敗しました。Pi のモデルと認証設定を確認してください".into(),
                     )
                     .into());
