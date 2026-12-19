@@ -20,6 +20,7 @@ func TestManualProposalSkillRequestAndCopies(t *testing.T) {
 		"Save the original human request, with surrounding whitespace trimmed but otherwise unchanged, as UTF-8 `request.txt` in that directory, without appending a newline.",
 		"It must be nonempty, at most 256 KiB in UTF-8 bytes, and contain no U+FFFD or invalid UTF-8; validate it before creating artifacts.",
 		"Do not substitute a summary or the skill instructions.",
+		"3–5 words", "`title.txt`",
 		"Use mode `0700` for newly created review directories and `0600` for files",
 	} {
 		if !strings.Contains(string(source), instruction) {
