@@ -117,10 +117,10 @@ func readIssueSnapshot(rootProposalPath string) (*githubIssue, error) {
 	return &issue, nil
 }
 
-func saveIssueProposal(root string, items []item, issue githubIssue) (string, error) {
+func (draft proposalDraft) saveIssue(root string, issue githubIssue) (string, error) {
 	data, err := issueJSON(issue)
 	if err != nil {
 		return "", err
 	}
-	return saveProposalWithSnapshot(root, items, "", issue.Title, false, false, data)
+	return draft.save(root, "", issue.Title, false, false, data)
 }

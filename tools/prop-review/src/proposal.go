@@ -179,10 +179,32 @@ func saveProposalWithMetadata(root string, items []item, parent, request string,
 }
 
 func saveProposalWithMode(root string, items []item, parent, request string, followup, restructure bool) (string, error) {
-	return saveProposalWithSnapshot(root, items, parent, request, followup, restructure, nil)
+	return proposalDraft{items: items}.save(root, parent, request, followup, restructure, nil)
 }
 
-func saveProposalWithSnapshot(root string, items []item, parent, request string, followup, restructure bool, snapshot []byte) (string, error) {
+func validTitle(title string) bool {
+	return title != "" && len(title) <= 256 && strings.TrimSpace(title) == title && utf8.ValidString(title) && !strings.ContainsRune(title, utf8.RuneError) && strings.IndexFunc(title, unicode.IsControl) < 0
+}
+
+func readTitle(path string) (string, error) {
+	data, err := localFile(filepath.Join(filepath.Dir(path), "title.txt"))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !validTitle(string(data)) {
+		return "", errors.New("invalid proposal title")
+	}
+	return string(data), nil
+}
+
+func (draft proposalDraft) save(root string, parent, request string, followup, restructure bool, snapshot []byte) (string, error) {
+	items := draft.items
+	if draft.title != "" && !validTitle(draft.title) {
+		return "", errors.New("invalid proposal title")
+	}
 	if err := checkReviewBase(root); err != nil {
 		return "", err
 	}
@@ -209,6 +231,13 @@ func saveProposalWithSnapshot(root string, items []item, parent, request string,
 		}
 		if _, err := localFile(parent); err != nil {
 			return "", fmt.Errorf("invalid parent proposal: %w", err)
+		}
+		if draft.title == "" {
+			title, err := readTitle(parent)
+			if err != nil {
+				return "", err
+			}
+			draft.title = title
 		}
 		paths, err := proposalPaths(root)
 		if err != nil {
@@ -239,6 +268,12 @@ func saveProposalWithSnapshot(root string, items []item, parent, request string,
 	if parent != "" {
 		name := filepath.Base(filepath.Dir(parent))
 		if err := os.WriteFile(filepath.Join(dir, "parent.txt"), []byte(name+"\n"), 0600); err != nil {
+			os.RemoveAll(dir)
+			return "", err
+		}
+	}
+	if draft.title != "" {
+		if err := os.WriteFile(filepath.Join(dir, "title.txt"), []byte(draft.title), 0600); err != nil {
 			os.RemoveAll(dir)
 			return "", err
 		}
@@ -488,6 +523,11 @@ func proposalDisplayName(path, missingRequestLabel string) (string, error) {
 		request = missingRequestLabel
 	} else if err != nil {
 		return "", err
+	}
+	if err == nil {
+		if title, err := readTitle(path); err != nil || title != "" {
+			return title, err
+		}
 	}
 	label := []rune(strings.SplitN(request, "\n", 2)[0])
 	if len(label) > 100 {

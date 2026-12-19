@@ -115,7 +115,33 @@ func (c *limitedCapture) Write(p []byte) (int, error) {
 func (c *limitedCapture) String() string { return c.buf.String() }
 func (c *limitedCapture) Bytes() []byte  { return c.buf.Bytes() }
 
-// Engines return only a JSON array of proposal strings; never trust it as a proposal file.
+type proposalDraft struct {
+	title string
+	items []item
+}
+
+func generateDraft(root, prompt, engine, activity string) (proposalDraft, error) {
+	output, err := engineResponse(root, prompt, engine, 100*time.Second, os.Stderr, activity)
+	if err != nil {
+		return proposalDraft{}, err
+	}
+	var response struct {
+		Title     string          `json:"title"`
+		Proposals json.RawMessage `json:"proposals"`
+	}
+	if err := json.Unmarshal(output, &response); err != nil {
+		return proposalDraft{}, fmt.Errorf("invalid %s draft: %w", engine, err)
+	}
+	if !validTitle(response.Title) {
+		return proposalDraft{}, errors.New("invalid proposal title")
+	}
+	items, err := parseTopics(response.Proposals, engine, false)
+	if err != nil {
+		return proposalDraft{}, err
+	}
+	return proposalDraft{title: response.Title, items: items}, nil
+}
+
 func proposals(root, prompt, engine string) ([]item, error) {
 	return proposalsWithTimeout(root, prompt, engine, 100*time.Second, os.Stderr)
 }
@@ -133,6 +159,10 @@ func proposalsWithActivity(root, prompt, engine string, timeout time.Duration, p
 	if err != nil {
 		return nil, err
 	}
+	return parseTopics(output, engine, allowEmpty)
+}
+
+func parseTopics(output []byte, engine string, allowEmpty bool) ([]item, error) {
 	var topics []string
 	if err := json.Unmarshal(output, &topics); err != nil {
 		return nil, fmt.Errorf("invalid %s JSON: %w", engine, err)

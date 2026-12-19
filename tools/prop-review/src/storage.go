@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-var reviewFiles = []string{"request.txt", "proposal.txt", "proposal.review.txt", "issue.json", "parent.txt", "followup.txt", "revision.txt"}
+var reviewFiles = []string{"title.txt", "request.txt", "proposal.txt", "proposal.review.txt", "issue.json", "parent.txt", "followup.txt", "revision.txt"}
 
 // A missing base may be created later, but an existing base must not be a link.
 func checkReviewBase(root string) error {

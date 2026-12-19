@@ -82,7 +82,7 @@ Start an interactive agent in this Git repository and ask it to follow `prop-rev
 prop-review generate
 ```
 
-Enter a request to generate proposals and begin reviewing immediately. Requests accept up to 256 KiB of UTF-8, with surrounding whitespace trimmed. The root's `request.txt` stores the request. If review is cancelled, the generated unreviewed proposal remains.
+Enter a request to generate proposals and begin reviewing immediately. Requests accept up to 256 KiB of UTF-8, with surrounding whitespace trimmed. The root's `request.txt` stores the request. `generate` and `issue` store a separate short title (about 3–5 words) in `title.txt` for proposal menus. Revisions and followups inherit this title. If review is cancelled, the generated unreviewed proposal remains.
 
 ### `prop-review issue`
 
@@ -152,7 +152,7 @@ Result fields accept only an empty value (pending), `Approved`, or `Comment: "..
 
 ## Engines and failures
 
-Proposal-generation commands ask engines to read the repository and propose changes, not implement them. The following response validation and limits describe proposal generation. Responses are validated as JSON arrays of 1–10 single-line proposals; additional-question checks also allow an empty array, but comment-driven reconstruction requires 1–10 items. Language is not programmatically validated. An activity-specific spinner is shown on stderr, with a 100-second timeout. Engine process stdout is capped at 16 MiB, stderr at 64 KiB, and `npm root -g` stdout at 8 KiB. Exceeding a stream limit stops the process during collection and returns an explicit error. Invalid responses, failures, and cancelled input never overwrite earlier files.
+Proposal-generation commands ask engines to read the repository and propose changes, not implement them. The following response validation and limits describe proposal generation. For `generate` and `issue`, the response is a JSON object with a single-line `title` (up to 256 UTF-8 bytes) and a `proposals` array of 1–10 single-line proposals. Other proposal commands return arrays directly; additional-question checks also allow an empty array, but comment-driven reconstruction requires 1–10 items. Language is not programmatically validated. An activity-specific spinner is shown on stderr, with a 100-second timeout. Engine process stdout is capped at 16 MiB, stderr at 64 KiB, and `npm root -g` stdout at 8 KiB. Exceeding a stream limit stops the process during collection and returns an explicit error. Invalid responses, failures, and cancelled input never overwrite earlier files.
 
 Pi generation uses a read-only SDK session with extensions, skills, and prompt templates disabled. fx generation uses `fx ask --no-save --json`; only `final_output` is used, not accumulated output. Instructions alone cannot enforce fx tool permissions. Local fx settings, hooks, and plugins may have side effects.
 

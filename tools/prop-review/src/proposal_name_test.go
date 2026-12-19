@@ -36,6 +36,9 @@ func TestIssueProposalNamesAndRequests(t *testing.T) {
 				}
 			}
 			if strings.HasPrefix(kind, "legacy") {
+				if err := os.Remove(filepath.Join(filepath.Dir(original), "title.txt")); err != nil {
+					t.Fatal(err)
+				}
 				if err := os.Remove(filepath.Join(filepath.Dir(original), "issue.json")); err != nil {
 					t.Fatal(err)
 				}
@@ -54,6 +57,9 @@ func TestIssueProposalNamesAndRequests(t *testing.T) {
 					continue
 				}
 				label := strings.SplitN(want, "\n", 2)[0]
+				if !strings.HasPrefix(kind, "legacy") {
+					label = "Export layout options"
+				}
 				if kind == "legacy missing request" {
 					label = "Keep compatibility"
 					if selectRoot {
@@ -99,7 +105,7 @@ func TestIssueProposalNamesFollowParents(t *testing.T) {
 	root := initIssueStorageRepo(t)
 	inFixtureRepo(t, root)
 	issue := storageIssue()
-	original, err := saveIssueProposal(root, []item{{topic: "Original topic"}}, issue)
+	original, err := (proposalDraft{items: []item{{topic: "Original topic"}}}).saveIssue(root, issue)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +141,7 @@ func TestProposalNameRejectsBrokenHistory(t *testing.T) {
 	for _, kind := range []string{"cycle", "missing", "invalid parent", "symlink"} {
 		t.Run(kind, func(t *testing.T) {
 			root := initIssueStorageRepo(t)
-			original, err := saveIssueProposal(root, []item{{topic: "Topic"}}, storageIssue())
+			original, err := (proposalDraft{items: []item{{topic: "Topic"}}}).saveIssue(root, storageIssue())
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -253,7 +253,7 @@ func TestRootRequestAndIssueTitleStorage(t *testing.T) {
 		t.Fatalf("git init: %s: %v", output, err)
 	}
 	for _, text := range []string{"依頼文そのもの", "GitHub issue のタイトル"} {
-		if err := saveAndReview(root, []item{{topic: "確認案"}}, "", text, false); err != nil {
+		if err := saveAndReview(root, proposalDraft{items: []item{{topic: "確認案"}}, title: "動作確認の提案"}, text, false); err != nil {
 			t.Fatal(err)
 		}
 		paths, err := proposalPaths(root)

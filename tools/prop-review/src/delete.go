@@ -34,7 +34,7 @@ func deletionReferences(root string) (map[string]bool, error) {
 		if !entry.IsDir() {
 			return nil, fmt.Errorf("unsafe review directory: %s", dir)
 		}
-		for _, name := range []string{"proposal.txt", "proposal.review.txt", "parent.txt", "request.txt", "followup.txt", "revision.txt", "issue.json"} {
+		for _, name := range reviewFiles {
 			path := filepath.Join(dir, name)
 			info, err := os.Lstat(path)
 			if errors.Is(err, os.ErrNotExist) {
@@ -103,7 +103,7 @@ func deletionContents(path string) (string, string, error) {
 		return "", "", err
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || !slices.Contains([]string{"proposal.txt", "proposal.review.txt", "parent.txt", "request.txt", "followup.txt", "revision.txt", "issue.json"}, entry.Name()) {
+		if entry.IsDir() || !slices.Contains(reviewFiles, entry.Name()) {
 			return "", "", fmt.Errorf("unexpected file in review directory: %s", filepath.Join(dir, entry.Name()))
 		}
 		info, err := os.Lstat(filepath.Join(dir, entry.Name()))
@@ -117,6 +117,11 @@ func deletionContents(path string) (string, string, error) {
 	proposal, err := os.ReadFile(path)
 	if err != nil {
 		return "", "", err
+	}
+	if title, err := readTitle(path); err != nil {
+		return "", "", err
+	} else if title != "" {
+		proposal = append(proposal, []byte("Title: "+title+"\n")...)
 	}
 	request, err := os.ReadFile(filepath.Join(dir, "request.txt"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -206,7 +211,7 @@ func deleteProposal(root string, in io.Reader, out io.Writer) error {
 		return errors.New("proposal or review changed during confirmation")
 	}
 	dir := filepath.Dir(path)
-	for _, name := range []string{"proposal.review.txt", "parent.txt", "followup.txt", "revision.txt", "request.txt", "issue.json", "proposal.txt"} {
+	for _, name := range []string{"proposal.review.txt", "parent.txt", "followup.txt", "revision.txt", "request.txt", "title.txt", "issue.json", "proposal.txt"} {
 		err := os.Remove(filepath.Join(dir, name))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err

@@ -44,8 +44,8 @@ func issueHistoryFixture(t *testing.T) (string, string, string, githubIssue) {
 		t.Fatal(err)
 	}
 	t.Setenv("GH_OUTPUT", string(remote))
-	t.Setenv("CLARIFY_OUTPUT", fxJSON(t, `["Keep compatibility","Choose export layout"]`))
-	items, err := issueProposals(root, issue, "fx")
+	t.Setenv("CLARIFY_OUTPUT", fxJSON(t, `{"title":"Export layout options","proposals":["Keep compatibility","Choose export layout"]}`))
+	draft, err := issueProposals(root, issue, "fx")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func issueHistoryFixture(t *testing.T) (string, string, string, githubIssue) {
 	if first != issue {
 		t.Fatalf("first issue generation input: %+v; want %+v", first, issue)
 	}
-	original, err := saveIssueProposal(root, items, issue)
+	original, err := draft.saveIssue(root, issue)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestIssueHistoryAcrossRevisionAndClarifyGenerations(t *testing.T) {
 	}
 	var menu strings.Builder
 	selected, err := selectClarificationRoot([]string{original}, strings.NewReader("1\n"), &menu)
-	if err != nil || selected != original || !strings.Contains(menu.String(), issue.Title) || strings.Contains(menu.String(), "BODY_ONLY_9c2") || strings.Contains(menu.String(), "0007") {
+	if err != nil || selected != original || !strings.Contains(menu.String(), "Export layout options") || strings.Contains(menu.String(), issue.Title) || strings.Contains(menu.String(), "BODY_ONLY_9c2") || strings.Contains(menu.String(), "0007") {
 		t.Fatalf("root label must show title, not body: %q, %v", menu.String(), err)
 	}
 	menu.Reset()
@@ -156,6 +156,9 @@ func TestIssueHistoryAcrossRevisionAndClarifyGenerations(t *testing.T) {
 			t.Fatalf("generation %d: %q, %v", generation, child, err)
 		}
 		assertIssueHistoryInput(t, issueHistoryReadPrompt(t, promptFile), &issue, issue.Title, generation)
+		if title, err := readTitle(child); err != nil || title != "Export layout options" {
+			t.Fatalf("child title: %q, %v", title, err)
+		}
 		clarifyRestructureMetadata(t, child, latest, generation%3 != 0)
 		if snapshot, err := readIssueSnapshot(child); err != nil || snapshot != nil {
 			t.Fatalf("child gained issue snapshot: %+v, %v", snapshot, err)

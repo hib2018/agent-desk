@@ -39,7 +39,7 @@ func TestIssueJSONValidation(t *testing.T) {
 			if _, err := issueJSON(issue); err == nil {
 				t.Fatal("invalid issue accepted")
 			}
-			if path, err := saveIssueProposal(t.TempDir(), []item{{topic: "Topic"}}, issue); err == nil || path != "" {
+			if path, err := (proposalDraft{items: []item{{topic: "Topic"}}}).saveIssue(t.TempDir(), issue); err == nil || path != "" {
 				t.Fatalf("invalid issue saved: %q, %v", path, err)
 			}
 			if _, err := issueProposals(t.TempDir(), issue, "unused"); err == nil {
@@ -140,7 +140,7 @@ func initIssueStorageRepo(t *testing.T) string {
 func TestIssueSnapshotSaveAndDelete(t *testing.T) {
 	root := initIssueStorageRepo(t)
 	issue := storageIssue()
-	path, err := saveIssueProposal(root, []item{{topic: "Topic"}}, issue)
+	path, err := (proposalDraft{items: []item{{topic: "Topic"}}}).saveIssue(root, issue)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestIssueSnapshotWriteFailureCleanup(t *testing.T) {
 			if err != nil || (len(data) > 128) != failSnapshot {
 				t.Fatalf("invalid failure fixture: %d, %v", len(data), err)
 			}
-			if path, err := saveIssueProposal(root, []item{{topic: topic}}, issue); err == nil || path != "" {
+			if path, err := (proposalDraft{items: []item{{topic: topic}}}).saveIssue(root, issue); err == nil || path != "" {
 				t.Fatalf("write failure not returned: %q, %v", path, err)
 			}
 			entries, err := os.ReadDir(filepath.Join(root, "prop-review-tmp"))

@@ -337,15 +337,11 @@ func generate(revise bool, engine, specified string) error {
 		request = line
 		prompt = fmt.Sprintf(generatePrompt, line)
 	}
-	activity := "Generating proposals"
 	if revise {
-		activity = "Revising proposals"
-	}
-	items, err := proposalsWithActivity(root, prompt, engine, 100*time.Second, os.Stderr, false, activity)
-	if err != nil {
-		return err
-	}
-	if revise {
+		items, err := proposalsWithActivity(root, prompt, engine, 100*time.Second, os.Stderr, false, "Revising proposals")
+		if err != nil {
+			return err
+		}
 		path, err := saveProposalWithMode(root, items, parent, "", false, true)
 		if err != nil {
 			return err
@@ -353,7 +349,11 @@ func generate(revise bool, engine, specified string) error {
 		fmt.Println(displayPath(root, path))
 		return nil
 	}
-	return saveAndReview(root, items, parent, request, !revise)
+	draft, err := generateDraft(root, prompt, engine, "Generating proposals")
+	if err != nil {
+		return err
+	}
+	return saveAndReview(root, draft, request, true)
 }
 
 func revisePendingAdvice(pending, commented bool, out io.Writer) {
@@ -367,8 +367,8 @@ func revisePendingAdvice(pending, commented bool, out io.Writer) {
 	fmt.Fprintln(out, "Recommended: review pending items again in the revised proposal (`prop-review <proposal.txt>`).")
 }
 
-func saveAndReview(root string, items []item, parent, request string, openReview bool) error {
-	path, err := saveProposalWithMetadata(root, items, parent, request, false)
+func saveAndReview(root string, draft proposalDraft, request string, openReview bool) error {
+	path, err := draft.save(root, "", request, false, false, nil)
 	if err != nil {
 		return err
 	}
@@ -448,11 +448,11 @@ func generateIssue(engine string) error {
 	}); err != nil {
 		return err
 	}
-	items, err := issueProposals(root, issue, engine)
+	draft, err := issueProposals(root, issue, engine)
 	if err != nil {
 		return err
 	}
-	path, err := saveIssueProposal(root, items, issue)
+	path, err := draft.saveIssue(root, issue)
 	if err != nil {
 		return err
 	}
@@ -460,11 +460,11 @@ func generateIssue(engine string) error {
 	return run([]string{path})
 }
 
-func issueProposals(root string, issue githubIssue, engine string) ([]item, error) {
+func issueProposals(root string, issue githubIssue, engine string) (proposalDraft, error) {
 	data, err := issueJSON(issue)
 	if err != nil {
-		return nil, err
+		return proposalDraft{}, err
 	}
 	prompt := fmt.Sprintf(issuePrompt, data)
-	return proposalsWithActivity(root, prompt, engine, 100*time.Second, os.Stderr, false, "Generating issue proposals")
+	return generateDraft(root, prompt, engine, "Generating issue proposals")
 }

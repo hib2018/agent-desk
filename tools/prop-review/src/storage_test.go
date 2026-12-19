@@ -28,7 +28,7 @@ func TestSaveProposalRequiresActualGitExclusion(t *testing.T) {
 			before := initTestTree(t, filepath.Dir(existing))
 			index := initTestGit(t, root, "ls-files", "--stage")
 			for range 2 {
-				path, err := saveProposalWithSnapshot(root, []item{{topic: "secret proposal"}}, "", "secret request", false, false, []byte("secret issue"))
+				path, err := proposalDraft{items: []item{{topic: "secret proposal"}}}.save(root, "", "secret request", false, false, []byte("secret issue"))
 				if err == nil || path != "" || !strings.Contains(err.Error(), "prop-review-tmp") || !strings.Contains(err.Error(), "check .gitignore") {
 					t.Fatalf("save = %q, %v", path, err)
 				}
@@ -58,7 +58,7 @@ func TestSaveReviewRechecksGitExclusion(t *testing.T) {
 	for _, mode := range []string{"negated", "tracked", "git failure"} {
 		t.Run(mode, func(t *testing.T) {
 			root, _ := initTestRepo(t)
-			path, err := saveProposalWithSnapshot(root, []item{{topic: "secret"}}, "", "request", false, false, []byte("issue"))
+			path, err := proposalDraft{items: []item{{topic: "secret"}}}.save(root, "", "request", false, false, []byte("issue"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -97,7 +97,7 @@ func TestReviewStorageSuccess(t *testing.T) {
 	root, _ := initTestRepo(t)
 	var excludeBefore string
 	for range 2 {
-		path, err := saveProposalWithSnapshot(root, []item{{topic: "proposal"}}, "", "request", false, false, []byte("issue"))
+		path, err := proposalDraft{items: []item{{topic: "proposal"}}}.save(root, "", "request", false, false, []byte("issue"))
 		if err != nil {
 			t.Fatal(err)
 		}
