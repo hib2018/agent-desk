@@ -369,6 +369,29 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                     send(b's')
                     wait_for(lambda screen: 'Child' in screen and '分岐元の発言へ' in ''.join(screen.split()))
                     assert (root / 'loaded').read_text().splitlines() == ['parent', 'child']
+                    send(b'kh')
+                    wait_for(lambda screen: 'Parent' in screen and 'Child' not in screen and '▶' in screen)
+                    send(b'/chiLD\r')
+                    wait_for(lambda screen: 'Child' in screen and 'Parent' not in screen)
+                    send('t別案 API\r'.encode())
+                    saved = root / 'state/agent-desk/child.title'
+                    wait_for(lambda screen: saved.exists() and '別案API' in ''.join(screen.split()))
+                    assert saved.read_text() == '別案 API'
+                    send(b'\x1b')
+                    wait_for(lambda screen: '別案API' not in ''.join(screen.split()))
+                    send(b's')
+                    wait_for(lambda screen: '別案API' in ''.join(screen.split()))
+                    send(b't\x1b[200~bad\nname\x1b[201~\r')
+                    wait_for(lambda screen: '240バイト' in ''.join(screen.split()))
+                    assert saved.read_text() == '別案 API'
+                    send(b'\x1b')
+                    wait_for(lambda screen: '240バイト' not in ''.join(screen.split()))
+                    send(b'/missing\r\r')
+                    wait_for(lambda screen: '該当なし' in ''.join(screen.split()))
+                    send(b'\x1b')
+                    wait_for(lambda screen: 'Parent' in screen)
+                    send(b'/api\r')
+                    wait_for(lambda screen: '別案API' in ''.join(screen.split()) and 'Parent' not in screen)
                     send(b'u')
                     wait_for(lambda screen: '入力・コメントを破棄' in ''.join(screen.split()))
                     assert (root / 'loaded').read_text().splitlines() == ['parent', 'child']

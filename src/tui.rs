@@ -255,7 +255,11 @@ pub fn run_chat(target: Option<String>) -> Result<(), Box<dyn std::error::Error>
                         let branches = entries.iter().filter_map(|entry| {
                             read_branch(&entry.id).ok().flatten().map(|branch| (entry.id.clone(), branch))
                         }).collect();
-                        Ok(session_rows(entries, &branches))
+                        let (mut rows, grouped) = session_rows(entries, &branches);
+                        for row in &mut rows {
+                            row.alias = row.read_alias().ok();
+                        }
+                        Ok((rows, grouped))
                     }).map_err(|err| err.to_string());
                     if outgoing.send(ChatEvent::Sessions(result)).is_err() {
                         break;
@@ -646,6 +650,89 @@ enum SessionSwitch { Ordinary, Origin(Branch) }
 struct SessionRow {
     entry: SessionInfo,
     tree: Option<String>,
+    alias: Option<String>,
+    parent: Option<usize>,
+    folded: bool,
+    legacy_quote: Option<String>,
+}
+
+impl SessionRow {
+    fn title(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.entry.title)
+    }
+
+    fn read_alias(&self) -> io::Result<String> {
+        let mut title = String::new();
+        File::open(comment_path(&self.entry.id)?.with_extension("title"))?
+            .take(241).read_to_string(&mut title)?;
+        if title.len() > 240 || title.trim().is_empty() || title.chars().any(char::is_control) {
+            return Err(io::Error::other("表示名が不正です"));
+        }
+        Ok(title)
+    }
+
+    fn rename(&mut self, title: &str) -> io::Result<()> {
+        let path = comment_path(&self.entry.id)?.with_extension("title");
+        let title = title.trim();
+        if title.is_empty() {
+            if let Err(err) = std::fs::remove_file(path) && err.kind() != io::ErrorKind::NotFound {
+                return Err(err);
+            }
+            self.alias = None;
+        } else {
+            write_private_state(&path, title.as_bytes())?;
+            self.alias = Some(title.to_owned());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct SessionFilter {
+    query: String,
+    searching: bool,
+    rename: Option<String>,
+}
+
+impl SessionFilter {
+    fn visible(&self, rows: &[SessionRow]) -> Vec<usize> {
+        let query = self.query.to_lowercase();
+        if !query.is_empty() {
+            return rows.iter().enumerate().filter_map(|(i, row)| {
+                row.title().to_lowercase().contains(&query).then_some(i)
+            }).collect();
+        }
+        let mut hidden = vec![false; rows.len()];
+        let mut visible = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if row.parent.is_some_and(|p| hidden[p] || rows[p].folded) {
+                hidden[i] = true;
+            } else {
+                visible.push(i);
+            }
+        }
+        visible
+    }
+
+    fn editing(&self) -> bool { self.searching || self.rename.is_some() }
+
+    fn edit(&mut self, text: Option<&str>, index: &mut usize) -> Result<(), String> {
+        let value = if let Some(title) = &mut self.rename {
+            title
+        } else {
+            *index = 1;
+            &mut self.query
+        };
+        if let Some(text) = text {
+            if value.len() + text.len() > 240 || text.chars().any(char::is_control) {
+                return Err("1行・240バイト以内で入力してください".into());
+            }
+            value.push_str(text);
+        } else {
+            value.pop();
+        }
+        Ok(())
+    }
 }
 
 fn session_rows(entries: Vec<SessionInfo>, branches: &BTreeMap<String, Branch>) -> (Vec<SessionRow>, usize) {
@@ -663,30 +750,30 @@ fn session_rows(entries: Vec<SessionInfo>, branches: &BTreeMap<String, Branch>) 
     roots.sort_by_key(|id| remaining[*id].0);
     let mut rows = Vec::new();
     for root in roots {
-        let mut stack = vec![(root, String::new(), true)];
-        while let Some((id, indent, last)) = stack.pop() {
+        let mut stack = vec![(root, String::new(), true, None)];
+        while let Some((id, indent, last, parent)) = stack.pop() {
             let Some((_, entry)) = remaining.remove(id) else { continue; };
             let tree = if id == root {
-                format!("main  {}", entry.title)
+                "main  ".to_owned()
             } else {
-                let branch = &branches[id];
-                let title = if branch.range.is_empty() { &entry.title } else { branch.quote() };
-                let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-                let label: String = terminal_text(&title).chars().take(48).collect();
-                format!("{indent}{}{label}", if last { "└─ " } else { "├─ " })
+                format!("{indent}{}", if last { "└─ " } else { "├─ " })
             };
-            rows.push(SessionRow { entry, tree: Some(tree) });
+            let legacy_quote = branches.get(id).filter(|b| !b.range.is_empty()).map(|b| {
+                terminal_text(&b.quote().split_whitespace().collect::<Vec<_>>().join(" ")).chars().take(48).collect()
+            });
+            let index = rows.len();
+            rows.push(SessionRow { entry, tree: Some(tree), alias: None, parent, folded: false, legacy_quote });
             if let Some(siblings) = children.get(id) {
                 let mut next = indent;
                 if id != root && next.chars().count() < 18 { next.push_str(if last { "   " } else { "│  " }); }
-                stack.extend(siblings.iter().enumerate().rev().map(|(i, child)| (*child, next.clone(), i + 1 == siblings.len())));
+                stack.extend(siblings.iter().enumerate().rev().map(|(i, child)| (*child, next.clone(), i + 1 == siblings.len(), Some(index))));
             }
         }
     }
     let grouped = rows.len();
     let mut others: Vec<_> = remaining.into_values().collect();
     others.sort_by_key(|(i, _)| *i);
-    rows.extend(others.into_iter().map(|(_, entry)| SessionRow { entry, tree: None }));
+    rows.extend(others.into_iter().map(|(_, entry)| SessionRow { entry, tree: None, alias: None, parent: None, folded: false, legacy_quote: None }));
     (rows, grouped)
 }
 
@@ -701,11 +788,20 @@ fn branch_tree_groups_nested_sessions_without_hiding_unrelated_sessions() {
         ("latest".into(), branch("root", "Latest")),
         ("nested".into(), branch("latest", "Nested")),
     ]);
-    let (rows, grouped) = session_rows(entries, &branches);
+    let (mut rows, grouped) = session_rows(entries, &branches);
     assert_eq!(grouped, 4);
+    let mut filter = SessionFilter::default();
+    rows[1].folded = true;
+    assert_eq!(filter.visible(&rows), [0, 1, 3, 4]);
+    rows[0].folded = true;
+    assert_eq!(filter.visible(&rows), [0, 4]);
+    rows[2].alias = Some("別案 API".into());
+    filter.query = "案 api".into();
+    assert_eq!(filter.visible(&rows), [2]);
+    assert_eq!(rows[2].legacy_quote.as_deref(), Some("Nested"));
     assert_eq!(rows.iter().map(|row| (row.entry.id.as_str(), row.tree.as_deref())).collect::<Vec<_>>(), [
-        ("root", Some("main  root")), ("latest", Some("├─ Latest")), ("nested", Some("│  └─ Nested")),
-        ("first", Some("└─ First")), ("other", None),
+        ("root", Some("main  ")), ("latest", Some("├─ ")), ("nested", Some("│  └─ ")),
+        ("first", Some("└─ ")), ("other", None),
     ]);
 }
 
@@ -2380,6 +2476,7 @@ fn screen_loop(
     let mut current_session = chat.as_ref().map(|chat| chat.initial_session.clone()).unwrap_or_default();
     let mut sessions = Vec::<SessionRow>::new();
     let mut grouped_sessions = 0;
+    let mut filter = SessionFilter::default();
     let mut confirm_origin = None::<Branch>;
     let mut origin_range = None::<Range<usize>>;
     let mut session_index: usize = 0;
@@ -2757,6 +2854,13 @@ fn screen_loop(
             }
         }
         let editing_draft = draft_editor.is_some() || rex_editor.is_some();
+        let filtered = !filter.query.is_empty();
+        let visible_sessions = if workspace_view == Workspace::Sessions {
+            filter.visible(&sessions)
+        } else { Vec::new() };
+        let first = usize::from(filtered);
+        let last = visible_sessions.len().max(first);
+        let selected_session = session_index.checked_sub(1).and_then(|i| visible_sessions.get(i)).copied();
         let mut render_screen = |frame: &mut ratatui::Frame<'_>| {
             compact = frame.area().width < SPLIT_MIN_WIDTH;
             if !compact { workspace_only = false; }
@@ -2966,29 +3070,48 @@ fn screen_loop(
                 let block = workspace_panel(status);
                 let inner = block.inner(workspace);
                 let height = usize::from(inner.height);
-                let mut lines = vec![Line::raw("新規会話")];
+                let mut header = vec![Line::raw(if filtered || filter.editing() {
+                    "/ 検索 · t 表示名変更"
+                } else { "/ 検索 · t 表示名変更 · h/l 閉じる/開く" })];
+                if let Some(title) = &filter.rename {
+                    header.push(Line::raw("Enter 保存 · 空欄で元に戻す · Esc 取消"));
+                    header.extend(wrap_lines(&format!("表示名: {title}▏"), usize::from(inner.width).max(1)).into_iter().map(Line::raw));
+                } else if filter.searching || filtered {
+                    let prompt = format!("検索: {}{}", filter.query, if filter.searching { "▏ Enter 確定" } else { " · Esc 解除" });
+                    header.extend(wrap_lines(&prompt, usize::from(inner.width).max(1)).into_iter().map(Line::raw));
+                }
+                let height = height.saturating_sub(header.len());
+                let mut lines = if filtered { vec![] } else { vec![Line::raw("新規会話")] };
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs() as i64);
                 let mut focus_row = 0;
-                for (index, row) in sessions.iter().enumerate() {
-                    if index == grouped_sessions && grouped_sessions != 0 {
+                let current_parent = sessions.iter().find(|r| r.entry.id == current_session).and_then(|r| r.parent);
+                for &index in &visible_sessions {
+                    let row = &sessions[index];
+                    if !filtered && index == grouped_sessions && grouped_sessions != 0 {
                         lines.push(Line::raw("ほかのセッション"));
                     }
-                    if index + 1 == session_index { focus_row = lines.len(); }
+                    if Some(index) == selected_session { focus_row = lines.len(); }
                     let session = &row.entry;
-                    let active = if session.id == current_session { "● " } else { "  " };
+                    let active = if session.id == current_session { "● " } else if Some(index) == current_parent { "親 " } else { "  " };
                     let age = now.zip(session.updated_at).map(|(now, updated)| session_age(now, updated));
-                    lines.push(Line::raw(if let Some(tree) = &row.tree {
-                        format!("{active}{tree}")
+                    lines.push(Line::raw(if !filtered && let Some(tree) = &row.tree {
+                        let fold = if row.folded { "▶ " } else { "" };
+                        let quote = row.legacy_quote.as_ref().map_or(String::new(), |q| format!(" · {q}"));
+                        format!("{active}{tree}{fold}{}{quote}", row.title())
                     } else if let Some(age) = age {
-                        format!("{active}{age}  {}", session.title)
+                        format!("{active}{age}  {}", row.title())
                     } else {
-                        format!("{active}{}", session.title)
+                        format!("{active}{}", row.title())
                     }));
                 }
-                lines[focus_row].style = focus_style;
+                if lines.is_empty() {
+                    lines.push(Line::raw("該当なし"));
+                } else {
+                    lines[focus_row].style = focus_style;
+                }
                 let top = focus_row.saturating_sub(height.saturating_sub(1));
-                let visible: Vec<_> = lines.into_iter().skip(top).take(height).collect();
-                frame.render_widget(Paragraph::new(visible).block(block), workspace);
+                header.extend(lines.into_iter().skip(top).take(height));
+                frame.render_widget(Paragraph::new(header).block(block), workspace);
             } else if let Some((log, diagnostics)) = &diagnostics {
                 let block = workspace_panel("アクティビティ");
                 let inner = block.inner(workspace);
@@ -3243,6 +3366,12 @@ fn screen_loop(
         };
         let key = match next {
             Some(Event::Key(key)) => key,
+            Some(Event::Paste(text)) if workspace_view == Workspace::Sessions => {
+                if filter.editing() {
+                    session_error = filter.edit(Some(&text), &mut session_index).err();
+                }
+                continue;
+            }
             Some(Event::Paste(text)) if workspace_view == Workspace::Review => {
                 proposal_review.paste(&text);
                 continue;
@@ -3330,9 +3459,9 @@ fn screen_loop(
                         Workspace::Home => &mut home_top,
                         Workspace::Activity => &mut activity_top,
                         Workspace::Comments => &mut comments_top,
-                        Workspace::Sessions if !busy => {
+                        Workspace::Sessions if !busy && !filter.editing() => {
                             scroll(&mut session_index, count);
-                            session_index = session_index.min(sessions.len());
+                            session_index = session_index.clamp(first, last);
                             confirm_switch = false;
                             confirm_origin = None;
                             continue;
@@ -3536,14 +3665,73 @@ fn screen_loop(
 
         if workspace_view == Workspace::Sessions {
             let pending_origin = confirm_origin.take();
+            if !busy && filter.editing() {
+                if key.code == KeyCode::Esc { session_error = None; }
+                match key.code {
+                    KeyCode::Esc if filter.rename.is_some() => filter.rename = None,
+                    KeyCode::Esc => {
+                        filter = SessionFilter::default();
+                        session_index = selected_session.map_or(0, |i| i + 1);
+                    }
+                    KeyCode::Enter if key.kind == KeyEventKind::Press && session_error.is_none() => {
+                        if let (Some(title), Some(i)) = (&filter.rename, selected_session) {
+                            match sessions[i].rename(title) {
+                                Ok(()) => {
+                                    filter = SessionFilter::default();
+                                    session_index = i + 1;
+                                }
+                                Err(err) => session_error = Some(format!("表示名の保存: {err}")),
+                            }
+                        } else {
+                            filter.searching = false;
+                        }
+                    }
+                    KeyCode::Backspace => session_error = filter.edit(None, &mut session_index).err(),
+                    KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                        session_error = filter.edit(Some(&ch.to_string()), &mut session_index).err();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if !busy && key.modifiers.is_empty() {
+                if matches!(key.code, KeyCode::Char('/' | 't')) {
+                    confirm_switch = false;
+                    session_error = None;
+                    if key.code == KeyCode::Char('/') {
+                        // 検索結果からツリーへ戻るときも選択した枝を表示する。
+                        for row in &mut sessions { row.folded = false; }
+                        if !filtered { session_index = selected_session.map_or(0, |i| i + 1); }
+                        filter.searching = true;
+                    } else if selected_session.is_some() {
+                        filter.rename = Some(String::new());
+                    } else {
+                        session_error = Some("会話を選んでください".into());
+                    }
+                    continue;
+                }
+                if filtered && key.code == KeyCode::Esc {
+                    session_index = selected_session.map_or(0, |i| i + 1);
+                    filter = SessionFilter::default();
+                    confirm_switch = false;
+                    session_error = None;
+                    continue;
+                }
+                if filtered && selected_session.is_none() { continue; }
+                if !filtered && matches!(key.code, KeyCode::Char('h' | 'l')) {
+                    confirm_switch = false;
+                    if let Some(i) = selected_session && sessions.get(i + 1).is_some_and(|r| r.parent == Some(i)) {
+                        sessions[i].folded = key.code == KeyCode::Char('h');
+                    }
+                    continue;
+                }
                 let confirm_jump = pending_origin.is_some() && key.code == KeyCode::Enter;
                 if key.kind == KeyEventKind::Press && (key.code == KeyCode::Char('u') || confirm_jump) {
                     confirm_switch = false;
                     if let Some(chat) = &chat {
                         let result = if confirm_jump {
                             Ok(pending_origin)
-                        } else if let Some(row) = session_index.checked_sub(1).and_then(|index| sessions.get(index)) {
+                        } else if let Some(row) = selected_session.map(|index| &sessions[index]) {
                             read_branch(&row.entry.id)
                         } else { Ok(None) };
                         session_error = match result {
@@ -3568,16 +3756,16 @@ fn screen_loop(
                     }
                     KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp => {
                         let step = if key.code == KeyCode::PageUp { 10 } else { 1 };
-                        session_index = session_index.saturating_sub(step);
+                        session_index = session_index.saturating_sub(step).max(first);
                         confirm_switch = false;
                     }
                     KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
                         let step = if key.code == KeyCode::PageDown { 10 } else { 1 };
-                        session_index = session_index.saturating_add(step).min(sessions.len());
+                        session_index = session_index.saturating_add(step).min(last);
                         confirm_switch = false;
                     }
                     KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                        let target = session_index.checked_sub(1).and_then(|index| sessions.get(index)).map(|row| &row.entry);
+                        let target = selected_session.map(|index| &sessions[index]).map(|row| &row.entry);
                         if target.is_some_and(|session| session.id == current_session) {
                             workspace_view = Workspace::Home;
                         } else if !confirm_switch && (!input.text.is_empty() || !attachments.is_empty() || draft.is_some() || quote_preview.is_some() || comments_unsaved) {
@@ -3845,6 +4033,7 @@ fn screen_loop(
                     workspace_only = compact;
                     workspace_view = Workspace::Sessions;
                     sessions.clear();
+                    filter = SessionFilter::default();
                     grouped_sessions = 0;
                     session_index = 0;
                     session_error = None;
