@@ -1,38 +1,12 @@
-use crate::attachment::{Attachment, MAX_ATTACHMENTS, MAX_IMAGE_BYTES};
 use crate::Role;
+use crate::attachment::{Attachment, MAX_ATTACHMENTS, MAX_IMAGE_BYTES};
+use crate::backend::*;
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::error::Error;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
-
-#[derive(Debug)]
-pub struct PromptRejected(String);
-
-impl std::fmt::Display for PromptRejected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "session/prompt: {}", self.0)
-    }
-}
-
-impl Error for PromptRejected {}
-
-pub enum PromptEvent<'a> {
-    Started(PromptCancel),
-    Text(&'a str),
-    Image(&'a Value),
-    Tool(ToolUpdate),
-}
-
-pub struct ToolUpdate {
-    pub id: String,
-    pub starts_call: bool,
-    pub title: Option<String>,
-    pub target: Option<String>,
-    pub kind: Option<String>,
-    pub status: Option<String>,
-}
 
 impl ToolUpdate {
     fn parse(update: &Value) -> Option<Self> {
@@ -86,12 +60,6 @@ fn tool_updates_only_extract_displayable_targets() {
     assert_eq!(target(json!({"toolCallId":"t", "kind":"fetch", "rawInput":{"url":"https://example.org/docs?token=secret"}})).as_deref(), Some("https://example.org/docs"));
 }
 
-#[derive(Clone)]
-pub struct PermissionRequest {
-    description: String,
-    options: Vec<(String, String)>,
-}
-
 impl PermissionRequest {
     fn parse(params: &Value) -> Option<Self> {
         let tool = &params["toolCall"];
@@ -126,35 +94,6 @@ impl PermissionRequest {
         }
         (!options.is_empty()).then_some(Self { description, options })
     }
-
-    pub fn display(&self) -> String {
-        let mut display = format!("{}\n\n選択肢:", self.description);
-        for (index, (_, label)) in self.options.iter().enumerate() {
-            display.push_str(&format!("\n{}: {label}", index + 1));
-        }
-        display
-    }
-
-    pub fn choice(&self, input: &str) -> Option<usize> {
-        let index = input.trim().parse::<usize>().ok()?.checked_sub(1)?;
-        (index < self.options.len()).then_some(index)
-    }
-
-    fn selected_id(&self, index: usize) -> Option<&str> {
-        self.options.get(index).map(|(id, _)| id.as_str())
-    }
-}
-
-pub(crate) fn terminal_text(text: &str) -> String {
-    let mut safe = String::new();
-    for ch in text.chars() {
-        if ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
-            safe.extend(ch.escape_default());
-        } else {
-            safe.push(ch);
-        }
-    }
-    safe
 }
 
 #[test]
@@ -176,12 +115,6 @@ fn permission_requires_a_valid_explicit_choice() {
 
     params["options"][1]["optionId"] = json!("accept");
     assert!(PermissionRequest::parse(&params).is_none());
-}
-
-pub struct SessionInfo {
-    pub id: String,
-    pub title: String,
-    pub updated_at: Option<i64>,
 }
 
 // ACP の更新日時はタイムゾーン付きの形式だけを受け付け、秒未満は表示に使わない。
@@ -240,19 +173,6 @@ fn parses_session_updates_with_timezones() {
     assert_eq!(parse_updated_at("２０２６-12-09T00:00:00Z"), None);
 }
 
-pub struct HistoryMessage {
-    pub role: Role,
-    pub text: String,
-    pub markers: Vec<usize>,
-    pub attachments: Vec<Attachment>,
-    message_id: Option<String>,
-}
-
-pub struct ModelOptions {
-    pub current: String,
-    pub choices: Vec<String>,
-}
-
 impl ModelOptions {
     fn parse(result: &Value) -> Option<Self> {
         let model = result["configOptions"].as_array()?.iter()
@@ -279,24 +199,6 @@ fn model_options_use_only_the_reported_model_choices() {
     assert_eq!(options.choices, ["one", "two"]);
 }
 
-#[derive(Default)]
-pub struct SessionHistory {
-    pub model: Option<ModelOptions>,
-    pub messages: Vec<HistoryMessage>,
-    pub tools: VecDeque<ToolUpdate>,
-}
-
-pub struct PromptCancel {
-    input: Arc<Mutex<ChildStdin>>,
-    request_id: u64,
-}
-
-impl PromptCancel {
-    pub fn send(self) -> io::Result<()> {
-        cancel_prompt(&mut *lock_input(&self.input)?, self.request_id)
-    }
-}
-
 fn lock_input(input: &Mutex<ChildStdin>) -> io::Result<MutexGuard<'_, ChildStdin>> {
     input.lock().map_err(|_| io::Error::other("fx の標準入力を操作できません"))
 }
@@ -319,6 +221,12 @@ pub struct FxSession {
 }
 
 impl FxSession {
+    fn take_request_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        id
+    }
+
     pub fn connect(
         log: Option<std::fs::File>,
         session_instructions: Option<String>,
@@ -369,17 +277,33 @@ impl FxSession {
         match session.switch_session(target) {
             Ok(history) => Ok((session, history)),
             Err(error) => {
-                let _ = session.close();
+                let _ = Box::new(session).close();
                 Err(error)
             }
         }
     }
 
-    pub fn id(&self) -> &str {
+}
+
+impl AgentBackend for FxSession {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            resume: true,
+            fork: true,
+            images: true,
+            permissions: true,
+            models: true,
+            quota: true,
+        }
+    }
+    fn fork(&mut self, source: &str) -> BackendResult<String> {
+        fork_session(source)
+    }
+    fn id(&self) -> &str {
         &self.session_id
     }
 
-    pub fn list_sessions(&mut self) -> Result<Vec<SessionInfo>, Box<dyn Error>> {
+    fn list_sessions(&mut self) -> Result<Vec<SessionInfo>, Box<dyn Error>> {
         if !self.capabilities["sessionCapabilities"]["list"].is_object()
             || self.capabilities["loadSession"].as_bool() != Some(true)
         {
@@ -417,7 +341,16 @@ impl FxSession {
         }
     }
 
-    pub fn switch_session(&mut self, target: Option<String>) -> Result<SessionHistory, Box<dyn Error>> {
+    fn switch_session(&mut self, target: Option<String>) -> Result<SessionHistory, Box<dyn Error>> {
+        let valid_id = |id: &str| {
+            matches!(
+                crate::backend::Provider::split(id),
+                Ok((crate::backend::Provider::Fx, _))
+            )
+        };
+        if target.as_deref().is_some_and(|id| !valid_id(id)) {
+            return Err("fx のセッション ID が不正です".into());
+        }
         let request_id = self.take_request_id();
         let mut history = SessionHistory::default();
         let mut after_tool = false;
@@ -443,12 +376,16 @@ impl FxSession {
         history.model = ModelOptions::parse(&result);
         self.session_id = match target {
             Some(id) => id,
-            None => result["sessionId"].as_str().filter(|id| !id.is_empty()).ok_or("セッション ID がありません")?.to_owned(),
+            None => result["sessionId"]
+                .as_str()
+                .filter(|id| valid_id(id))
+                .ok_or("セッション ID がありません")?
+                .to_owned(),
         };
         Ok(history)
     }
 
-    pub fn set_model(&mut self, id: &str) -> Result<ModelOptions, Box<dyn Error>> {
+    fn set_model(&mut self, id: &str) -> Result<ModelOptions, Box<dyn Error>> {
         let request_id = self.take_request_id();
         let params = json!({ "sessionId": self.session_id, "configId": "model", "value": id });
         let result = session_request(&mut *lock_input(&self.input)?, &mut self.reader, request_id,
@@ -456,18 +393,12 @@ impl FxSession {
         ModelOptions::parse(&result).ok_or_else(|| "fx の応答にモデル設定がありません".into())
     }
 
-    fn take_request_id(&mut self) -> u64 {
-        let id = self.next_request_id;
-        self.next_request_id += 1;
-        id
-    }
-
-    pub fn prompt(
+    fn prompt(
         &mut self,
         message: &str,
         images: Vec<Value>,
-        on_event: impl FnMut(PromptEvent<'_>) -> std::io::Result<()>,
-        on_permission: impl FnMut(&PermissionRequest) -> std::io::Result<Option<usize>>,
+        on_event: &mut Events<'_>,
+        on_permission: &mut Permissions<'_>,
     ) -> Result<bool, Box<dyn Error>> {
         let request_id = self.take_request_id();
         send_prompt(
@@ -482,19 +413,21 @@ impl FxSession {
         )
     }
 
-    pub fn abort_handle(&self) -> impl FnOnce() -> std::io::Result<()> + use<> {
+    fn abort_handle(&self) -> Abort {
         let child = Arc::clone(&self.child);
-        move || {
+        Box::new(move || {
             let mut child = child.lock().map_err(|_| std::io::Error::other("fx のプロセスを操作できません"))?;
             if child.try_wait()?.is_none() {
                 child.kill()?;
             }
             Ok(())
-        }
+        })
     }
 
-    pub fn close(self) -> Result<(), Box<dyn Error>> {
-        let Self { child, input, reader, .. } = self;
+    fn close(self: Box<Self>) -> Result<(), Box<dyn Error>> {
+        let Self {
+            child, input, reader, ..
+        } = *self;
         drop(input);
         drop(reader);
 
@@ -828,7 +761,10 @@ fn send_prompt(
         writeln!(writer, "{request}")?;
         writer.flush()?;
     }
-    on_event(PromptEvent::Started(PromptCancel { input: Arc::clone(input), request_id }))?;
+    on_event(PromptEvent::Started(PromptCancel(Box::new({
+        let input = Arc::clone(input);
+        move || cancel_prompt(&mut *lock_input(&input)?, request_id)
+    }))))?;
 
     loop {
         let mut line = String::new();
@@ -909,7 +845,7 @@ fn send_prompt(
                 }
 
                 if let Some(message) = frame["error"]["message"].as_str() {
-                    return Err(PromptRejected(terminal_text(message)).into());
+                    return Err(PromptRejected(format!("session/prompt: {}", terminal_text(message))).into());
                 }
                 return Err("session/prompt の応答が不正です".into());
             }

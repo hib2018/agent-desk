@@ -3,7 +3,11 @@ use super::{
     Rect, Span, Style, panel_lines, state_dir, terminal_text, workspace_panel, write_private_state,
 };
 use crate::prop_review::{self, Answer, Review};
-use crate::{Message, Role};
+use crate::{
+    Message, Role,
+    backend::Provider,
+    workflow::{Assignments, Handoff},
+};
 use ratatui::Frame;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
@@ -11,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 struct RequestDraft {
+    route: Option<Handoff>,
     session: String,
     prompt: String,
     note: Composer,
@@ -28,6 +33,30 @@ impl RequestDraft {
     }
 }
 
+pub(super) struct SendCheck {
+    root: PathBuf,
+    session: String,
+    proposal: String,
+    digest: String,
+}
+impl SendCheck {
+    pub(super) fn validate(&self, session: &str, text: &str) -> io::Result<()> {
+        let review = Review::reopen(&self.root, &self.proposal)?;
+        if self.session != session || review.fingerprint(&self.root, text)? != self.digest {
+            return Err(io::Error::other("送信先または承認範囲が変わりました"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct TurnRecord {
+    pub cancelled: bool,
+    pub diff: Option<String>,
+    pub log: String,
+}
+
+const RECORD_LIMIT: usize = 2 * 1024 * 1024;
+
 struct TurnLink {
     path: PathBuf,
     data: serde_json::Value,
@@ -35,7 +64,11 @@ struct TurnLink {
 
 impl TurnLink {
     fn save(&self) -> io::Result<()> {
-        write_private_state(&self.path, &serde_json::to_vec(&self.data)?)
+        let bytes = serde_json::to_vec(&self.data)?;
+        if bytes.len() > RECORD_LIMIT {
+            return Err(io::Error::other("ターン記録が保存上限を超えました"));
+        }
+        write_private_state(&self.path, &bytes)
     }
 
     fn result(&self) -> &str {
@@ -67,6 +100,7 @@ fn turn<'a>(
 pub(super) struct ReviewPane {
     root: PathBuf,
     linked: Option<TurnLink>,
+    record_top: Option<usize>,
     evidence: Option<Composer>,
     detail_top: usize,
     proposals: Vec<(String, String)>,
@@ -75,6 +109,7 @@ pub(super) struct ReviewPane {
     proposal_row: usize,
     editor: Option<(bool, Composer)>,
     request: Option<RequestDraft>,
+    paused: Option<RequestDraft>,
     dirty: bool,
     saving: bool,
     discard: bool,
@@ -92,11 +127,29 @@ fn link_path(root: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 impl ReviewPane {
+    pub(super) fn send_check(&self, text: &str) -> io::Result<SendCheck> {
+        let review = self
+            .review
+            .as_ref()
+            .ok_or_else(|| io::Error::other("提案がありません"))?;
+        let draft = self
+            .request
+            .as_ref()
+            .ok_or_else(|| io::Error::other("依頼がありません"))?;
+        Ok(SendCheck {
+            root: self.root.clone(),
+            proposal: review.name.clone(),
+            session: draft.session.clone(),
+            digest: review.fingerprint(&self.root, text)?,
+        })
+    }
+
     pub(super) fn link_turn(
         &self,
         session: &str,
         messages: &[Message],
         index: usize,
+        record: TurnRecord,
     ) -> io::Result<()> {
         let (path, number, prompt) = turn(session, messages, index)?;
         let review = self
@@ -104,22 +157,48 @@ impl ReviewPane {
             .as_ref()
             .ok_or_else(|| io::Error::other("提案がありません"))?;
         let digest = review.fingerprint(&self.root, prompt)?;
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "cwd": std::env::current_dir()?, "root": self.root, "session": session, "turn": number,
             "proposal": format!("prop-review-tmp/{}/proposal.txt", review.name),
             "digest": digest, "selected": self.selected,
+            "cancelled":record.cancelled,"diff":record.diff,"log":record.log.chars().take(16000).collect::<String>(),
         });
-        TurnLink { path, data }.save()
+        if serde_json::to_vec(&data)?.len() > RECORD_LIMIT - 65536 {
+            data["diff"] = "比較不能: 記録が上限を超えました".into();
+        }
+        let route = self.request.as_ref().and_then(|d| d.route.as_ref());
+        if let Some(route) = route {
+            data["stage"] = route.stage.label().into();
+            data["from"] = serde_json::to_value(&route.source)?;
+        }
+        TurnLink { path, data }.save()?;
+        if route.is_some()
+            && let Some(link) = &self.linked
+        {
+            let bytes = std::fs::File::open(&link.path)?.take(RECORD_LIMIT as u64 + 1);
+            let mut data: serde_json::Value = serde_json::from_reader(bytes)?;
+            if data["digest"] != link.data["digest"] {
+                return Err(io::Error::other("引き継ぎ元の版が変わりました"));
+            }
+            data["to"] = serde_json::json!([session, number]);
+            TurnLink {
+                path: link.path.clone(),
+                data,
+            }
+            .save()?;
+        }
+        Ok(())
     }
 
     pub(super) fn from_turn(session: &str, messages: &[Message], index: usize) -> io::Result<Self> {
-        let (path, number, prompt) = turn(session, messages, index)?;
+        let (_, number, prompt) = turn(session, messages, index)?;
+        let path = super::saved_path(session, &format!("turn-{number}.json"))?;
         let mut bytes = Vec::new();
         std::fs::File::open(&path)?
-            .take(65537)
+            .take(RECORD_LIMIT as u64 + 1)
             .read_to_end(&mut bytes)?;
         let mismatch = || io::Error::other("依頼と提案の版が一致しません");
-        if bytes.len() > 65536 {
+        if bytes.len() > RECORD_LIMIT {
             return Err(mismatch());
         }
         let data: serde_json::Value = serde_json::from_slice(&bytes)?;
@@ -167,8 +246,20 @@ impl ReviewPane {
         }
     }
 
+    pub(super) fn peer(&self, back: bool) -> Option<(String, usize)> {
+        let pair = &self.linked.as_ref()?.data[if back { "from" } else { "to" }];
+        Some((
+            pair[0].as_str()?.to_owned(),
+            pair[1].as_u64()?.try_into().ok()?,
+        ))
+    }
+
     pub(super) fn inspecting(&self) -> bool {
-        self.linked.is_some() && self.evidence.is_none() && !self.waiting()
+        self.request.is_none()
+            && self.linked.is_some()
+            && self.record_top.is_none()
+            && self.evidence.is_none()
+            && !self.waiting()
     }
 
     pub(super) fn spec_key(&self) -> Option<String> {
@@ -320,17 +411,140 @@ impl ReviewPane {
         self.notice = Some(format!("送信できません: {error}"));
     }
 
+    pub(super) fn handoff(&mut self, session: &str, owners: &Assignments) {
+        if self.editor.is_some()
+            || self.evidence.is_some()
+            || self.record_top.is_some()
+            || self.waiting()
+            || self.saving
+        {
+            return;
+        }
+        let Some(review) = self.review.as_ref().filter(|r| r.saved) else {
+            return;
+        };
+        if let Some(draft) = self.paused.take() {
+            self.request = Some(draft);
+            self.notice = None;
+            return;
+        }
+        self.notice = (|| -> io::Result<()> {
+            let current = Provider::split(session)?.0;
+            if !matches!(current, Provider::Fx | Provider::Pi) {
+                return Err(io::Error::other("引き継ぎは fx と Pi のみ対応しています"));
+            }
+            let source = self.linked.as_ref().and_then(|l| {
+                Some((
+                    l.data["session"].as_str()?.to_owned(),
+                    l.data["turn"].as_u64()? as usize,
+                ))
+            });
+            let previous = self
+                .linked
+                .as_ref()
+                .and_then(|l| l.data["stage"].as_str())
+                .unwrap_or_default();
+            let route = Handoff::new(review, &self.root, source, previous, current, owners)?;
+            let prompt = route
+                .prompt(review, &self.root, None, None)
+                .unwrap_or_else(|err| err.to_string());
+            self.request = Some(RequestDraft {
+                route: Some(route),
+                session: session.into(),
+                prompt,
+                note: Composer::default(),
+                confirming: false,
+                top: 0,
+            });
+            Ok(())
+        })()
+        .err()
+        .map(|e| e.to_string());
+    }
+
+    pub(super) fn destination(&self, session: &str) -> Option<Provider> {
+        let draft = self.request.as_ref()?;
+        let target = draft.route.as_ref()?.target;
+        (!draft.confirming
+            && draft.session == session
+            && target != Provider::split(session).ok()?.0)
+            .then_some(target)
+    }
+
+    pub(super) fn retarget(&mut self, session: &str) {
+        if let Some(draft) = &mut self.request {
+            draft.session = session.into();
+            draft.confirming = false;
+            self.notice = Some("接続しました。内容を再確認してください".into());
+        }
+    }
+
     pub(super) fn request_key(
         &mut self,
         key: KeyEvent,
         session: &str,
         width: u16,
+        owners: &mut Assignments,
     ) -> Option<String> {
         let review = self.review.as_ref()?;
         let draft = self.request.as_mut()?;
         self.notice = None;
+        if let Some(route) = &mut draft.route {
+            let current = Provider::split(session).ok()?.0;
+            let changed = if !draft.confirming && key.kind == KeyEventKind::Press {
+                match (key.code, key.modifiers) {
+                    (KeyCode::Tab, _) => {
+                        route.assign(owners);
+                        true
+                    }
+                    (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
+                        route.advance(current, owners);
+                        true
+                    }
+                    (KeyCode::Char(c @ ('o' | 'r' | 'd' | 'v')), KeyModifiers::CONTROL) => {
+                        let i = "ordv".find(c)?;
+                        route.include[i] = !route.include[i];
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if changed
+                || key.code == KeyCode::Enter
+                || (draft.confirming && key.code == KeyCode::Char('s'))
+            {
+                let field = |name: &str| self.linked.as_ref()?.data[name].as_str();
+                match route.prompt(review, &self.root, field("diff"), field("result")) {
+                    Ok(prompt) if changed => {
+                        draft.prompt = prompt;
+                        draft.top = 0;
+                        return None;
+                    }
+                    Ok(prompt)
+                        if prompt == draft.prompt
+                            && route.target == current
+                            && draft.session == session => {}
+                    Ok(_) => {
+                        self.failed("宛先または内容が変わりました");
+                        return None;
+                    }
+                    Err(err) => {
+                        draft.confirming = false;
+                        draft.prompt.clear();
+                        self.notice = Some(err.to_string());
+                        return None;
+                    }
+                }
+            }
+        }
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) if draft.confirming => draft.confirming = false,
+            (KeyCode::Esc, _) if draft.route.is_some() => {
+                self.paused = self.request.take();
+                self.notice = Some("送信を取消 · H で下書きを再開 · 画面を離れると破棄".into());
+            }
             (KeyCode::Esc, _) => self.request = None,
             (KeyCode::PageUp, _) => draft.top = draft.top.saturating_sub(5),
             (KeyCode::PageDown, _) => draft.top = draft.top.saturating_add(5),
@@ -346,6 +560,9 @@ impl ReviewPane {
                 if session != draft.session {
                     self.failed("送信先が変わりました");
                 } else {
+                    if draft.route.is_some() {
+                        return Some(draft.text());
+                    }
                     match review.request(&self.root) {
                         Ok(prompt) if prompt == draft.prompt => return Some(draft.text()),
                         Ok(_) => self.failed("依頼内容が変わりました"),
@@ -498,6 +715,7 @@ impl ReviewPane {
                 self.selected = row.min(self.proposals.len().saturating_sub(1));
             }
             KeyCode::Enter if self.review.is_none() && key.kind == KeyEventKind::Press => {
+                self.paused = None;
                 if let Some((name, _)) = self.proposals.get(self.selected) {
                     match Review::open(&self.root, name) {
                         Ok(mut review) => {
@@ -522,6 +740,7 @@ impl ReviewPane {
                         Some(session) => match review.request(&self.root) {
                             Ok(prompt) => {
                                 self.request = Some(RequestDraft {
+                                    route: None,
                                     session: session.into(),
                                     prompt,
                                     note: Composer::default(),
@@ -612,8 +831,41 @@ impl ReviewPane {
                 },
                 width,
             ));
+            if let Some(route) = &draft.route {
+                let mark = |i: usize| if route.include[i] { "+" } else { "-" };
+                lines.extend(panel_lines(
+                    &format!(
+                        "{} → {} · {}",
+                        route.stage.label(),
+                        route.target.label(),
+                        terminal_text(&route.cwd.to_string_lossy())
+                    ),
+                    width,
+                ));
+                if !draft.confirming {
+                    lines.extend(panel_lines(
+                        &format!(
+                            "Tab 担当 · Ctrl+n 工程 · Ctrl+\no{}依頼 r{}提案・判定 d{}差分 v{}確認",
+                            mark(0),
+                            mark(1),
+                            mark(2),
+                            mark(3)
+                        ),
+                        width,
+                    ));
+                }
+            }
             lines.extend(panel_lines(
-                &format!("宛先: {}", terminal_text(&draft.session)),
+                &format!(
+                    "宛先: {}",
+                    if draft.route.as_ref().is_some_and(
+                        |r| Provider::split(&draft.session).is_ok_and(|(p, _)| p != r.target)
+                    ) {
+                        "新規 · Enter 接続のみ".to_owned()
+                    } else {
+                        terminal_text(&draft.session)
+                    }
+                ),
                 width,
             ));
             if let Some(notice) = &self.notice {
@@ -719,7 +971,22 @@ impl ReviewPane {
                 "─".repeat(width),
                 Style::default().fg(Color::DarkGray),
             ));
+            if review.saved && !review.all_rejected() {
+                lines.extend(panel_lines("H 引き継ぎ", width));
+            }
             if let Some(link) = &self.linked {
+                for (field, label) in [("from", "B 元"), ("to", "N 先")] {
+                    if let Some(session) = link.data[field][0].as_str() {
+                        lines.extend(panel_lines(
+                            &format!(
+                                "{label} {} #{}",
+                                terminal_text(session),
+                                link.data[field][1]
+                            ),
+                            width,
+                        ));
+                    }
+                }
                 details.extend(
                     panel_lines(
                         &format!("動作確認: {}", terminal_text(link.result())),

@@ -60,7 +60,7 @@ fn code_diff() -> io::Result<Vec<u8>> {
     if !status.success() {
         return Err(io::Error::other(format!(
             "git diff: {}",
-            crate::fx::terminal_text(String::from_utf8_lossy(&stderr).trim())
+            crate::backend::terminal_text(String::from_utf8_lossy(&stderr).trim())
         )));
     }
     if patch.is_empty() {

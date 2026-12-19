@@ -121,7 +121,7 @@ for line in sys.stdin:
     sessions = [{'sessionId': 'parent', 'cwd': os.getcwd(), 'title': 'Parent'}]
     if os.environ.get('MOCK_REVIEW'):
         sessions.append({'sessionId': 'initial', 'cwd': os.getcwd(), 'title': 'Original'})
-    if Path(os.environ['XDG_STATE_HOME'], 'agent-desk/child.branch.json').exists():
+    if any(Path(os.environ['XDG_STATE_HOME'], 'agent-desk').glob('workspace-*/fx/child.branch.json')):
         sessions.append({'sessionId': 'child', 'cwd': os.getcwd(), 'title': 'Child'})
     result = {
         'initialize': {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True, 'sessionCapabilities': {'list': {}}}},
@@ -290,7 +290,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                 wait_for(lambda screen: '実装依頼' in screen)
                 assert len(prompts.read_text().splitlines()) == 1
                 send(b'y\rs')
-                wait_for(lambda screen: len(list((root / 'state/agent-desk').glob('*.turn-*.json'))) == 2)
+                wait_for(lambda screen: len(list((root / 'state/agent-desk').glob('workspace-*/fx/*.turn-*.json'))) == 2)
                 send(b'R')
                 wait_for(lambda screen: '動作未確認' in screen and 'Add coverage' in screen)
                 send(b'vtests passed\rq')
@@ -382,7 +382,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                     send(b'R')
                     wait_for(lambda screen: '未紐づけ' in ''.join(screen.split()))
                 if review == 'reject':
-                    assert not list((root / 'state/agent-desk').glob('*.turn-*.json'))
+                    assert not list((root / 'state/agent-desk').glob('workspace-*/fx/*.turn-*.json'))
                 [sent] = [json.loads(line) for line in prompts.read_text().splitlines()]
                 text = sent['prompt'][0]['text']
                 assert sent['sessionId'] == 'initial' and 'keep draft' not in text and 'try narrow layout' in text
@@ -410,7 +410,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                 assert (root / 'loaded').read_text().splitlines() == ['parent']
                 assert not (root / 'prompts').exists()
                 send(b'\x1b')
-                wait_for(lambda screen: 'モデル · Enter' not in screen and 'model-rejected' not in screen)
+                wait_for(lambda screen: 'モデル · fx' not in screen and 'model-rejected' not in screen)
                 send(b'i')
                 wait_for(lambda screen: 'keep this draft' in screen and cursor_visible)
                 send(b'\r')
@@ -484,7 +484,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                     wait_for(lambda screen: 's から開き直せます' in screen if rex == 'fail' else '別タブで開きました' in screen)
                     assert json.loads((root / 'rex-command').read_text()) == [str(executable), '--tui', '--session', 'child']
                     assert (root / 'loaded').read_text().splitlines() == ['parent']
-                    assert (root / 'state/agent-desk/child.branch.json').exists()
+                    assert list((root / 'state/agent-desk').glob('workspace-*/fx/child.branch.json'))
                     assert not (root / 'prompts').exists()
                 elif sticky:
                     send(b'k\r')
@@ -503,7 +503,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                     wait_for(lambda screen: cursor_visible and 'Sticky answer' in screen)
                     assert not (root / 'prompts').exists()
                     assert (root / 'sticky-calls').read_text().splitlines() == ['called']
-                    saved = root / 'state/agent-desk/parent.sticky.json'
+                    [saved] = (root / 'state/agent-desk').glob('workspace-*/fx/parent.sticky.json')
                     assert saved.is_file() and 'Sticky answer' in saved.read_text()
                     send(b'\r')
                     prompts = root / 'prompts'
@@ -528,7 +528,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                     send(b'/chiLD\r')
                     wait_for(lambda screen: 'Child' in screen and 'Parent' not in screen)
                     send('t別案 API\r'.encode())
-                    saved = root / 'state/agent-desk/child.title'
+                    saved = next((root / 'state/agent-desk').glob('workspace-*/fx')) / 'child.title'
                     wait_for(lambda screen: saved.exists() and '別案API' in ''.join(screen.split()))
                     assert saved.read_text() == '別案 API'
                     send(b'\x1b')

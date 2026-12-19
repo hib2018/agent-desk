@@ -3,8 +3,8 @@ mod sticky;
 
 use crate::attachment::{Attachment, MAX_ATTACHMENTS, MAX_IMAGE_BYTES};
 use crate::workspace::{self, NOTE_PATH, skill_name_char};
-use crate::fx::{FxSession, ModelOptions, SessionHistory, PermissionRequest, PromptCancel, PromptEvent, PromptRejected, SessionInfo, ToolUpdate, terminal_text};
 use crate::{Message, Role};
+use crate::backend::{self, ModelOptions, PermissionRequest, PromptCancel, PromptEvent, PromptRejected, Provider, SessionHistory, SessionInfo, ToolUpdate, terminal_text};
 use crate::rex_edit::{ProgramStatus, State as RexState};
 use crossterm::{cursor::SetCursorStyle, execute};
 use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
@@ -31,11 +31,14 @@ enum ChatEvent {
     Notice(String),
     Tool(ToolUpdate),
     Permission(PermissionRequest, mpsc::Sender<Option<usize>>),
-    Done(Result<bool, String>),
+    Done(Result<bool, String>, Option<String>),
     Sessions(Result<(Vec<SessionRow>, usize), String>),
     ForkTab(Result<(), String>),
     ModelChanged(Result<ModelOptions, String>),
-    Switched(Result<(String, SessionHistory), String>, SessionSwitch),
+    Switched(
+        Result<(String, SessionHistory, backend::Capabilities), String>,
+        SessionSwitch,
+    ),
 }
 
 const SKILL_WARNING: &str = "skill discovery warning: candidate ";
@@ -125,9 +128,9 @@ fn reply_filter_routes_only_known_diagnostics_across_chunks() {
 }
 
 enum ChatRequest {
-    Prompt(String, Vec<serde_json::Value>),
+    Prompt(String, Vec<serde_json::Value>, Option<review::SendCheck>),
     ListSessions,
-    SwitchSession(Option<String>, SessionSwitch),
+    SwitchSession(Provider, Option<String>, SessionSwitch),
     Fork(Branch),
     SetModel(String),
 }
@@ -135,20 +138,35 @@ enum ChatRequest {
 struct ChatConnection {
     requests: mpsc::Sender<ChatRequest>,
     initial_session: String,
+    capabilities: backend::Capabilities,
     events: mpsc::Receiver<ChatEvent>,
     diagnostics: Diagnostics,
 }
 
 impl ChatConnection {
-    fn send(&self, history: &mut Vec<Message>, text: String, attachments: &mut Vec<Attachment>) -> io::Result<usize> {
+    fn send(
+        &self,
+        history: &mut Vec<Message>,
+        text: String,
+        attachments: &mut Vec<Attachment>,
+        record: Option<review::SendCheck>,
+    ) -> io::Result<usize> {
         if !attachments.is_empty() {
+            if !self.capabilities.images {
+                return Err(io::Error::other("画像添付に対応していません"));
+            }
             let encoded: usize = attachments.iter().map(|file| file.size.div_ceil(3) * 4).sum();
             if serde_json::to_vec(&text)?.len() + encoded > 7 * 1024 * 1024 {
                 return Err(io::Error::other("本文と添付が送信サイズの上限を超えています"));
             }
         }
-        let blocks = attachments.iter().map(Attachment::block).collect::<io::Result<Vec<_>>>()?;
-        self.requests.send(ChatRequest::Prompt(text.clone(), blocks)).map_err(io::Error::other)?;
+        let blocks = attachments
+            .iter()
+            .map(Attachment::block)
+            .collect::<io::Result<Vec<_>>>()?;
+        self.requests
+            .send(ChatRequest::Prompt(text.clone(), blocks, record))
+            .map_err(io::Error::other)?;
         let id = history.len();
         history.push(Message { id, role: Role::User, text, attachments: std::mem::take(attachments) });
         Ok(id)
@@ -235,46 +253,72 @@ fn tool_status_updates_one_row_without_erasing_title() {
 
 pub fn run_chat(target: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let (diagnostics, log) = Diagnostics::open()?;
-    let (mut session, history) = FxSession::connect(Some(log), Some(workspace::note_instructions()), target).map_err(|err| {
-        io::Error::other(format!("{err}（fx の診断ログ: {:?}）", diagnostics.path))
-    })?;
+    let (mut session, history) = backend::connect(Some(log), Some(workspace::note_instructions()), target)
+        .map_err(|err| io::Error::other(format!("{err}（fx の診断ログ: {:?}）", diagnostics.path)))?;
     let abort = session.abort_handle();
+    let external_abort = std::sync::Arc::new(std::sync::Mutex::new(None::<backend::Abort>));
+    let active_abort = external_abort.clone();
+    let capabilities = session.capabilities();
     let initial_session = session.id().to_owned();
     let (requests, incoming) = mpsc::channel();
     let (outgoing, events) = mpsc::channel();
-    outgoing.send(ChatEvent::Switched(Ok((initial_session.clone(), history)), SessionSwitch::Ordinary))
+    outgoing
+        .send(ChatEvent::Switched(
+            Ok((initial_session.clone(), history, capabilities)),
+            SessionSwitch::Ordinary,
+        ))
         .map_err(io::Error::other)?;
 
-    // ACP の応答待ちで画面操作を止めないよう、通信は別スレッドに任せる。
+    // バックエンドの応答待ちで画面操作を止めないよう、通信は別スレッドに任せる。
     let worker = std::thread::spawn(move || {
+        let mut external: Option<Box<dyn backend::AgentBackend>> = None;
+        let mut active_provider = Provider::Fx;
+        let mut disconnected = false;
         for request in incoming {
-            let (message, attachments) = match request {
-                ChatRequest::Prompt(message, attachments) => (message, attachments),
+            let (message, attachments, record) = match request {
+                ChatRequest::Prompt(message, attachments, record) => (message, attachments, record),
                 ChatRequest::ListSessions => {
-                    let result = session.list_sessions().and_then(|entries| {
-                        let branches = entries.iter().filter_map(|entry| {
-                            read_branch(&entry.id).ok().flatten().map(|branch| (entry.id.clone(), branch))
-                        }).collect();
-                        let (mut rows, grouped) = session_rows(entries, &branches);
-                        for row in &mut rows {
-                            row.alias = row.read_alias().ok();
-                        }
-                        Ok((rows, grouped))
-                    }).map_err(|err| err.to_string());
+                    let result = session
+                        .list_sessions()
+                        .and_then(|mut entries| {
+                            entries.retain(|row| matches!(Provider::split(&row.id), Ok((Provider::Fx, _))));
+                            entries.extend(known_sessions()?);
+                            let branches = entries
+                                .iter()
+                                .filter_map(|entry| {
+                                    read_branch(&entry.id)
+                                        .ok()
+                                        .flatten()
+                                        .map(|branch| (entry.id.clone(), branch))
+                                })
+                                .collect();
+                            let (mut rows, grouped) = session_rows(entries, &branches);
+                            for row in &mut rows {
+                                row.alias = row.read_alias().ok();
+                            }
+                            Ok((rows, grouped))
+                        })
+                        .map_err(|err| err.to_string());
                     if outgoing.send(ChatEvent::Sessions(result)).is_err() {
                         break;
                     }
                     continue;
                 }
                 ChatRequest::SetModel(id) => {
-                    let result = session.set_model(&id).map_err(|err| err.to_string());
-                    if outgoing.send(ChatEvent::ModelChanged(result)).is_err() { break; }
+                    let result = external
+                        .as_mut()
+                        .unwrap_or(&mut session)
+                        .set_model(&id)
+                        .map_err(|err| err.to_string());
+                    if outgoing.send(ChatEvent::ModelChanged(result)).is_err() {
+                        break;
+                    }
                     continue;
                 }
                 ChatRequest::Fork(branch) => {
                     let created = (|| -> Result<_, Box<dyn std::error::Error>> {
                         let data = branch.encode()?;
-                        let id = crate::fx::fork_session(&branch.parent)?;
+                        let id = session.fork(&branch.parent)?;
                         branch_path(&id).and_then(|path| write_private_state(&path, &data))
                             .map_err(|err| format!("分岐 {id} の情報を保存できません: {err}"))?;
                         Ok(id)
@@ -285,31 +329,87 @@ pub fn run_chat(target: Option<String>) -> Result<(), Box<dyn std::error::Error>
                                 .map_err(|err| format!("分岐 {id} のタブを開けません。s から開き直せます: {err}"))
                         }))
                     } else {
-                        ChatEvent::Switched(created.and_then(|id| {
-                            session.switch_session(Some(id.clone())).map(|history| (id.clone(), history))
-                                .map_err(|err| format!("分岐 {id} を開けません: {err}"))
-                        }), SessionSwitch::Ordinary)
+                        ChatEvent::Switched(
+                            created.and_then(|id| {
+                                session
+                                    .switch_session(Some(id.clone()))
+                                    .map(|history| (id.clone(), history, session.capabilities()))
+                                    .map_err(|err| format!("分岐 {id} を開けません: {err}"))
+                            }),
+                            SessionSwitch::Ordinary,
+                        )
                     };
                     if outgoing.send(event).is_err() { break; }
                     continue;
                 }
-                ChatRequest::SwitchSession(target, intent) => {
-                    let result = session.switch_session(target)
-                        .map(|history| (session.id().to_owned(), history)).map_err(|err| err.to_string());
+                ChatRequest::SwitchSession(provider, target, intent) => {
+                    let result = (|| -> backend::BackendResult<_> {
+                        let (id, history, caps, replacement) = if provider == Provider::Fx {
+                            let history = session.switch_session(target)?;
+                            (session.id().to_owned(), history, session.capabilities(), None)
+                        } else {
+                            let (next, history) = provider.connect_external(target)?;
+                            let id = provider.key(next.id());
+                            let caps = next.capabilities();
+                            let saved = comment_path(&id).and_then(|path| {
+                                if caps.resume {
+                                    write_private_state(
+                                        &path.with_extension("session"),
+                                        std::env::current_dir()?.as_os_str().as_encoded_bytes(),
+                                    )
+                                } else {
+                                    Ok(())
+                                }
+                            });
+                            if let Err(err) = saved {
+                                let _ = next.close();
+                                return Err(err.into());
+                            }
+                            (id, history, caps, Some(next))
+                        };
+                        active_provider = provider;
+                        disconnected = false;
+                        *active_abort.lock().unwrap() = replacement.as_ref().map(|s| s.abort_handle());
+                        if let Some(old) = std::mem::replace(&mut external, replacement) {
+                            let _ = old.close();
+                        }
+                        Ok((id, history, caps))
+                    })()
+                    .map_err(|err| format!("{}: {err}", provider.label()));
                     if outgoing.send(ChatEvent::Switched(result, intent)).is_err() {
                         break;
                     }
                     continue;
                 }
             };
+            if disconnected {
+                let error = "接続が切れました。会話を再開するか、別の宛先を選んでください";
+                if outgoing.send(ChatEvent::Done(Err(error.into()), None)).is_err() {
+                    break;
+                }
+                continue;
+            }
             let mut filter = ReplyFilter::default();
             let emit = |event| outgoing.send(event).map_err(io::Error::other);
-            let result = session.prompt(
+            let before = record.as_ref().map(|_| crate::agent_diff::Snapshot::capture());
+            // 作業ツリー取得中にも提案や判定が書き換わるため、通信の直前に再照合する。
+            if let Some(check) = record {
+                let id = active_provider.key(external.as_ref().unwrap_or(&session).id());
+                if let Err(err) = check.validate(&id, &message) {
+                    if outgoing.send(ChatEvent::Done(Err(err.to_string()), None)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let is_fx = external.is_none();
+            let result = external.as_mut().unwrap_or(&mut session).prompt(
                 &message,
                 attachments,
-                |event| match event {
+                &mut |event| match event {
                     PromptEvent::Started(cancel) => emit(ChatEvent::Started(cancel)),
-                    PromptEvent::Text(text) => filter.push(text, emit),
+                    PromptEvent::Text(text) if is_fx => filter.push(text, emit),
+                    PromptEvent::Text(text) => emit(ChatEvent::Text(text.to_owned())),
                     PromptEvent::Image(image) => {
                         if let Some(event) = std::mem::take(&mut filter).finish() { emit(event)?; }
                         emit(ChatEvent::Image(image.clone()))
@@ -321,7 +421,7 @@ pub fn run_chat(target: Option<String>) -> Result<(), Box<dyn std::error::Error>
                         emit(ChatEvent::Tool(tool))
                     }
                 },
-                |request| {
+                &mut |request| {
                     let (answer, response) = mpsc::channel();
                     if outgoing.send(ChatEvent::Permission(request.clone(), answer)).is_err() {
                         return Ok(None);
@@ -334,18 +434,41 @@ pub fn run_chat(target: Option<String>) -> Result<(), Box<dyn std::error::Error>
                     break;
                 }
             }
-            let failed = result.as_ref().is_err_and(|err| !err.is::<PromptRejected>());
-            if outgoing.send(ChatEvent::Done(result.map_err(|e| e.to_string()))).is_err() || failed {
+            disconnected = result.as_ref().is_err_and(|err| !err.is::<PromptRejected>());
+            let diff = before.map(|snapshot| {
+                snapshot
+                    .and_then(crate::agent_diff::Snapshot::finish)
+                    .unwrap_or_else(|err| format!("比較不能: {err}"))
+            });
+            if outgoing
+                .send(ChatEvent::Done(result.map_err(|e| e.to_string()), diff))
+                .is_err()
+            {
                 break;
             }
+        }
+        if let Some(other) = external {
+            let _ = other.close();
         }
         session
     });
 
-    let result = run_screen(Vec::new(), Some(ChatConnection { requests, initial_session, events, diagnostics }));
+    let result = run_screen(
+        Vec::new(),
+        Some(ChatConnection {
+            requests,
+            initial_session,
+            events,
+            diagnostics,
+            capabilities,
+        }),
+    );
     // 応答待ちで終了するときは、通信スレッドを待つ前に子プロセスを止める。
     let interrupted = !matches!(result, Ok(false));
     if interrupted {
+        if let Some(stop) = external_abort.lock().unwrap().take() {
+            let _ = stop();
+        }
         abort()?;
     }
     let closed = worker.join().map_err(|_| "fx 通信スレッドが異常終了しました")?.close();
@@ -549,11 +672,72 @@ struct Comment {
 
 const COMMENT_LIMIT: u64 = 1024 * 1024;
 
+fn workspace_state() -> io::Result<PathBuf> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    std::env::current_dir()?.hash(&mut hash);
+    Ok(state_dir()?.join(format!("workspace-{:016x}", hash.finish())))
+}
+
 fn comment_path(session: &str) -> io::Result<PathBuf> {
-    if session.is_empty() || !session.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) {
-        return Err(io::Error::other("コメント用のセッション ID が不正です"));
+    let (provider, id) = Provider::split(session)?;
+    Ok(workspace_state()?.join(provider.label()).join(format!("{id}.json")))
+}
+
+fn saved_path(session: &str, extension: &str) -> io::Result<PathBuf> {
+    let path = comment_path(session)?.with_extension(extension);
+    // 旧形式には接続先がないため、fx の読み込みにだけ使う。
+    if Provider::split(session)?.0 == Provider::Fx && !path.try_exists()? {
+        let legacy = state_dir()?.join(format!("{session}.{extension}"));
+        if legacy.try_exists()? {
+            return Ok(legacy);
+        }
     }
-    Ok(state_dir()?.join(format!("{session}.json")))
+    Ok(path)
+}
+
+fn known_sessions() -> io::Result<Vec<SessionInfo>> {
+    let mut rows = Vec::new();
+    for &provider in Provider::ALL.iter().filter(|p| **p != Provider::Fx) {
+        let folder = workspace_state()?.join(provider.label());
+        let entries = match std::fs::read_dir(folder) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_file() || path.extension().is_none_or(|ext| ext != "session") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let key = provider.key(id);
+            if Provider::split(&key).is_err() {
+                continue;
+            }
+            let mut cwd = String::new();
+            File::open(&path)?.take(8192).read_to_string(&mut cwd)?;
+            if std::path::Path::new(&cwd) != std::env::current_dir()? {
+                continue;
+            }
+            let updated_at = entry
+                .metadata()?
+                .modified()?
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|s| s.as_secs() as i64);
+            rows.push(SessionInfo {
+                id: key,
+                title: format!("{} · {id}", provider.label()),
+                updated_at,
+            });
+        }
+    }
+    rows.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
+    Ok(rows)
 }
 
 fn state_dir() -> io::Result<PathBuf> {
@@ -628,7 +812,7 @@ fn branch_path(session: &str) -> io::Result<PathBuf> {
 }
 
 fn read_branch(session: &str) -> io::Result<Option<Branch>> {
-    let file = match File::open(branch_path(session)?) {
+    let file = match File::open(saved_path(session, "branch.json")?) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
@@ -645,7 +829,12 @@ fn read_branch(session: &str) -> io::Result<Option<Branch>> {
     Ok(Some(Branch { parent, user, text, range: start..end }))
 }
 
-enum SessionSwitch { Ordinary, Origin(Branch) }
+enum SessionSwitch {
+    Ordinary,
+    Origin(Branch),
+    Handoff,
+    Peer(usize),
+}
 
 struct SessionRow {
     entry: SessionInfo,
@@ -663,7 +852,7 @@ impl SessionRow {
 
     fn read_alias(&self) -> io::Result<String> {
         let mut title = String::new();
-        File::open(comment_path(&self.entry.id)?.with_extension("title"))?
+        File::open(saved_path(&self.entry.id, "title")?)?
             .take(241).read_to_string(&mut title)?;
         if title.len() > 240 || title.trim().is_empty() || title.chars().any(char::is_control) {
             return Err(io::Error::other("表示名が不正です"));
@@ -675,9 +864,7 @@ impl SessionRow {
         let path = comment_path(&self.entry.id)?.with_extension("title");
         let title = title.trim();
         if title.is_empty() {
-            if let Err(err) = std::fs::remove_file(path) && err.kind() != io::ErrorKind::NotFound {
-                return Err(err);
-            }
+            write_private_state(&path, b"")?;
             self.alias = None;
         } else {
             write_private_state(&path, title.as_bytes())?;
@@ -2617,6 +2804,8 @@ fn screen_loop(
     let mut git_result = None;
     let mut editor_error: Option<String> = None;
     let mut current_session = chat.as_ref().map(|chat| chat.initial_session.clone()).unwrap_or_default();
+    let mut new_provider = Provider::Fx;
+    let mut provider = Provider::Fx;
     let mut sessions = Vec::<SessionRow>::new();
     let mut grouped_sessions = 0;
     let mut filter = SessionFilter::default();
@@ -2686,6 +2875,7 @@ fn screen_loop(
     let mut quota_job = None::<mpsc::Receiver<crate::fx::PlanQuota>>;
     let mut quota_next = Instant::now();
     let mut spec = SpecView::default();
+    let mut owners = crate::workflow::Assignments::default();
     let mut proposal_review = review::ReviewPane::default();
     let mut review_sending = false;
 
@@ -2715,7 +2905,7 @@ fn screen_loop(
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(chat) = &chat {
+        if let Some(chat) = &mut chat {
             while busy {
                 match chat.events.try_recv() {
                     Ok(ChatEvent::Text(text)) if !text.is_empty() => {
@@ -2814,10 +3004,15 @@ fn screen_loop(
                     Ok(ChatEvent::Switched(result, intent)) => {
                         busy = false;
                         match result {
-                            Ok((id, history)) => {
+                            Ok((id, history, caps)) => {
+                                chat.capabilities = caps;
+                                notices.clear();
                                 if let Some(status) = &mut rex_status { status.set(RexState::Idle); }
+                                provider = Provider::split(&id)?.0;
                                 current_session = id;
-                                proposal_review = review::ReviewPane::default();
+                                if !matches!(intent, SessionSwitch::Handoff) {
+                                    proposal_review = review::ReviewPane::default();
+                                }
                                 models = history.model;
                                 model_error = None;
                                 tool_markers.clear();
@@ -2836,7 +3031,9 @@ fn screen_loop(
                                 stickies = sticky::Book::load(&current_session, &message);
                                 comments_unsaved = false;
                                 comments_write_blocked = false;
-                                match comment_path(&current_session).and_then(|path| restore_comments(&path, &message)) {
+                                match saved_path(&current_session, "json")
+                                    .and_then(|path| restore_comments(&path, &message))
+                                {
                                     Ok((saved, omitted)) => {
                                         comments = saved;
                                         if omitted > 0 {
@@ -2875,6 +3072,37 @@ fn screen_loop(
                                             editor_error = Some("親チャットを開きましたが、分岐元の発言を特定できません".into());
                                         }
                                     }
+                                    SessionSwitch::Handoff => {
+                                        proposal_review.retarget(&current_session);
+                                        composing = false;
+                                        workspace_view = Workspace::Review;
+                                        cancelled = false;
+                                        continue;
+                                    }
+                                    SessionSwitch::Peer(turn) => {
+                                        if let Some((index, _)) = message
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, m)| m.role == Role::User)
+                                            .nth(turn.saturating_sub(1))
+                                        {
+                                            match review::ReviewPane::from_turn(&current_session, &message, index) {
+                                                Ok(pane) => {
+                                                    proposal_review = pane;
+                                                    selected = index;
+                                                    follow_tail = false;
+                                                    reveal_selection = true;
+                                                    composing = false;
+                                                    workspace_view = Workspace::Review;
+                                                    cancelled = false;
+                                                    continue;
+                                                }
+                                                Err(err) => editor_error = Some(err.to_string()),
+                                            }
+                                        } else {
+                                            editor_error = Some("引き継ぎ先の発言を特定できません".into());
+                                        }
+                                    }
                                     SessionSwitch::Ordinary => {}
                                 }
                                 cancelled = false;
@@ -2882,12 +3110,17 @@ fn screen_loop(
                                 workspace_view = Workspace::Home;
                             }
                             Err(err) => {
-                                if workspace_view == Workspace::Sessions { session_error = Some(terminal_text(&err)); }
-                                else { editor_error = Some(terminal_text(&err)); }
+                                if matches!(intent, SessionSwitch::Handoff) {
+                                    proposal_review.failed(&err);
+                                } else if workspace_view == Workspace::Sessions {
+                                    session_error = Some(terminal_text(&err));
+                                } else {
+                                    editor_error = Some(terminal_text(&err));
+                                }
                             }
                         }
                     }
-                    Ok(ChatEvent::Done(result)) => {
+                    Ok(ChatEvent::Done(result, diff)) => {
                         if let Some(status) = &mut rex_status {
                             status.set(match &result {
                                 Ok(false) => RexState::Done,
@@ -2900,22 +3133,50 @@ fn screen_loop(
                         prompt_cancel = None;
                         cancelling = false;
                         writing = false;
-                        turn_tools.clear();
+                        let completed_tools = std::mem::take(&mut turn_tools);
                         reply_index = None;
                         after_tool = false;
                         if std::mem::take(&mut review_sending) {
                             match result {
                                 Ok(was_cancelled) => {
                                     cancelled = was_cancelled;
-                                    if !was_cancelled {
-                                        editor_error = Some(match proposal_review.link_turn(&current_session, &message, turn_message) {
+                                    let log = tools
+                                        .iter()
+                                        .filter(|tool| completed_tools.contains(&tool.id))
+                                        .map(|tool| {
+                                            format!(
+                                                "{} · {}",
+                                                tool.status.as_deref().unwrap_or("状態不明"),
+                                                tool_label(tool, true)
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    let record = review::TurnRecord {
+                                        cancelled: was_cancelled,
+                                        diff,
+                                        log,
+                                    };
+                                    editor_error = Some(
+                                        match proposal_review.link_turn(
+                                            &current_session,
+                                            &message,
+                                            turn_message,
+                                            record,
+                                        ) {
+                                            Ok(()) if was_cancelled => "中止 · R で途中の差分を確認".into(),
                                             Ok(()) => "提案を紐づけました · R で確認".into(),
-                                            Err(err) => format!("応答完了 · 提案は未紐づけ: {}", terminal_text(&err.to_string())),
-                                        });
-                                    }
+                                            Err(err) => format!("提案は未紐づけ: {}", terminal_text(&err.to_string())),
+                                        },
+                                    );
                                     proposal_review = review::ReviewPane::default();
                                 }
                                 Err(err) => {
+                                    if diff.is_none() && message.len() == turn_message + 1 {
+                                        message.pop();
+                                        selected = message.len().saturating_sub(1);
+                                        history_layout.invalidate_from(turn_message);
+                                    }
                                     // 通常の入力欄に復元すると、版の再確認なしで再送できてしまう。
                                     proposal_review.failed(&err.to_string());
                                     editor_error = Some(format!("送信: {err} · r で依頼を再確認"));
@@ -2964,7 +3225,7 @@ fn screen_loop(
         }
         let mut commit_plan_visible = false;
 
-        let diagnostics = if workspace_view == Workspace::Activity {
+        let diagnostics = if workspace_view == Workspace::Activity && provider == Provider::Fx {
             chat.as_mut().map(|chat| {
                 let text = chat.diagnostics.recent().unwrap_or_else(|err| format!("診断ログを読めません: {err}"));
                 (chat.diagnostics.path.clone(), text)
@@ -3135,7 +3396,29 @@ fn screen_loop(
                     .padding(Padding::new(1, 1, 1, 0));
                 let inner = block.inner(workspace);
                 let width = usize::from(inner.width).max(1);
-                let lines = home_cards(width, chat.is_some(), quota.five_hours, quota.week);
+                let mut lines = home_cards(width, chat.is_some(), quota.five_hours, quota.week);
+                if let Some(chat) = &chat {
+                    let model = models
+                        .as_ref()
+                        .map(|m| terminal_text(&m.current))
+                        .unwrap_or_else(|| "既定".into());
+                    if !chat.capabilities.quota {
+                        lines.drain(..3.min(lines.len()));
+                        let restriction = match provider {
+                            Provider::Sakana => "単発 · 読取専用 · 再開不可",
+                            Provider::Pi => "再開可 · ツール無効 · 分岐不可",
+                            _ => "再開可 · 分岐不可",
+                        };
+                        lines.insert(0, Line::raw(restriction));
+                    }
+                    lines.insert(
+                        0,
+                        Line::styled(
+                            format!("{} · {model}", provider.label()),
+                            Style::default().fg(Color::Green),
+                        ),
+                    );
+                }
                 let height = usize::from(inner.height);
                 home_top = home_top.min(lines.len().saturating_sub(height));
                 let visible: Vec<_> = lines.into_iter().skip(home_top).take(height).collect();
@@ -3187,11 +3470,13 @@ fn screen_loop(
                 let visible: Vec<_> = lines.into_iter().skip(extra_top).take(height).collect();
                 frame.render_widget(Paragraph::new(visible).block(block), workspace);
             } else if workspace_view == Workspace::Models {
-                let block = workspace_panel("モデル · Enter 切替 · Esc 戻る");
+                let block = workspace_panel(format!("モデル · {} · Enter 切替 · Esc 戻る", provider.label()));
                 let inner = block.inner(workspace);
                 let width = usize::from(inner.width).max(1);
                 let mut lines = Vec::new();
-                if let Some(options) = &models {
+                if !chat.as_ref().is_some_and(|c| c.capabilities.models) {
+                    lines.extend(panel_lines("モデルは接続先で設定してください", width));
+                } else if let Some(options) = &models {
                     lines.extend(panel_lines(&format!("現在: {}", terminal_text(&options.current)), width)
                         .map(|line| line.style(Style::default().fg(Color::Green))));
                     if busy { lines.push(Line::raw("処理中はモデルを切り替えられません")); }
@@ -3256,13 +3541,32 @@ fn screen_loop(
                 if busy {
                     header.push(Line::raw("読み込み中…"));
                 } else if confirm_switch || confirm_origin.is_some() {
-                    header.extend(panel_lines("入力・コメントを破棄（Enter）", width).map(|line| line.style(Style::default().fg(Color::Yellow))));
+                    header.extend(
+                        panel_lines(
+                            if chat.as_ref().is_some_and(|c| c.capabilities.resume) {
+                                "入力・コメントを破棄（Enter）"
+                            } else {
+                                "再開不可 · 会話と入力を破棄（Enter）"
+                            },
+                            width,
+                        )
+                        .map(|line| line.style(Style::default().fg(Color::Yellow))),
+                    );
                 } else if let Some(error) = &session_error {
                     header.extend(panel_lines(&terminal_text(error), width).take(height.saturating_sub(1)).map(|line| line.style(Style::default().fg(Color::Red))));
                 } else if !filter.editing() {
                     let help = if filtered { "Enter 開く · u 分岐元の発言へ\n/ 検索 · t 表示名変更" }
                         else { "Enter 開く · u 分岐元の発言へ\n/ 検索 · t 表示名変更 · h/l 開閉" };
                     header.extend(panel_lines(help, width).map(|line| line.style(Style::default().fg(Color::Cyan))));
+                }
+                if !filtered && selected_session.is_none() && !busy && !confirm_switch && session_error.is_none() {
+                    let hint = match new_provider {
+                        Provider::Fx => "fx ACP · auto",
+                        Provider::Pi => "Pi RPC · ツール無効",
+                        Provider::Sakana => "Sakana Code · 単発・読取専用・再開不可",
+                        Provider::Codex => "Codex App Server · 読取専用・承認確認",
+                    };
+                    header.extend(panel_lines(hint, width));
                 }
                 if let Some(title) = &filter.rename {
                     header.extend(panel_lines("Enter 保存 · 空欄で元に戻す · Esc 取消", width));
@@ -3272,8 +3576,19 @@ fn screen_loop(
                     header.extend(wrap_lines(&prompt, usize::from(inner.width).max(1)).into_iter().map(Line::raw));
                 }
                 let height = height.saturating_sub(header.len());
-                let mut lines = if filtered { vec![] } else { vec![picker_row(Line::raw("＋ 新規会話"), selected_session.is_none(), focus_style)] };
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs() as i64);
+                let mut lines = if filtered {
+                    vec![]
+                } else {
+                    vec![picker_row(
+                        Line::raw(format!("＋ 新規会話 · {}  Tab 切替", new_provider.label())),
+                        selected_session.is_none(),
+                        focus_style,
+                    )]
+                };
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|time| time.as_secs() as i64);
                 let mut focus_row = 0;
                 let current_parent = sessions.iter().find(|r| r.entry.id == current_session).and_then(|r| r.parent);
                 for &index in &visible_sessions {
@@ -3302,7 +3617,7 @@ fn screen_loop(
                 let top = focus_row.saturating_sub(height.saturating_sub(1));
                 header.extend(lines.into_iter().skip(top).take(height));
                 frame.render_widget(Paragraph::new(header).block(block), workspace);
-            } else if let Some((log, diagnostics)) = &diagnostics {
+            } else if workspace_view == Workspace::Activity {
                 let block = workspace_panel("アクティビティ");
                 let inner = block.inner(workspace);
                 let width = usize::from(inner.width).max(1);
@@ -3349,8 +3664,19 @@ fn screen_loop(
                 if tools.is_empty() {
                     lines.push(Line::styled("ツール通知なし", Style::default().add_modifier(Modifier::DIM)));
                 }
-                let diagnostic_text = if diagnostics.is_empty() { "このセッションの診断なし" } else { diagnostics };
-                append_section(&mut lines, width, "診断ログ · 最新 16 KiB", &format!("{log:?}\n\n{diagnostic_text}"));
+                if let Some((log, diagnostics)) = &diagnostics {
+                    let diagnostic_text = if diagnostics.is_empty() {
+                        "このセッションの診断なし"
+                    } else {
+                        diagnostics
+                    };
+                    append_section(
+                        &mut lines,
+                        width,
+                        "診断ログ · 最新 16 KiB",
+                        &format!("{log:?}\n\n{diagnostic_text}"),
+                    );
+                }
                 let height = usize::from(inner.height);
                 activity_top = activity_top.min(lines.len().saturating_sub(height));
                 let visible: Vec<_> = lines.into_iter().skip(activity_top).take(height).collect();
@@ -3529,8 +3855,10 @@ fn screen_loop(
             render_screen(frame);
             if let Some(editor) = &mut draft_editor { editor.render(frame); }
         })?;
-        
-        let quota_visible = chat.is_some() && workspace_view == Workspace::Home && !right_area.is_empty();
+
+        let quota_visible = chat.as_ref().is_some_and(|c| c.capabilities.quota)
+            && workspace_view == Workspace::Home
+            && !right_area.is_empty();
         if quota_visible && quota_job.is_none() && Instant::now() >= quota_next {
             let (sender, receiver) = mpsc::channel();
             std::thread::spawn(move || { let _ = sender.send(crate::fx::PlanQuota::fetch()); });
@@ -3774,7 +4102,7 @@ fn screen_loop(
                 }
                 KeyCode::Enter if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
                     if let (Some(chat), Some(prompt)) = (&chat, send_preview.take()) {
-                        match chat.send(&mut message, prompt, &mut Vec::new()) {
+                        match chat.send(&mut message, prompt, &mut Vec::new(), None) {
                             Ok(index) => selected = index,
                             Err(err) => { editor_error = Some(format!("送信: {err}")); continue; }
                         }
@@ -3811,7 +4139,7 @@ fn screen_loop(
                         {
                             match chat.requests.send(ChatRequest::SetModel(id.clone())) {
                                 Ok(()) => { busy = true; model_error = None; }
-                                Err(_) => model_error = Some("fx との接続が切れています".into()),
+                                Err(_) => model_error = Some("エージェントとの接続が切れています".into()),
                             }
                         }
                     }
@@ -3894,6 +4222,13 @@ fn screen_loop(
                 continue;
             }
             if !busy && key.modifiers.is_empty() {
+                if key.code == KeyCode::Tab && !filtered && key.kind == KeyEventKind::Press {
+                    session_index = 0;
+                    new_provider = new_provider.next();
+                    confirm_switch = false;
+                    session_error = None;
+                    continue;
+                }
                 if matches!(key.code, KeyCode::Char('/' | 't')) {
                     confirm_switch = false;
                     session_error = None;
@@ -3938,9 +4273,16 @@ fn screen_loop(
                                 confirm_origin = Some(branch);
                                 None
                             }
-                            Ok(Some(branch)) => match chat.requests.send(ChatRequest::SwitchSession(Some(branch.parent.clone()), SessionSwitch::Origin(branch))) {
-                                Ok(()) => { busy = true; None }
-                                Err(_) => Some("fx との接続が切れています".into()),
+                            Ok(Some(branch)) => match chat.requests.send(ChatRequest::SwitchSession(
+                                Provider::Fx,
+                                Some(branch.parent.clone()),
+                                SessionSwitch::Origin(branch),
+                            )) {
+                                Ok(()) => {
+                                    busy = true;
+                                    None
+                                }
+                                Err(_) => Some("エージェントとの接続が切れています".into()),
                             },
                             Ok(None) => Some("この会話には分岐元がありません".into()),
                             Err(err) => Some(format!("分岐情報の読み込み: {err}")),
@@ -3967,12 +4309,30 @@ fn screen_loop(
                         let target = selected_session.map(|index| &sessions[index]).map(|row| &row.entry);
                         if target.is_some_and(|session| session.id == current_session) {
                             workspace_view = Workspace::Home;
-                        } else if !confirm_switch && (!input.text.is_empty() || !attachments.is_empty() || draft.is_some() || quote_preview.is_some() || comments_unsaved) {
+                        } else if !confirm_switch
+                            && ((!chat.as_ref().is_some_and(|c| c.capabilities.resume) && !message.is_empty())
+                                || failed_draft.is_some()
+                                || !input.text.is_empty()
+                                || !attachments.is_empty()
+                                || draft.is_some()
+                                || quote_preview.is_some()
+                                || comments_unsaved)
+                        {
                             confirm_switch = true;
                         } else if let Some(chat) = &chat {
-                            let id = target.map(|session| session.id.clone());
-                            if chat.requests.send(ChatRequest::SwitchSession(id, SessionSwitch::Ordinary)).is_err() {
-                                session_error = Some("fx との接続が切れています".into());
+                            let (destination, id) = match target {
+                                Some(row) => {
+                                    let (p, id) = Provider::split(&row.id)?;
+                                    (p, Some(id.to_owned()))
+                                }
+                                None => (new_provider, None),
+                            };
+                            if chat
+                                .requests
+                                .send(ChatRequest::SwitchSession(destination, id, SessionSwitch::Ordinary))
+                                .is_err()
+                            {
+                                session_error = Some("エージェントとの接続が切れています".into());
                                 continue;
                             }
                             confirm_switch = false;
@@ -4029,10 +4389,45 @@ fn screen_loop(
         }
 
         if workspace_view == Workspace::Review {
+            if busy {
+                continue;
+            }
+            let blocked = !input.text.is_empty() || !attachments.is_empty() || comments_unsaved
+                || failed_draft.is_some() || quote_preview.is_some() || draft.is_some();
+            if !proposal_review.has_request() && key.code == KeyCode::Char('H')
+                && key.kind == KeyEventKind::Press && chat.is_some()
+            {
+                proposal_review.handoff(&current_session, &owners);
+                continue;
+            }
             if proposal_review.inspecting() && key.kind == KeyEventKind::Press
                 && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
             {
                 match key.code {
+                    KeyCode::Char(c @ ('B' | 'N')) => {
+                        if let Some((peer, number)) = proposal_review.peer(c == 'B')
+                            && let Some(chat) = &chat
+                        {
+                            if blocked {
+                                proposal_review.failed("未送信の入力を整理してください");
+                                continue;
+                            }
+                            if let Ok((provider, id)) = Provider::split(&peer)
+                                && matches!(provider, Provider::Fx | Provider::Pi)
+                                && number > 0
+                            {
+                                busy = chat
+                                    .requests
+                                    .send(ChatRequest::SwitchSession(
+                                        provider,
+                                        Some(id.to_owned()),
+                                        SessionSwitch::Peer(number),
+                                    ))
+                                    .is_ok();
+                            }
+                        }
+                        continue;
+                    }
                     KeyCode::Char('D') => {
                         editor_error = open_leaf(terminal, chat.is_some(), busy, &mut leaf_job, crate::leaf::Document::CodeDiff)?;
                         continue;
@@ -4061,10 +4456,33 @@ fn screen_loop(
                 }
             }
             if proposal_review.has_request() {
-                if !busy && let Some(chat) = &chat
-                    && let Some(prompt) = proposal_review.request_key(key, &current_session, right_area.width)
+                if key.code == KeyCode::Enter
+                    && key.kind == KeyEventKind::Press
+                    && key.modifiers.is_empty()
+                    && let Some(target) = proposal_review.destination(&current_session)
+                    && let Some(chat) = &chat
                 {
-                    match chat.send(&mut message, prompt, &mut Vec::new()) {
+                    if blocked {
+                        proposal_review.failed("未送信の入力を整理してください");
+                        continue;
+                    }
+                    busy = chat
+                        .requests
+                        .send(ChatRequest::SwitchSession(target, None, SessionSwitch::Handoff))
+                        .is_ok();
+                    if !busy {
+                        proposal_review.failed("接続が切れました");
+                    }
+                    continue;
+                }
+                if let Some(chat) = &chat
+                    && let Some(prompt) =
+                        proposal_review.request_key(key, &current_session, right_area.width, &mut owners)
+                {
+                    match proposal_review
+                        .send_check(&prompt)
+                        .and_then(|check| chat.send(&mut message, prompt, &mut Vec::new(), Some(check)))
+                    {
                         Ok(index) => selected = index,
                         Err(err) => { proposal_review.failed(&err.to_string()); continue; }
                     }
@@ -4208,8 +4626,17 @@ fn screen_loop(
                 workspace_only = false;
                 continue;
             }
-            KeyCode::Char('$') if chat.is_some() && !composing && draft.is_none()
-                && key.kind == KeyEventKind::Press && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) => {
+            KeyCode::Char('$')
+                if chat.is_some()
+                    && !composing
+                    && draft.is_none()
+                    && key.kind == KeyEventKind::Press
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+            {
+                if provider != Provider::Fx {
+                    editor_error = Some("スキル一覧は fx 専用です".into());
+                    continue;
+                }
                 skill_name.clear();
                 extra_top = 0;
                 skill_selected = 0;
@@ -4300,13 +4727,18 @@ fn screen_loop(
                 continue;
             }
             KeyCode::Char('s') if shortcut && !busy => {
+                if proposal_review.has_request() {
+                    editor_error = Some("r でレビュー依頼を確認または取消してください".into());
+                    continue;
+                }
                 if let Some(chat) = &chat {
                     if chat.requests.send(ChatRequest::ListSessions).is_err() {
-                        editor_error = Some("fx との接続が切れています".into());
+                        editor_error = Some("エージェントとの接続が切れています".into());
                         continue;
                     }
                     workspace_only = compact;
                     workspace_view = Workspace::Sessions;
+                    new_provider = provider;
                     sessions.clear();
                     filter = SessionFilter::default();
                     grouped_sessions = 0;
@@ -4441,7 +4873,7 @@ fn screen_loop(
                     }
                     KeyCode::Enter if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
                         if !busy && (!input.text.trim().is_empty() || !attachments.is_empty()) {
-                            match chat.send(&mut message, input.text.clone(), &mut attachments) {
+                            match chat.send(&mut message, input.text.clone(), &mut attachments, None) {
                                 Ok(index) => selected = index,
                                 Err(err) => { editor_error = Some(format!("送信: {err}")); continue; }
                             }
@@ -4475,6 +4907,10 @@ fn screen_loop(
                     composing = true;
                 }
             } else if !busy {
+                if provider != Provider::Fx {
+                    editor_error = Some("付箋の単発質問は fx の会話でのみ使えます".into());
+                    continue;
+                }
                 sticky_view = Some(sticky::View::new(quote.clone()));
                 comments_top = 0;
             }
@@ -4587,6 +5023,14 @@ fn screen_loop(
             }
 
             (index, KeyCode::Char('f')) if shortcut && !busy => {
+                if proposal_review.has_request() {
+                    editor_error = Some("r でレビュー依頼を確認または取消してください".into());
+                    continue;
+                }
+                if chat.as_ref().is_some_and(|c| !c.capabilities.fork) {
+                    editor_error = Some(format!("{} は分岐に対応していません", provider.label()));
+                    continue;
+                }
                 if let (Some(chat), Some(entry)) = (&chat, message.get(index.unwrap_or(selected))) {
                     if !input.text.is_empty() || !attachments.is_empty() || comments_unsaved {
                         editor_error = Some("分岐する前に下書き・未保存のコメントを整理してください".into());
@@ -4595,7 +5039,7 @@ fn screen_loop(
                     let branch = Branch { parent: current_session.clone(), user: entry.role == Role::User, text: entry.text.clone(), range: 0..0 };
                     match chat.requests.send(ChatRequest::Fork(branch)) {
                         Ok(()) => busy = true,
-                        Err(_) => editor_error = Some("fx との接続が切れています".into()),
+                        Err(_) => editor_error = Some("エージェントとの接続が切れています".into()),
                     }
                 }
             }

@@ -1,4 +1,4 @@
-use crate::fx::terminal_text;
+use crate::backend::terminal_text;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};

@@ -355,6 +355,16 @@ impl Review {
         } else {
             text.push_str("実装せず、承認済みの内容を制約として維持し、却下項目を除外し、変更依頼と未確認事項を反映した別の提案を作成してください。元の提案・結果は上書きせず、改訂版は全件未確認として再レビューに回してください。改訂版の proposal.txt と同じディレクトリに、内容を表す3〜5語程度の短い題名を title.txt として1行で保存してください。\n");
         }
+        text.push_str(&self.decisions()?);
+        Ok(text)
+    }
+
+    pub fn original_request(&self, root: &Path) -> io::Result<String> {
+        read_text(&review_dir(root, &self.name)?.join("request.txt"))
+    }
+
+    pub fn decisions(&self) -> io::Result<String> {
+        let mut text = String::new();
         for (i, item) in self.items.iter().enumerate() {
             let status = match &item.answer {
                 Answer::Pending => "未確認",
@@ -469,6 +479,41 @@ fn saves_compatible_results_without_replacing_an_existing_or_stale_review() {
             && prompt.contains("[変更依頼] テストを確認する")
             && prompt.contains("指摘: ")
     );
+    use crate::{
+        backend::Provider,
+        workflow::{Assignments, Handoff, Stage},
+    };
+    let mut owners = Assignments::default();
+    let mut route = Handoff::new(&review, &root, None, "実装", Provider::Fx, &owners).unwrap();
+    assert_eq!(route.stage, Stage::Plan);
+    route.assign(&mut owners);
+    assert_eq!(route.target, Provider::Pi);
+    let plan = route
+        .prompt(&review, &root, Some("diff-only"), Some("test-only"))
+        .unwrap();
+    assert!(
+        !plan.contains("diff-only")
+            && !plan.contains("test-only")
+            && !plan.contains("元の依頼")
+            && !plan.contains("仕様を守る")
+    );
+    route.include = [true; 4];
+    let plan = route
+        .prompt(&review, &root, Some("diff-only"), Some("test-only"))
+        .unwrap();
+    assert!(
+        plan.contains("diff-only")
+            && plan.contains("test-only")
+            && plan.contains("元の依頼")
+            && plan.contains("仕様を守る")
+    );
+    route.advance(Provider::Fx, &owners);
+    assert_eq!(route.stage, Stage::Implement);
+    assert!(
+        route
+            .prompt(&review, &root, Some("diff"), Some("result"))
+            .is_err()
+    );
     fs::write(&output, "changed").unwrap();
     assert!(review.request(&root).is_err());
     let rejected_dir = root.join(BASE).join("review.rejected");
@@ -481,6 +526,7 @@ fn saves_compatible_results_without_replacing_an_existing_or_stale_review() {
     rejected.save(&root).unwrap();
     let reopened = Review::reopen(&root, "review.rejected").unwrap();
     assert!(reopened.all_rejected());
+    assert!(Handoff::new(&reopened, &root, None, "", Provider::Fx, &owners).is_err());
     assert!(reopened.request(&root).is_err());
     for (name, approved) in [("review.456", false), ("review.789", true)] {
         let dir = root.join(BASE).join(name);
@@ -496,7 +542,23 @@ fn saves_compatible_results_without_replacing_an_existing_or_stale_review() {
         let prompt = next.request(&root).unwrap();
         assert_eq!(prompt.starts_with("実装依頼"), approved);
         assert_eq!(prompt.contains("[未確認]"), !approved);
+        let mut route = Handoff::new(&next, &root, None, "検証", Provider::Fx, &owners).unwrap();
+        assert_eq!(
+            route.stage,
+            if approved {
+                Stage::Implement
+            } else {
+                Stage::Plan
+            }
+        );
+        assert_eq!(
+            route.target,
+            if approved { Provider::Fx } else { Provider::Pi }
+        );
+        route.include[1] = true;
+        assert!(route.prompt(&next, &root, None, None).is_ok());
         fs::write(dir.join(PROPOSAL), "changed").unwrap();
+        assert!(route.prompt(&next, &root, None, None).is_err());
         assert!(next.request(&root).is_err());
     }
 }

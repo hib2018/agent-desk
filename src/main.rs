@@ -1,12 +1,18 @@
 mod ael;
+mod agent_diff;
 mod attachment;
+mod backend;
+mod codex;
 mod fcom;
 mod fx;
 mod leaf;
 mod markdown;
+mod pi;
 mod prop_review;
 mod rex_edit;
+mod sakana;
 mod tui;
+mod workflow;
 mod workspace;
 
 use std::io::{self, IsTerminal, Write};
@@ -39,22 +45,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
-    let (mut session, _) = fx::FxSession::connect(None, None, None)?;
+    let (mut session, _) = backend::connect(None, None, None)?;
 
-    let result = chat(&mut session);
+    let result = chat(session.as_mut());
     let closed = session.close();
 
     result?;
     closed
 }
 
-fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
+fn chat(session: &mut dyn backend::AgentBackend) -> Result<(), Box<dyn std::error::Error>> {
     let mut history: Vec<Message> = Vec::new();
 
     loop {
         eprint!("User > ");
         io::stderr().flush()?;
-        
+
         let mut message = String::new();
         if io::stdin().read_line(&mut message)? == 0 {
             return Ok(());
@@ -66,7 +72,7 @@ fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         history.push(Message {
-                attachments: Vec::new(),
+            attachments: Vec::new(),
             id: history.len(),
             role: Role::User,
             text: message.to_owned(),
@@ -78,8 +84,10 @@ fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
         session.prompt(
             message,
             Vec::new(),
-            |event| {
-                let fx::PromptEvent::Text(text) = event else { return Ok(()) };
+            &mut |event| {
+                let backend::PromptEvent::Text(text) = event else {
+                    return Ok(());
+                };
                 if !received_text {
                     eprintln!("agent(fx) > ");
                     received_text = true;
@@ -88,7 +96,7 @@ fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
                 print!("{text}");
                 io::stdout().flush()
             },
-            confirm_permission,
+            &mut confirm_permission,
         )?;
 
         if received_text {
@@ -103,7 +111,7 @@ fn chat(session: &mut fx::FxSession) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn confirm_permission(request: &fx::PermissionRequest) -> io::Result<Option<usize>> {
+fn confirm_permission(request: &backend::PermissionRequest) -> io::Result<Option<usize>> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         eprintln!("権限確認には端末が必要です。ターンを中止します。");
         return Ok(None);

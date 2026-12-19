@@ -19,8 +19,8 @@ pub(super) struct Book {
 
 impl Book {
     pub fn load(session: &str, messages: &[Message]) -> Self {
-        match comment_path(session)
-            .and_then(|path| restore_comments(&path.with_extension("sticky.json"), messages))
+        match super::saved_path(session,"sticky.json")
+            .and_then(|path| restore_comments(&path, messages))
         {
             Ok((entries, omitted)) => Self {
                 error: (omitted != 0
@@ -121,7 +121,7 @@ pub(super) fn ask(quote: String, question: String) -> Job<String> {
                     .lines()
                     .last()
                     .filter(|line| !line.is_empty())
-                    .map(crate::fx::terminal_text)
+                    .map(crate::backend::terminal_text)
                     .unwrap_or_else(|| format!("fx が異常終了しました: {status}")),
             ));
         }

@@ -1,4 +1,4 @@
-use crate::fx::terminal_text;
+use crate::backend::terminal_text;
 use serde_json::Value;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
