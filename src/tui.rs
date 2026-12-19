@@ -1139,88 +1139,135 @@ fn workspace_navigation(
         return Vec::new();
     }
     let entries = [
-        (
-            Workspace::Home,
-            if compact {
-                "会話（Esc）"
-            } else {
-                "ホーム（w）"
-            },
-        ),
-        (Workspace::Sessions, "セッション（s）"),
-        (Workspace::Comments, "コメント（p）"),
-        (Workspace::Activity, "ログ（a）"),
-        (Workspace::Note, "Note（n）"),
-        (Workspace::Git, "Git（t）"),
-        (Workspace::Spec, "仕様差分（d）"),
-        (Workspace::Review, "レビュー（r）"),
-        (Workspace::Skills, "スキル（$）"),
-        (Workspace::Models, "モデル（M）"),
+        if compact {
+            (Workspace::Home, "Esc", "会話")
+        } else {
+            (Workspace::Home, "w", "ホーム")
+        },
+        (Workspace::Sessions, "s", "セッション"),
+        (Workspace::Comments, "p", "コメント"),
+        (Workspace::Activity, "a", "ログ"),
+        (Workspace::Note, "n", "Note"),
+        (Workspace::Git, "t", "Git"),
+        (Workspace::Spec, "d", "仕様差分"),
+        (Workspace::Review, "r", "レビュー"),
+        (Workspace::Skills, "$", "スキル"),
+        (Workspace::Models, "M", "モデル"),
     ];
-    let mut lines = vec![Line::default()];
-    for (target, label) in entries {
-        if (!live
-            && matches!(
-                target,
-                Workspace::Sessions | Workspace::Activity | Workspace::Skills | Workspace::Models
-            ))
-            || (view == Workspace::Spec && target == Workspace::Review)
-        {
-            continue;
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|(target, _, _)| {
+            (live
+                || !matches!(
+                    target,
+                    Workspace::Sessions
+                        | Workspace::Activity
+                        | Workspace::Skills
+                        | Workspace::Models
+                ))
+                && !(view == Workspace::Spec && *target == Workspace::Review)
+        })
+        .collect();
+    let mut columns = 5;
+    let mut widths = [0; 5];
+    loop {
+        widths.fill(0);
+        for (i, &(_, key, label)) in entries.iter().enumerate() {
+            let cell = &mut widths[i % columns];
+            *cell = (*cell).max(key.len() + 1 + Span::raw(label).width());
         }
-        let style = if target == view && !(compact && view == Workspace::Home) {
-            focus.add_modifier(Modifier::BOLD)
+        if columns == 1 || widths.iter().sum::<usize>() + 2 * columns <= width {
+            break;
+        }
+        columns -= 1;
+    }
+    let extra = width.saturating_sub(widths.iter().sum::<usize>() + 2 * columns);
+    let mut lines = Vec::new();
+    for row in entries.chunks(columns) {
+        let mut line = Line::default();
+        for (i, &(target, key, label)) in row.iter().enumerate() {
+            let active = target == view && !(compact && view == Workspace::Home);
+            let style = if active {
+                focus.add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let key_style = if active { style } else { style.fg(Color::Cyan) };
+            let start = widths[..i].iter().sum::<usize>()
+                + i * 2
+                + i * extra / columns
+                + usize::from(width >= 14);
+            line.spans
+                .push(Span::raw(" ".repeat(start.saturating_sub(line.width()))));
+            line.spans.push(Span::styled(format!("{key} "), key_style));
+            line.spans.push(Span::styled(label, style));
+        }
+        if line.width() > width {
+            lines.extend(panel_lines(&line.to_string(), width.max(1)));
         } else {
-            Style::default()
-        };
-        let item = Line::raw(label);
-        let row = lines.last_mut().unwrap();
-        if row.width() + 2 + item.width() <= width || row.spans.is_empty() {
-            if !row.spans.is_empty() {
-                row.spans.push(Span::raw("  "));
-            }
-            row.spans.push(Span::styled(label, style));
-        } else {
-            lines.push(Line::from(Span::styled(label, style)));
+            lines.push(line);
         }
     }
     lines
 }
 
-fn append_card(
-    lines: &mut Vec<Line<'static>>,
-    width: usize,
-    color: Color,
-    title: &str,
-    body: &str,
-) {
-    if width < 5 {
-        append_section(lines, width, title, body);
-        return;
-    }
+fn home_heading(lines: &mut Vec<Line<'static>>, width: usize, color: Color, title: &'static str) {
     if !lines.is_empty() {
         lines.push(Line::default());
     }
-    let border = Style::default().fg(color);
-    let inner = width - 4;
-    let rule = "─".repeat(width - 2);
-    lines.push(Line::styled(format!("╭{rule}╮"), border));
-    let heading = Style::default().add_modifier(Modifier::BOLD);
-    for line in panel_lines(title, inner)
-        .map(|line| line.style(heading))
-        .chain(panel_lines(body, inner))
-    {
-        let end = format!("{} │", " ".repeat(inner.saturating_sub(line.width())));
-        let mut spans = vec![Span::styled("│ ", border)];
-        spans.extend(
-            line.spans
-                .into_iter()
-                .map(|span| span.patch_style(line.style)),
-        );
-        spans.push(Span::styled(end, border));
-        lines.push(Line::from(spans));
+    let accent = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let mut heading = Line::styled(format!("▌ {title}  "), accent);
+    if heading.width() > width {
+        lines.extend(panel_lines(title, width).map(|line| line.style(accent)));
+    } else {
+        let rule = "─".repeat(width - heading.width());
+        heading
+            .spans
+            .push(Span::styled(rule, Style::default().fg(Color::DarkGray)));
+        lines.push(heading);
     }
-    lines.push(Line::styled(format!("╰{rule}╯"), border));
+}
+
+fn home_shortcuts(
+    lines: &mut Vec<Line<'static>>,
+    width: usize,
+    color: Color,
+    title: &'static str,
+    items: &[(&'static str, &'static str)],
+) {
+    home_heading(lines, width, color, title);
+    let key_width = items
+        .iter()
+        .map(|(key, _)| key.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(5);
+    let columns = if width >= 52 { 2 } else { 1 };
+    let key_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let mut line = Line::default();
+    for &(key, label) in items {
+        let size = 2 + key_width + 2 + Span::raw(label).width();
+        if !line.spans.is_empty() && (columns == 1 || size > width / 2 || line.width() > width / 2)
+        {
+            lines.push(std::mem::take(&mut line));
+        }
+        if size > width {
+            lines.extend(panel_lines(&format!("{key}  {label}"), width));
+            continue;
+        }
+        let pad = if line.spans.is_empty() {
+            2
+        } else {
+            width / 2 - line.width() + 2
+        };
+        line.spans.push(Span::raw(" ".repeat(pad)));
+        line.spans
+            .push(Span::styled(format!("{key:<key_width$}  "), key_style));
+        line.spans.push(Span::raw(label));
+    }
+    if !line.spans.is_empty() {
+        lines.push(line);
+    }
 }
 
 fn home_cards(
@@ -1231,65 +1278,103 @@ fn home_cards(
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if live {
-        let percent = |remaining: Option<u8>| {
-            remaining.map_or_else(|| "—".to_owned(), |value| format!("{value}%"))
-        };
-        append_card(
-            &mut lines,
-            width,
-            Color::Cyan,
-            "Codex 利用枠・残り",
-            &format!("5時間 {} / 週間 {}", percent(five_hours), percent(week)),
-        );
-        append_card(
+        home_heading(&mut lines, width, Color::Cyan, "Codex 利用枠・残り");
+        for (label, remaining) in [("5時間", five_hours), ("週間 ", week)] {
+            let percent = remaining.map_or_else(|| "—".to_owned(), |value| format!("{value}%"));
+            if width < 22 {
+                lines.extend(panel_lines(&format!("{label}  {percent}"), width));
+                continue;
+            }
+            let length = width - 15;
+            let filled = (length * usize::from(remaining.unwrap_or(0).min(100)) + 50) / 100;
+            lines.push(Line::from(vec![
+                Span::raw(format!("  {label}  ")),
+                Span::styled("━".repeat(filled), Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    "─".repeat(length - filled),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    format!("  {percent:>4}"),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+        home_shortcuts(
             &mut lines,
             width,
             Color::Blue,
             "会話",
-            "入力（i） / 入力を抜ける（Esc）\n送信（Enter） / 分岐（f）",
+            &[
+                ("i", "入力"),
+                ("Esc", "入力を抜ける"),
+                ("Enter", "送信"),
+                ("f", "会話を分岐"),
+            ],
         );
     }
-    let quotes = if live {
-        "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 範囲選択（v）\n原文をコピー（Y） / 引用を開く（Enter）\n返信の下書き（y） / 付箋（z）\nコメント（c）\n保存済みコメントを一括送信（b）"
-    } else {
-        "発言選択（j/k） / 開く（Enter）\n移動（hjkl） / 範囲選択（v）\n原文をコピー（Y）\n引用を開く（Enter） / コメント（c）"
-    };
-    append_card(&mut lines, width, Color::Magenta, "引用・コメント", quotes);
-    append_card(
+    let mut quotes = vec![
+        ("j/k", "発言を選択"),
+        ("Enter", "発言を開く"),
+        ("hjkl", "カーソル移動"),
+        ("v", "範囲選択"),
+        ("Y", "原文をコピー"),
+        ("Enter", "引用を開く"),
+    ];
+    if live {
+        quotes.extend([("y", "返信の下書き"), ("z", "付箋")]);
+    }
+    quotes.push(("c", "コメントを保存"));
+    if live {
+        quotes.push(("b", "保存済みコメントを一括送信"));
+    }
+    home_shortcuts(&mut lines, width, Color::Magenta, "引用・コメント", &quotes);
+    home_shortcuts(
         &mut lines,
         width,
         Color::Green,
         "プレビュー・コード",
-        "Leaf 差分（D） / 応答（L）\nコード位置を開く（g） / リンク・画像（o）",
+        &[
+            ("D", "Leaf 差分"),
+            ("L", "Leaf 応答"),
+            ("g", "コード位置を開く"),
+            ("o", "リンク・画像"),
+        ],
     );
-    append_card(
+    home_shortcuts(
         &mut lines,
         width,
-        Color::DarkGray,
+        Color::Cyan,
         "共通",
-        "スクロール（PgUp/PgDn） / 終了（Ctrl+C ×2）",
+        &[("PgUp/PgDn", "スクロール"), ("Ctrl+C ×2", "終了")],
     );
     lines
 }
 
 #[test]
-fn workspace_cards_wrap_and_keep_accents_inside_their_width() {
-    let mut lines = Vec::new();
-    append_card(&mut lines, 10, Color::Cyan, "利用枠", "日本語の本文");
-    append_card(&mut lines, 10, Color::Magenta, "引用", "コピー");
-    assert!(lines.iter().all(|line| line.width() <= 10));
-    assert_eq!(lines[0].style.fg, Some(Color::Cyan));
-    assert_eq!(lines[1].spans[0].style.fg, Some(Color::Cyan));
+fn home_layout_fits_and_keeps_actions_and_quota_visible() {
+    for width in 10..=90 {
+        let lines = home_cards(width, true, Some(100), Some(74));
+        assert!(lines.iter().all(|line| line.width() <= width), "{width}");
+    }
+    let lines = home_cards(61, true, Some(100), Some(74));
+    assert!(lines[1].to_string().ends_with("100%"));
+    assert!(lines[2].to_string().ends_with(" 74%"));
+    assert_eq!(lines[2].to_string().matches('━').count(), 34);
     assert!(
-        lines[1].spans[1]
-            .style
-            .add_modifier
-            .contains(Modifier::BOLD)
+        lines
+            .iter()
+            .any(|l| l.to_string().contains("保存済みコメントを一括送信"))
     );
     assert!(
         lines
             .iter()
-            .any(|line| line.style.fg == Some(Color::Magenta))
+            .any(|l| l.to_string().contains("入力を抜ける") && l.to_string().contains("i "))
+    );
+    assert!(
+        !home_cards(61, false, None, None)
+            .iter()
+            .any(|l| l.to_string().contains("付箋"))
     );
 }
 
@@ -1301,16 +1386,18 @@ fn workspace_navigation_marks_active_and_avoids_conflicting_keys() {
     let note = lines
         .iter()
         .flat_map(|line| &line.spans)
-        .find(|span| span.content == "Note（n）")
+        .find(|span| span.content == "Note")
         .unwrap();
     assert_eq!(note.style.bg, focus.bg);
     let spec = workspace_navigation(Workspace::Spec, false, true, 44, focus);
     assert!(
         !spec
             .iter()
-            .flat_map(|line| &line.spans)
-            .any(|span| span.content == "レビュー（r）")
+            .any(|line| line.to_string().contains("レビュー"))
     );
+    let home = workspace_navigation(Workspace::Home, false, true, 60, focus);
+    assert_eq!(home.len(), 2);
+    assert!(home[1].to_string().contains("M モデル"));
     assert!(workspace_navigation(Workspace::Sessions, true, true, 44, focus).is_empty());
 }
 
@@ -2964,7 +3051,10 @@ fn screen_loop(
             if workspace.is_empty() {
                 // 非表示のペインは描画せず、次に開いたときのスクロール位置を保つ。
             } else if workspace_view == Workspace::Home {
-                let block = workspace_panel("ホーム");
+                let block = Block::default()
+                    .borders(Borders::LEFT)
+                    .border_style(Style::default().fg(Color::DarkGray))
+                    .padding(Padding::new(1, 1, 1, 0));
                 let inner = block.inner(workspace);
                 let width = usize::from(inner.width).max(1);
                 let lines = home_cards(width, chat.is_some(), quota.five_hours, quota.week);
