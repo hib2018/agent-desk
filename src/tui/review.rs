@@ -586,6 +586,17 @@ impl ReviewPane {
             return false;
         }
         if let Some(link) = &mut self.linked {
+            if let Some(top) = &mut self.record_top {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('t') => self.record_top = None,
+                    KeyCode::PageDown => *top = top.saturating_add(6),
+                    KeyCode::PageUp => *top = top.saturating_sub(6),
+                    KeyCode::Char('j') | KeyCode::Down => *top = top.saturating_add(1),
+                    KeyCode::Char('k') | KeyCode::Up => *top = top.saturating_sub(1),
+                    _ => {}
+                }
+                return false;
+            }
             if let Some(input) = &mut self.evidence {
                 match key.code {
                     KeyCode::Esc => self.evidence = None,
@@ -619,6 +630,10 @@ impl ReviewPane {
                 KeyCode::Esc => {
                     *self = Self::default();
                     return true;
+                }
+                KeyCode::Char('t') => {
+                    self.record_top = Some(0);
+                    return false;
                 }
                 KeyCode::Char('v') => {
                     let text = link.data["result"].as_str().unwrap_or_default().to_owned();
@@ -822,6 +837,43 @@ impl ReviewPane {
         frame.render_widget(block, area);
         let (width, height) = (usize::from(inner.width).max(1), usize::from(inner.height));
         let mut lines = Vec::new();
+        if let (Some(top), Some(link)) = (&mut self.record_top, &self.linked) {
+            let state = if link.data["cancelled"] == true {
+                "中止"
+            } else {
+                "完了"
+            };
+            lines.extend(panel_lines(&format!("ターン差分 · {state} · j/k 移動 · Esc 戻る\n同時編集を含む · 現在の状態とは異なります"),width));
+            let body = format!(
+                "動作確認: {}\nツール記録: {}\n{}",
+                link.result(),
+                link.data["log"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("記録なし"),
+                link.data["diff"].as_str().unwrap_or("比較不能: 記録なし")
+            );
+            let body: Vec<_> = body
+                .lines()
+                .flat_map(|row| {
+                    let color = if row.starts_with('+') {
+                        Color::Green
+                    } else if row.starts_with('-') {
+                        Color::Red
+                    } else {
+                        Color::Reset
+                    };
+                    panel_lines(&terminal_text(row), width)
+                        .map(move |line| line.style(Style::default().fg(color)))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let room = height.saturating_sub(lines.len());
+            *top = (*top).min(body.len().saturating_sub(room));
+            lines.extend(body.into_iter().skip(*top).take(room));
+            frame.render_widget(Paragraph::new(lines), inner);
+            return;
+        }
         if let Some(draft) = &mut self.request {
             lines.extend(panel_lines(
                 if draft.confirming {
@@ -952,7 +1004,7 @@ impl ReviewPane {
             } else if self.waiting() {
                 "AEL の仕様を確認中…"
             } else if self.linked.is_some() {
-                "D コード差分 · d 仕様差分 · a ログ\nv 動作確認を記録 · q 再質問 · Esc 戻る\nD は HEAD 比・既存変更を含む（未追跡は除外）"
+                "t ターン差分 · D 現在 · d 仕様 · a ログ\nv 動作確認を記録 · q 再質問 · Esc 戻る\nD は HEAD 比・既存変更を含む（未追跡は除外）"
             } else if review.saved {
                 if review.all_rejected() {
                     "保存済み · 全項目却下 · Esc 一覧"

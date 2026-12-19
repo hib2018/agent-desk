@@ -86,9 +86,18 @@ for line in sys.stdin:
         if os.environ.get('MOCK_REVIEW') == 'reject':
             emit(id=req['id'], error=dict(code=-32000, message='review rejected'))
             continue
-        if os.environ.get('MOCK_REVIEW') in ('implement', 'revise', 'chain'):
+        review = os.environ.get('MOCK_REVIEW')
+        if review in ('diff', 'cancel'):
+            Path('a-tracked.txt').write_text('turn-change\n')
+            Path('b-new.txt').write_text('turn-addition\n')
+        if review in ('implement', 'revise', 'chain', 'diff', 'cancel'):
             emit(method='session/update', params=dict(sessionId=req['params']['sessionId'], update=dict(
                 sessionUpdate='agent_message_chunk', content=dict(type='text', text='review reply'))))
+        if review == 'cancel':
+            cancel = json.loads(sys.stdin.readline())
+            assert cancel['method'] == '$/cancel_request' and cancel['params']['id'] == req['id']
+            emit(id=req['id'], result={'stopReason': 'cancelled'})
+            continue
         if os.environ.get('MOCK_STATUS'):
             status_turn += 1
             if status_turn == 2:
@@ -181,7 +190,12 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
         if review:
             (root / 'git').symlink_to(shutil.which('git'))
             subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
-            (root / '.git/info/exclude').write_text('/prop-review-tmp/\n')
+            (root / '.git/info/exclude').write_text('/prop-review-tmp/\n/prompts\n/state/\n/git\n')
+            if review in ('diff', 'cancel'):
+                tracked = root / 'a-tracked.txt'
+                tracked.write_text('index-version\n')
+                subprocess.run(['git', 'add', '-f', tracked.name], cwd=root, check=True)
+                tracked.write_text('dirty-before\n')
             folder = root / 'prop-review-tmp/review.123'
             folder.mkdir(parents=True)
             proposal = folder / 'proposal.txt'
@@ -271,7 +285,33 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
         try:
             wait_for(lambda screen: 'Ready' in screen and cursor_visible)
             assert (root / 'mock-started').exists()
-            if review == 'chain':
+            if review in ('diff', 'cancel'):
+                escape()
+                send(b'r\r')
+                wait_for(lambda screen: 'Check panel' in screen)
+                send(b'ajas\r')
+                wait_for(lambda screen: '実装依頼' in screen)
+                send(b'y\rs')
+                if review == 'cancel':
+                    wait_for(lambda screen: 'review reply' in screen)
+                    send(b'\x18')  # Ctrl-X
+                notice = '途中の差分を確認' if review == 'cancel' else '提案を紐づけました'
+                wait_for(lambda screen: notice in ''.join(screen.split()))
+                tracked.write_text('later-edit\n')
+                (root / 'b-new.txt').unlink()
+                send(b'R')
+                wait_for(lambda screen: '動作未確認' in screen and 'Add tests' in screen)
+                send(b't')
+                state = '中止' if review == 'cancel' else '完了'
+                wait_for(lambda screen: f'ターン差分·{state}' in ''.join(screen.split()) and '同時編集' in screen)
+                wait_for(lambda screen: 'a-tracked.txt' in screen and '-dirty-before' in screen and '+turn-change' in screen
+                         and 'index-version' not in screen and 'later-edit' not in screen)
+                send(b'\x1b[6~' * 4)
+                wait_for(lambda screen: 'b-new.txt' in screen and '+turn-addition' in screen)
+                send(b'\x1b')
+                wait_for(lambda screen: '項目02' in ''.join(screen.split()) and '動作未確認' in screen)
+                assert len((root / 'prompts').read_text().splitlines()) == 1
+            elif review == 'chain':
                 prompts = root / 'prompts'
                 escape()
                 send(b'r\r')
@@ -602,3 +642,6 @@ if __name__ == '__main__':
     test_fork_draft(executable, review='reject')
     test_fork_draft(executable, review='chain')
     print('提案レビューの改訂・実装依頼、差し替え拒否、下書き保護: OK')
+    test_fork_draft(executable, review='diff')
+    test_fork_draft(executable, review='cancel')
+    print('R → t で完了・中止時の編集済みファイルと新規ファイルの差分を確認: OK')
