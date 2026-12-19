@@ -190,7 +190,8 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                 source = source.replace('Check panel', 'Check panel ' + '長い提案' * 240 + ' ENDDETAIL')
             proposal.write_text(source)
             if review == 'revise':
-                (folder / 'request.txt').write_text('$prop-review 表示の改善\n補足')
+                (folder / 'request.txt').write_text('$prop-review 画面をもっと読みやすく整えてほしい\n補足')
+                (folder / 'title.txt').write_text('表示の改善')
         if rex:
             mock_rex = root / 'rex'
             mock_rex.write_text(f'#!{sys.executable}\n' + MOCK_REX)

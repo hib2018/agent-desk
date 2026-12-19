@@ -61,6 +61,15 @@ fn read_text(path: &Path) -> io::Result<String> {
 }
 
 fn display_title(dir: &Path, name: &str) -> String {
+    if let Ok(title) = read_text(&dir.join("title.txt"))
+        && !title.is_empty()
+        && title.len() <= 256
+        && title.trim() == title
+        && !title.contains(char::is_control)
+        && !title.contains('\u{fffd}')
+    {
+        return title;
+    }
     let request = read_text(&dir.join("request.txt")).unwrap_or_default();
     let line = request
         .lines()
@@ -71,7 +80,7 @@ fn display_title(dir: &Path, name: &str) -> String {
     if title.is_empty() || title == "$prop-review" || title.contains(char::is_control) {
         return name.to_owned();
     }
-    title.chars().take(100).collect()
+    title.to_owned()
 }
 
 pub fn list(root: &Path) -> io::Result<Vec<(String, String)>> {
@@ -344,7 +353,7 @@ impl Review {
         if self.approved() {
             text.push_str("以下の承認範囲だけを実装してください。各項目の動作を確認し、実行したテスト・結果と未確認事項を報告してください。\n");
         } else {
-            text.push_str("実装せず、承認済みの内容を制約として維持し、却下項目を除外し、変更依頼と未確認事項を反映した別の提案を作成してください。元の提案・結果は上書きせず、改訂版は全件未確認として再レビューに回してください。\n");
+            text.push_str("実装せず、承認済みの内容を制約として維持し、却下項目を除外し、変更依頼と未確認事項を反映した別の提案を作成してください。元の提案・結果は上書きせず、改訂版は全件未確認として再レビューに回してください。改訂版の proposal.txt と同じディレクトリに、内容を表す3〜5語程度の短い題名を title.txt として1行で保存してください。\n");
         }
         for (i, item) in self.items.iter().enumerate() {
             let status = match &item.answer {
@@ -420,7 +429,13 @@ fn saves_compatible_results_without_replacing_an_existing_or_stale_review() {
     let source = "仕様を守る\nApproval/Comment:\n\nテストを確認する\nApproval/Comment:\n";
     let proposal = folder.join(PROPOSAL);
     fs::write(&proposal, source).unwrap();
+    fs::write(folder.join("request.txt"), "$prop-review 元の依頼").unwrap();
+    assert_eq!(display_title(&folder, "review.123"), "元の依頼");
+    fs::write(folder.join("title.txt"), "不正\nな題名").unwrap();
+    assert_eq!(display_title(&folder, "review.123"), "元の依頼");
+    fs::write(folder.join("title.txt"), "レビュー操作の改善").unwrap();
     let mut review = Review::open(&root, "review.123").unwrap();
+    assert_eq!(review.title, "レビュー操作の改善");
     review.items[0].answer = Answer::Approved;
     review.items[1].answer = Answer::ChangeRequested("確認 \"引用\"".into());
     assert!(review.save(&root).is_err());

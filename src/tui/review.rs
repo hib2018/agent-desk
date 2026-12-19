@@ -10,39 +10,6 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-fn short_title(title: &str, width: usize) -> String {
-    let width = width.min(28);
-    let text = terminal_text(title);
-    let span = Span::raw(&text);
-    if span.width() <= width {
-        return text;
-    }
-    let mut short = String::new();
-    let mut used = 0;
-    for glyph in span.styled_graphemes(Style::default()) {
-        used += Span::raw(glyph.symbol).width();
-        if used >= width {
-            break;
-        }
-        short.push_str(glyph.symbol);
-    }
-    if width > 0 {
-        short.push('…');
-    }
-    short
-}
-
-#[test]
-fn review_titles_fit_the_pane() {
-    assert_eq!(short_title("変更案", 6), "変更案");
-    assert_eq!(short_title("変更案", 5), "変更…");
-    assert_eq!(short_title("変更案", 0), "");
-    assert_eq!(
-        short_title(&"案".repeat(30), 80),
-        format!("{}…", "案".repeat(13))
-    );
-}
-
 struct RequestDraft {
     session: String,
     prompt: String,
@@ -713,7 +680,7 @@ impl ReviewPane {
                 .count();
             let pending = review.items.len() - approved - comments - rejected;
             let progress = format!("{} / {}   ", self.selected + 1, review.items.len());
-            let title = short_title(&review.title, width.saturating_sub(progress.len()));
+            let title = terminal_text(&review.title);
             lines.push(Line::from(vec![
                 Span::raw(progress),
                 Span::styled(title, bold.fg(Color::Cyan)),
@@ -797,7 +764,7 @@ impl ReviewPane {
             }
             self.proposals
                 .iter()
-                .map(|(_, title)| Line::raw(short_title(title, width)))
+                .map(|(_, title)| Line::raw(terminal_text(title)))
                 .collect()
         };
         if let Some(notice) = &self.notice {
