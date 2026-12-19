@@ -10,12 +10,16 @@ const BASE: &str = "prop-review-tmp";
 const PROPOSAL: &str = "proposal.txt";
 const RESULT: &str = "proposal.review.txt";
 
+// Go 版でも読めるコメントにし、同文の手入力とは先頭の JSON エスケープで区別する。
+const REJECTED: &str = r#"Comment: "\u005b却下] 改訂版から除外してください。""#;
+
 #[derive(Default)]
 pub enum Answer {
     #[default]
     Pending,
     Approved,
-    Comment(String),
+    Rejected,
+    ChangeRequested(String),
 }
 
 pub struct Item {
@@ -25,6 +29,7 @@ pub struct Item {
 
 pub struct Review {
     pub name: String,
+    pub title: String,
     pub items: Vec<Item>,
     pub links: BTreeMap<usize, String>,
     pub saved: bool,
@@ -55,7 +60,21 @@ fn read_text(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
-pub fn list(root: &Path) -> io::Result<Vec<String>> {
+fn display_title(dir: &Path, name: &str) -> String {
+    let request = read_text(&dir.join("request.txt")).unwrap_or_default();
+    let line = request
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    let title = line.strip_prefix("$prop-review ").unwrap_or(line).trim();
+    if title.is_empty() || title == "$prop-review" || title.contains(char::is_control) {
+        return name.to_owned();
+    }
+    title.chars().take(100).collect()
+}
+
+pub fn list(root: &Path) -> io::Result<Vec<(String, String)>> {
     let base = root.join(BASE);
     match directory(&base) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -85,7 +104,13 @@ pub fn list(root: &Path) -> io::Result<Vec<String>> {
         }
     }
     candidates.sort_unstable_by(|a, b| b.cmp(a));
-    Ok(candidates.into_iter().map(|(_, name)| name).collect())
+    Ok(candidates
+        .into_iter()
+        .map(|(_, name)| {
+            let title = display_title(&base.join(&name), &name);
+            (name, title)
+        })
+        .collect())
 }
 
 fn review_suffix(name: &str) -> Option<&str> {
@@ -137,6 +162,7 @@ impl Review {
         let items = parse(&source)?;
         Ok(Self {
             name: name.into(),
+            title: display_title(&path, name),
             items,
             links: BTreeMap::new(),
             saved: false,
@@ -160,7 +186,8 @@ impl Review {
             {
                 Some("Approved") => Answer::Approved,
                 Some("") => Answer::Pending,
-                Some(value) => Answer::Comment(serde_json::from_str(
+                Some(REJECTED) => Answer::Rejected,
+                Some(value) => Answer::ChangeRequested(serde_json::from_str(
                     value.strip_prefix("Comment: ").ok_or_else(invalid)?,
                 )?),
                 None => return Err(invalid()),
@@ -264,7 +291,8 @@ impl Review {
             match &item.answer {
                 Answer::Pending => {}
                 Answer::Approved => text.push_str("Approved"),
-                Answer::Comment(comment) => {
+                Answer::Rejected => text.push_str(REJECTED),
+                Answer::ChangeRequested(comment) => {
                     if comment.is_empty() || comment.len() as u64 > LIMIT {
                         return Err(io::Error::other("コメントが空か上限を超えています"));
                     }
@@ -286,6 +314,12 @@ impl Review {
                 .all(|item| matches!(item.answer, Answer::Approved))
     }
 
+    pub fn all_rejected(&self) -> bool {
+        self.items
+            .iter()
+            .all(|item| matches!(item.answer, Answer::Rejected))
+    }
+
     fn request_kind(&self) -> &'static str {
         if self.approved() {
             "実装依頼"
@@ -303,20 +337,24 @@ impl Review {
         if read_text(&path.join(RESULT))? != self.result_text()? {
             return Err(io::Error::other("保存後にレビュー結果が変わりました"));
         }
+        if self.all_rejected() {
+            return Err(io::Error::other("全項目が却下されたため依頼は作成しません"));
+        }
         let mut text = format!("{}: {BASE}/{}/{RESULT}\n", self.request_kind(), self.name);
         if self.approved() {
             text.push_str("以下の承認範囲だけを実装してください。各項目の動作を確認し、実行したテスト・結果と未確認事項を報告してください。\n");
         } else {
-            text.push_str("実装せず、承認済みの内容を制約として維持し、指摘と未確認事項を反映した別の提案を作成してください。元の提案・結果は上書きせず、改訂版は全件未確認として再レビューに回してください。\n");
+            text.push_str("実装せず、承認済みの内容を制約として維持し、却下項目を除外し、変更依頼と未確認事項を反映した別の提案を作成してください。元の提案・結果は上書きせず、改訂版は全件未確認として再レビューに回してください。\n");
         }
         for (i, item) in self.items.iter().enumerate() {
             let status = match &item.answer {
                 Answer::Pending => "未確認",
                 Answer::Approved => "承認済み",
-                Answer::Comment(_) => "要改訂",
+                Answer::Rejected => "却下",
+                Answer::ChangeRequested(_) => "変更依頼",
             };
             text.push_str(&format!("\n{}. [{status}] {}", i + 1, item.topic));
-            if let Answer::Comment(comment) = &item.answer {
+            if let Answer::ChangeRequested(comment) = &item.answer {
                 text.push_str(&format!("\n   指摘: {}", serde_json::to_string(comment)?));
             }
         }
@@ -384,7 +422,7 @@ fn saves_compatible_results_without_replacing_an_existing_or_stale_review() {
     fs::write(&proposal, source).unwrap();
     let mut review = Review::open(&root, "review.123").unwrap();
     review.items[0].answer = Answer::Approved;
-    review.items[1].answer = Answer::Comment("確認 \"引用\"".into());
+    review.items[1].answer = Answer::ChangeRequested("確認 \"引用\"".into());
     assert!(review.save(&root).is_err());
     fs::write(root.join(".git/info/exclude"), "/prop-review-tmp/\n").unwrap();
     fs::write(&proposal, format!("追加\nApproval/Comment:\n\n{source}")).unwrap();
@@ -413,11 +451,22 @@ fn saves_compatible_results_without_replacing_an_existing_or_stale_review() {
     let prompt = review.request(&root).unwrap();
     assert!(
         prompt.starts_with("改訂依頼")
-            && prompt.contains("[要改訂] テストを確認する")
+            && prompt.contains("[変更依頼] テストを確認する")
             && prompt.contains("指摘: ")
     );
     fs::write(&output, "changed").unwrap();
     assert!(review.request(&root).is_err());
+    let rejected_dir = root.join(BASE).join("review.rejected");
+    fs::create_dir(&rejected_dir).unwrap();
+    fs::write(rejected_dir.join(PROPOSAL), source).unwrap();
+    let mut rejected = Review::open(&root, "review.rejected").unwrap();
+    for item in &mut rejected.items {
+        item.answer = Answer::Rejected;
+    }
+    rejected.save(&root).unwrap();
+    let reopened = Review::reopen(&root, "review.rejected").unwrap();
+    assert!(reopened.all_rejected());
+    assert!(reopened.request(&root).is_err());
     for (name, approved) in [("review.456", false), ("review.789", true)] {
         let dir = root.join(BASE).join(name);
         fs::create_dir(&dir).unwrap();

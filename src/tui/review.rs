@@ -10,6 +10,39 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
+fn short_title(title: &str, width: usize) -> String {
+    let width = width.min(28);
+    let text = terminal_text(title);
+    let span = Span::raw(&text);
+    if span.width() <= width {
+        return text;
+    }
+    let mut short = String::new();
+    let mut used = 0;
+    for glyph in span.styled_graphemes(Style::default()) {
+        used += Span::raw(glyph.symbol).width();
+        if used >= width {
+            break;
+        }
+        short.push_str(glyph.symbol);
+    }
+    if width > 0 {
+        short.push('…');
+    }
+    short
+}
+
+#[test]
+fn review_titles_fit_the_pane() {
+    assert_eq!(short_title("変更案", 6), "変更案");
+    assert_eq!(short_title("変更案", 5), "変更…");
+    assert_eq!(short_title("変更案", 0), "");
+    assert_eq!(
+        short_title(&"案".repeat(30), 80),
+        format!("{}…", "案".repeat(13))
+    );
+}
+
 struct RequestDraft {
     session: String,
     prompt: String,
@@ -69,7 +102,7 @@ pub(super) struct ReviewPane {
     linked: Option<TurnLink>,
     evidence: Option<Composer>,
     detail_top: usize,
-    names: Vec<String>,
+    proposals: Vec<(String, String)>,
     review: Option<Review>,
     selected: usize,
     proposal_row: usize,
@@ -191,7 +224,7 @@ impl ReviewPane {
         *self = Self::default();
         self.notice = (|| -> io::Result<()> {
             self.root = crate::ael::git_root(&std::env::current_dir()?)?;
-            self.names = prop_review::list(&self.root)?;
+            self.proposals = prop_review::list(&self.root)?;
             Ok(())
         })()
         .err()
@@ -298,7 +331,7 @@ impl ReviewPane {
         let n = self
             .review
             .as_ref()
-            .map_or(self.names.len(), |review| review.items.len());
+            .map_or(self.proposals.len(), |review| review.items.len());
         self.selected = if down {
             self.selected.saturating_add(step).min(n.saturating_sub(1))
         } else {
@@ -442,7 +475,7 @@ impl ReviewPane {
                     } else if !value.is_empty()
                         && let Some(review) = &mut self.review
                     {
-                        review.items[self.selected].answer = Answer::Comment(value);
+                        review.items[self.selected].answer = Answer::ChangeRequested(value);
                         self.dirty = true;
                     }
                 }
@@ -495,10 +528,10 @@ impl ReviewPane {
                 self.discard = false;
                 let row = self.proposal_row;
                 self.reload();
-                self.selected = row.min(self.names.len().saturating_sub(1));
+                self.selected = row.min(self.proposals.len().saturating_sub(1));
             }
             KeyCode::Enter if self.review.is_none() && key.kind == KeyEventKind::Press => {
-                if let Some(name) = self.names.get(self.selected) {
+                if let Some((name, _)) = self.proposals.get(self.selected) {
                     match Review::open(&self.root, name) {
                         Ok(mut review) => {
                             self.notice = link_path(&self.root, name)
@@ -547,7 +580,7 @@ impl ReviewPane {
                     self.inspect(key, false);
                 }
             }
-            KeyCode::Char(action @ ('a' | 'x' | 'c' | 'l' | 's'))
+            KeyCode::Char(action @ ('a' | 'r' | 'x' | 'c' | 'l' | 's'))
                 if key.kind == KeyEventKind::Press =>
             {
                 if let Some(review) = &mut self.review
@@ -556,17 +589,17 @@ impl ReviewPane {
                     self.notice = None;
                     let item = &mut review.items[self.selected];
                     match action {
-                        'a' | 'x' => {
-                            item.answer = if action == 'a' {
-                                Answer::Approved
-                            } else {
-                                Answer::Pending
+                        'a' | 'r' | 'x' => {
+                            item.answer = match action {
+                                'a' => Answer::Approved,
+                                'r' => Answer::Rejected,
+                                _ => Answer::Pending,
                             };
                             self.dirty = true;
                         }
                         'c' | 'l' => {
                             let text = match (action, &item.answer) {
-                                ('c', Answer::Comment(text)) => text.clone(),
+                                ('c', Answer::ChangeRequested(text)) => text.clone(),
                                 ('l', _) => review
                                     .links
                                     .get(&self.selected)
@@ -671,16 +704,24 @@ impl ReviewPane {
             let comments = review
                 .items
                 .iter()
-                .filter(|i| matches!(i.answer, Answer::Comment(_)))
+                .filter(|i| matches!(i.answer, Answer::ChangeRequested(_)))
                 .count();
-            let pending = review.items.len() - approved - comments;
+            let rejected = review
+                .items
+                .iter()
+                .filter(|i| matches!(i.answer, Answer::Rejected))
+                .count();
+            let pending = review.items.len() - approved - comments - rejected;
+            let progress = format!("{} / {}   ", self.selected + 1, review.items.len());
+            let title = short_title(&review.title, width.saturating_sub(progress.len()));
             lines.push(Line::from(vec![
-                Span::styled(review.name.clone(), bold.fg(Color::Cyan)),
-                Span::raw(format!("   {} / {}", self.selected + 1, review.items.len())),
+                Span::raw(progress),
+                Span::styled(title, bold.fg(Color::Cyan)),
             ]));
             lines.push(Line::from(vec![
-                Span::styled(format!("承認 {approved}   "), bold.fg(Color::Green)),
-                Span::styled(format!("指摘 {comments}   "), bold.fg(Color::Yellow)),
+                Span::styled(format!("承認 {approved}  "), bold.fg(Color::Green)),
+                Span::styled(format!("却下 {rejected}  "), bold.fg(Color::Red)),
+                Span::styled(format!("変更依頼 {comments}  "), bold.fg(Color::Yellow)),
                 Span::raw(format!("未確認 {pending}")),
             ]));
             let help = if self.editor.is_some() || self.evidence.is_some() {
@@ -694,13 +735,15 @@ impl ReviewPane {
             } else if self.linked.is_some() {
                 "D コード差分 · d 仕様差分 · a ログ\nv 動作確認を記録 · q 再質問 · Esc 戻る\nD は HEAD 比・既存変更を含む（未追跡は除外）"
             } else if review.saved {
-                if review.approved() {
+                if review.all_rejected() {
+                    "保存済み · 全項目却下 · Esc 一覧"
+                } else if review.approved() {
                     "保存済み · y この会話で続ける（実装依頼） · Esc 一覧"
                 } else {
                     "保存済み · y この会話で続ける（改訂依頼） · Esc 一覧"
                 }
             } else {
-                "j/k 選択   a 承認   c コメント   x 未確認\nl 紐づけ   o 仕様   s 保存       Esc 戻る"
+                "a 承認   r 却下   c 変更依頼   x 未確認\nj/k 選択  l 紐づけ  o 仕様  s 保存  Esc 戻る"
             };
             lines.extend(
                 panel_lines(help, width).map(|l| l.style(Style::default().fg(Color::Cyan))),
@@ -723,9 +766,9 @@ impl ReviewPane {
                 details.extend(panel_lines(&format!("AEL: {}", terminal_text(key)), width));
             }
             details.extend(panel_lines(&terminal_text(&item.topic), width));
-            if let Answer::Comment(comment) = &item.answer {
+            if let Answer::ChangeRequested(comment) = &item.answer {
                 details.extend(
-                    panel_lines(&format!("指摘: {}", terminal_text(comment)), width)
+                    panel_lines(&format!("変更依頼: {}", terminal_text(comment)), width)
                         .map(|l| l.style(Style::default().fg(Color::Yellow))),
                 );
             }
@@ -736,42 +779,25 @@ impl ReviewPane {
                 .map(|(i, item)| {
                     let (label, color) = match item.answer {
                         Answer::Approved => ("承認  ", Color::Green),
-                        Answer::Comment(_) => ("指摘  ", Color::Yellow),
+                        Answer::Rejected => ("却下", Color::Red),
+                        Answer::ChangeRequested(_) => ("変更依頼", Color::Yellow),
                         Answer::Pending => ("未確認", Color::Blue),
                     };
                     let marker = if i == self.selected { "›" } else { " " };
-                    let mut row = Line::from(vec![
+                    Line::from(vec![
                         Span::styled(format!("{marker} {:02}  ", i + 1), bold),
-                        Span::styled(format!("{label}  "), bold.fg(color)),
-                    ]);
-                    let topic = terminal_text(&item.topic);
-                    let room = width.saturating_sub(row.width());
-                    if Span::raw(&topic).width() > room {
-                        let mut used = 0;
-                        let span = Span::raw(&topic);
-                        let short: String = span
-                            .styled_graphemes(Style::default())
-                            .map(|g| g.symbol)
-                            .take_while(|symbol| {
-                                used += Span::raw(*symbol).width();
-                                used < room
-                            })
-                            .collect();
-                        row.spans.push(Span::raw(format!("{short}…")));
-                    } else {
-                        row.spans.push(Span::raw(topic));
-                    }
-                    row
+                        Span::styled(label, bold.fg(color)),
+                    ])
                 })
                 .collect()
         } else {
             lines.push(Line::raw("j/k 選択 · Enter 開く · r 更新 · Esc 戻る"));
-            if self.names.is_empty() {
+            if self.proposals.is_empty() {
                 lines.push(Line::raw("未レビューの提案はありません"));
             }
-            self.names
+            self.proposals
                 .iter()
-                .map(|name| Line::raw(name.clone()))
+                .map(|(_, title)| Line::raw(short_title(title, width)))
                 .collect()
         };
         if let Some(notice) = &self.notice {
@@ -799,7 +825,7 @@ impl ReviewPane {
             lines.push(Line::raw(if *link {
                 "AEL の仕様 ID（Enter: 確定 / 空欄: 解除）"
             } else {
-                "コメント（Enter: 確定 / Esc: 取消）"
+                "変更依頼（Enter: 確定 / Esc: 取消）"
             }));
             let text = format!(
                 "{}▏{}",
