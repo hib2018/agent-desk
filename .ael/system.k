@@ -5,8 +5,30 @@ import ael.ref
 ael.Component("terminal_ui") {
     title = "端末 UI"
     statement = "キー操作を解釈し、会話、選択範囲、下書きを表示する。"
-    uses = [ael.Use(ref.component("fx_connection")) { purpose = "セッションの読み込みと明示的な送信を依頼する。" }]
+    uses = [ael.Use(ref.component("agent_backend")) { purpose = "セッションの読み込みと明示的な送信を依頼する。" }]
     preserves = [ref.invariant("fork_requires_explicit_send")]
+}
+
+ael.Component("agent_backend") {
+    title = "エージェント接続と引き継ぎ"
+    statement = "接続先ごとに会話と権限を区別し、工程ごとの担当と選択された情報から引き継ぎ下書きを作る。"
+    uses = [ael.Use(ref.component("fx_connection")) { purpose = "既定の接続先として fx の ACP 通信を使う。" }]
+    preserves = [ref.invariant("handoff_requires_confirmation")]
+}
+
+ael.Invariant("handoff_requires_confirmation") {
+    title = "引き継ぎ時の明示的な送信確認"
+    category = "safety"
+    statement = "接続先の変更だけでは送信しない。送信前に提案の版と判定を照合し、全項目の承認なしに実装依頼を作らない。"
+    scope = [ref.component("agent_backend"), ref.component("terminal_ui")]
+}
+
+impl.Bind(ref.invariant("handoff_requires_confirmation")) {
+    verified_by = [impl.file("tests/providers_pty.py")]
+}
+
+impl.Bind(ref.component("agent_backend")) {
+    owns = [impl.glob("src/backend.rs"), impl.glob("src/pi.rs"), impl.glob("src/sakana.rs"), impl.glob("src/codex.rs"), impl.glob("src/workflow.rs")]
 }
 
 ael.Component("fx_connection") {
@@ -59,7 +81,7 @@ impl.Bind(ref.component("terminal_ui")) { owns = [impl.glob("src/tui.rs"), impl.
 impl.Bind(ref.component("fx_connection")) { owns = [impl.glob("src/fx.rs")] }
 impl.Bind(ref.component("cli")) { owns = [impl.glob("src/main.rs")] }
 impl.Bind(ref.component("workspace_tools")) {
-    owns = [impl.glob("src/ael.rs"), impl.glob("src/attachment.rs"), impl.glob("src/fcom.rs"), impl.glob("src/leaf.rs"), impl.glob("src/markdown.rs"), impl.glob("src/prop_review.rs"), impl.glob("src/rex_edit.rs"), impl.glob("src/workspace.rs")]
+    owns = [impl.glob("src/ael.rs"), impl.glob("src/agent_diff.rs"), impl.glob("src/attachment.rs"), impl.glob("src/fcom.rs"), impl.glob("src/leaf.rs"), impl.glob("src/markdown.rs"), impl.glob("src/prop_review.rs"), impl.glob("src/rex_edit.rs"), impl.glob("src/workspace.rs")]
 }
 impl.Bind(ref.component("terminal_ui").operation("open_fork")) {
     code = [impl.symbol("screen_loop", file = "src/tui.rs")]

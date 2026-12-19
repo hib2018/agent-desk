@@ -3,7 +3,14 @@
     "invariant.fork_requires_explicit_send": {
       "verifier_files": {
         "tests/fork_draft_pty.py": {
-          "content_hash": "f7be60e528f7ac6433e33285e2229b5cb4b39b65af5d6dfb17fcd9c4b3c8a00b"
+          "content_hash": "1568f5107a0aca9c744bfa6179b8509f912d7de9ffb02d1e0eadc8775241bfd8"
+        }
+      }
+    },
+    "invariant.handoff_requires_confirmation": {
+      "verifier_files": {
+        "tests/providers_pty.py": {
+          "content_hash": "54d2b7964ec3a736147d8b4d52c7664fa13fab0ad7c56b0dc23daa5dab7d5e81"
         }
       }
     },
