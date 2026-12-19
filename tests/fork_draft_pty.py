@@ -86,7 +86,7 @@ for line in sys.stdin:
         if os.environ.get('MOCK_REVIEW') == 'reject':
             emit(id=req['id'], error=dict(code=-32000, message='review rejected'))
             continue
-        if os.environ.get('MOCK_REVIEW') in ('implement', 'revise'):
+        if os.environ.get('MOCK_REVIEW') in ('implement', 'revise', 'chain'):
             emit(method='session/update', params=dict(sessionId=req['params']['sessionId'], update=dict(
                 sessionUpdate='agent_message_chunk', content=dict(type='text', text='review reply'))))
         if os.environ.get('MOCK_STATUS'):
@@ -189,6 +189,8 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
             if review == 'revise':
                 source = source.replace('Check panel', 'Check panel ' + '長い提案' * 240 + ' ENDDETAIL')
             proposal.write_text(source)
+            if review == 'revise':
+                (folder / 'request.txt').write_text('$prop-review 表示の改善\n補足')
         if rex:
             mock_rex = root / 'rex'
             mock_rex.write_text(f'#!{sys.executable}\n' + MOCK_REX)
@@ -197,13 +199,13 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
             mock_nvim = root / 'nvim'
             mock_nvim.write_text(f'#!{sys.executable}\nraise AssertionError("Neovim must be launched in Rex")\n')
             mock_nvim.chmod(0o700)
-            (root / '.agent-desk-note.md').write_text('Original note\n')
+            (root / '.agent-desk-note.md').write_text('## Original note\n- **Note item**\n')
         if copy:
             mock_copy = root / 'pbcopy'
             mock_copy.write_text(f'#!{sys.executable}\nimport sys\nfrom pathlib import Path\nPath("clipboard").write_bytes(sys.stdin.buffer.read())\n')
             mock_copy.chmod(0o700)
         master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 145, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 76 if review == 'chain' else 145, 0, 0))
         # PATH を偽の fx のみにして、失敗時も本物のモデルに接続しない。
         try:
             launch = [str(executable), '--tui']
@@ -268,20 +270,51 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
         try:
             wait_for(lambda screen: 'Ready' in screen and cursor_visible)
             assert (root / 'mock-started').exists()
-            if review:
+            if review == 'chain':
+                prompts = root / 'prompts'
+                escape()
+                send(b'r\r')
+                wait_for(lambda screen: 'Check panel' in screen)
+                send(b'rjcadd coverage\rs\r')
+                wait_for(lambda screen: '改訂依頼' in screen)
+                assert not prompts.exists()
+                send(b'y\rs')
+                wait_for(lambda screen: '提案を紐づけました' in ''.join(screen.split()))
+                revised = folder.parent / 'review.456'
+                revised.mkdir()
+                (revised / 'proposal.txt').write_text('Add coverage\nApproval/Comment:\n')
+                send(b'r\r')
+                wait_for(lambda screen: 'Add coverage' in screen and '未確認1' in ''.join(screen.split()))
+                send(b'as\r')
+                wait_for(lambda screen: '実装依頼' in screen)
+                assert len(prompts.read_text().splitlines()) == 1
+                send(b'y\rs')
+                wait_for(lambda screen: len(list((root / 'state/agent-desk').glob('*.turn-*.json'))) == 2)
+                send(b'R')
+                wait_for(lambda screen: '動作未確認' in screen and 'Add coverage' in screen)
+                send(b'vtests passed\rq')
+                wait_for(lambda screen: cursor_visible and 'tests passed' in screen and 'Add coverage' in screen)
+                first, second = [json.loads(line) for line in prompts.read_text().splitlines()]
+                assert first['sessionId'] == second['sessionId'] == 'initial'
+                assert first['prompt'][0]['text'].startswith('改訂依頼: prop-review-tmp/review.123/')
+                text = second['prompt'][0]['text']
+                assert text.startswith('実装依頼: prop-review-tmp/review.456/')
+                assert '[承認済み] Add coverage' in text and 'Check panel' not in text
+            elif review:
                 prompts = root / 'prompts'
                 send(b'keep draft')
                 wait_for(lambda screen: 'keep draft' in screen)
                 escape()
                 send(b'r')
-                wait_for(lambda screen: 'review.123' in screen)
+                title = '表示の改善' if review == 'revise' else 'review.123'
+                wait_for(lambda screen: title in screen)
                 send(b'\r')
-                wait_for(lambda screen: 'Check panel' in screen)
+                wait_for(lambda screen: title in screen and screen.count('Check panel') == 1 and 'Add tests' not in screen)
                 if review == 'revise':
-                    wait_for(lambda screen: '…' in screen and 'PgUp/PgDn' in screen and 'ENDDETAIL' not in screen)
+                    wait_for(lambda screen: 'PgUp/PgDn' in screen and 'ENDDETAIL' not in screen)
                     send(b'\x1b[6~' * 15)
                     wait_for(lambda screen: 'ENDDETAIL' in screen)
-                send(b'ajas\r' if review == 'implement' else b'ajcfix wording\rs\r')
+                send(b'ajas\r' if review == 'implement' else b'axrjcfix wording\rs\r')
                 wait_for(lambda screen: 'この会話で続ける' in ''.join(screen.split()))
                 assert not prompts.exists()
                 send(b'y')
@@ -357,6 +390,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                     assert text.startswith('実装依頼') and '[承認済み] Add tests' in text
                 else:
                     assert text.startswith('改訂依頼') and 'fix wording' in text
+                    assert '[却下] Check panel' in text and '[変更依頼] Add tests' in text
             elif models:
                 wait_for(lambda screen: all(label in ''.join(screen.split()) for label in (
                     'Mモデル', 'Codex利用枠・残り', '5時間', '週間', '保存済みコメントを一括送信', 'Ctrl+C×2終了')))
@@ -375,7 +409,7 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                 assert (root / 'loaded').read_text().splitlines() == ['parent']
                 assert not (root / 'prompts').exists()
                 send(b'\x1b')
-                wait_for(lambda screen: 'モデル（Enter' not in screen)
+                wait_for(lambda screen: 'モデル · Enter' not in screen and 'model-rejected' not in screen)
                 send(b'i')
                 wait_for(lambda screen: 'keep this draft' in screen and cursor_visible)
                 send(b'\r')
@@ -418,11 +452,11 @@ def test_fork_draft(executable, sticky=False, rex=False, target=None, note=False
                 wait_for(lambda screen: 'thinking' in ''.join(screen.split()))
                 escape()
                 send(b'n')
-                wait_for(lambda screen: 'Original note' in screen)
+                wait_for(lambda screen: 'Original note' in screen and '## Original' not in screen and '• Note item' in screen)
                 send(b'e')
                 if rex:
                     wait_for(lambda screen: (root / 'note-open').exists() and 'reply during edit' in screen)
-                    (root / '.agent-desk-note.md').write_text('Saved during response\n')
+                    (root / '.agent-desk-note.md').write_text('Saved **during** response\n')
                     wait_for(lambda screen: 'Saved during response' in screen)
                 else:
                     wait_for(lambda screen: '応答が終わってからNoteを編集してください' in ''.join(screen.split()))
@@ -565,4 +599,5 @@ if __name__ == '__main__':
     test_fork_draft(executable, review='revise')
     test_fork_draft(executable, review='implement')
     test_fork_draft(executable, review='reject')
+    test_fork_draft(executable, review='chain')
     print('提案レビューの改訂・実装依頼、差し替え拒否、下書き保護: OK')
