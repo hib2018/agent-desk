@@ -364,7 +364,18 @@ impl Pane {
                     match key.code {
                         KeyCode::Char('y') if !plan.registered() => {
                             plan.register(&self.session, &mut self.desk)?;
-                            self.notice = "登録済み · 未送信".into();
+                            if let Some(id) = plan.first_new_agent() {
+                                self.selected = id.into();
+                                self.notice =
+                                    "登録済み · 未起動 · Esc → j/k で選択 → o 起動".into();
+                            } else {
+                                self.notice = "登録済み · 未送信".into();
+                            }
+                            if !plan.has_tasks() {
+                                self.plan_open = false;
+                                self.plan = None;
+                                self.notice = "担当を登録済み · j/k 選択 · o 起動".into();
+                            }
                         }
                         KeyCode::Char('g') if plan.registered() => {
                             self.notice = plan.launch(&self.session, &mut self.desk)?
@@ -561,7 +572,11 @@ impl Pane {
                 && let Some(plan) = &self.plan
             {
                 let label = if !plan.registered() {
-                    "y 登録のみ · n 破棄"
+                    if plan.first_new_agent().is_some() {
+                        "y 新規担当を含め一括登録 · n 破棄"
+                    } else {
+                        "y 登録のみ · n 破棄"
+                    }
                 } else if plan.mode == Mode::Auto {
                     "登録済み · g 読取専用を予約 · b 報告案"
                 } else {

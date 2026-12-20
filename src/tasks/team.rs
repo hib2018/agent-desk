@@ -30,6 +30,7 @@ pub struct Plan {
     group: Option<String>,
     session: String,
     items: Vec<Task>,
+    additions: BTreeMap<String, Config>,
     roster: BTreeMap<String, Value>,
 }
 
@@ -56,9 +57,6 @@ impl Planning {
             roster.insert(id.clone(), a.config.value());
             // 親に渡す情報は担当選びに必要な項目に限り、個別指示やパスは送らない。
             candidates.push(json!({"id":id,"provider":a.config.provider.label(),"role":a.config.role,"stages":a.config.stages,"state":format!("{:?}",a.state)}));
-        }
-        if candidates.is_empty() && mode == Mode::Team {
-            return Err("A で tasks・delegate が有効な担当を追加してください".into());
         }
         let skill = include_str!("../../skills/agent-desk-team/SKILL.md");
         let prompt = format!(
@@ -88,19 +86,52 @@ impl Planning {
         }
         let envelope: Value =
             serde_json::from_str(reply).map_err(|_| "計画 JSON ではないため未登録です")?;
-        let items = envelope["tasks"]
-            .as_array()
-            .filter(|v| {
-                (1..=8).contains(&v.len()) && envelope.as_object().is_some_and(|o| o.len() == 1)
-            })
-            .ok_or("tasks 1〜8 件のみ指定できます")?;
+        let fields = envelope.as_object().ok_or("計画は JSON オブジェクトです")?;
+        if fields
+            .keys()
+            .any(|k| !matches!(k.as_str(), "agents" | "tasks"))
+        {
+            return Err("計画には agents と tasks のみ指定できます".into());
+        }
+        let array = |key: &str| match fields.get(key) {
+            None => Ok(&[][..]),
+            Some(Value::Array(v)) if v.len() <= 8 => Ok(v.as_slice()),
+            _ => Err(format!("{key} は最大 8 件の配列です")),
+        };
+        let items = array("tasks")?;
+        let agents = array("agents")?;
+        if items.is_empty() && agents.is_empty() {
+            return Err("担当またはタスクが必要です".into());
+        }
         let mut plan = Plan {
             mode: self.mode,
             group: None,
             session: self.session,
             items: vec![],
+            additions: BTreeMap::new(),
             roster: self.roster,
         };
+        for agent in agents {
+            // 親が指定できるのは識別情報だけ。起動・作業場所・個別指示は委ねない。
+            if agent.as_object().is_none_or(|o| {
+                o.keys()
+                    .any(|k| !matches!(k.as_str(), "id" | "provider" | "role"))
+            }) {
+                return Err("新規担当は id・provider・role のみ指定できます".into());
+            }
+            let mut cfg = Config::parse(agent)?;
+            if cfg.role.trim().is_empty()
+                || cfg.role.chars().count() > 64
+                || crate::backend::terminal_text(&cfg.role) != cfg.role
+            {
+                return Err("役割は制御文字を含まない 1〜64 文字です".into());
+            }
+            cfg.cwd = cfg.cwd.canonicalize().map_err(|e| e.to_string())?;
+            if plan.roster.insert(cfg.id.clone(), cfg.value()).is_some() {
+                return Err("担当 ID が重複しています".into());
+            }
+            plan.additions.insert(cfg.id.clone(), cfg);
+        }
         for item in items {
             let mut item = item.clone();
             let agent = item["agent"].as_str().ok_or("担当 ID が必要です")?;
@@ -124,6 +155,14 @@ impl Planning {
             }
             plan.items.push(task);
         }
+        if !items.is_empty()
+            && plan
+                .additions
+                .keys()
+                .any(|id| !plan.items.iter().any(|t| &t.agent == id))
+        {
+            return Err("タスクのない新規担当があります".into());
+        }
         plan.validate(desk)?;
         Ok(Some(plan))
     }
@@ -131,16 +170,33 @@ impl Planning {
 
 impl Plan {
     // 既存のタスクには触れず全件検証し、依存先もこの計画内に限定する。
-    fn validate(&self, desk: &Desk) -> Result<Tasks, String> {
+    fn validate(&self, desk: &Desk) -> Result<(Tasks, Manager), String> {
+        if desk.manager.agents.len() + self.additions.len() > crate::agents::MAX_AGENTS {
+            return Err("登録上限です".into());
+        }
+        let mut additions = Manager::default();
+        for (id, cfg) in &self.additions {
+            if desk.manager.agents.contains_key(id) {
+                return Err("担当 ID が登録済みです".into());
+            }
+            additions.put(cfg.clone())?;
+            if additions.agents[id].config.cwd != cfg.cwd {
+                return Err("作業場所が変わりました".into());
+            }
+        }
         let mut pending = Tasks::default();
         for t in &self.items {
             if desk.tasks.rows.contains_key(&t.id) || pending.rows.contains_key(&t.id) {
                 return Err(format!("タスク ID 重複: {}", t.id));
             }
-            self.check_config(t, desk)?;
-            pending.put(t.value(), &desk.manager)?;
+            if self.additions.contains_key(&t.agent) {
+                pending.put(t.value(), &additions)?;
+            } else {
+                self.check_config(t, desk)?;
+                pending.put(t.value(), &desk.manager)?;
+            }
         }
-        Ok(pending)
+        Ok((pending, additions))
     }
     fn check_config(&self, t: &Task, desk: &Desk) -> Result<(), String> {
         let a = desk
@@ -153,6 +209,12 @@ impl Plan {
         }
         Tasks::check_owner(t, &t.agent, &desk.manager)
     }
+    pub fn first_new_agent(&self) -> Option<&str> {
+        self.additions.keys().next().map(String::as_str)
+    }
+    pub fn has_tasks(&self) -> bool {
+        !self.items.is_empty()
+    }
     pub fn registered(&self) -> bool {
         self.group.is_some()
     }
@@ -160,10 +222,10 @@ impl Plan {
         if self.registered() || self.session != session {
             return Err("登録対象を再確認してください".into());
         }
-        let mut pending = self.validate(desk)?;
+        let (mut pending, mut additions) = self.validate(desk)?;
         let group = format!(
             "{}-{}",
-            self.first(),
+            self.items.first().map_or("agents", |t| t.id.as_str()),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
@@ -172,8 +234,12 @@ impl Plan {
         for t in pending.rows.values_mut() {
             t.origin = Some((session.into(), group.clone()));
         }
+        desk.manager.agents.append(&mut additions.agents);
         desk.tasks.rows.append(&mut pending.rows);
         if let Err(e) = desk.save() {
+            for id in self.additions.keys() {
+                desk.manager.agents.remove(id);
+            }
             for t in &self.items {
                 desk.tasks.rows.remove(&t.id);
             }
@@ -237,6 +303,23 @@ impl Plan {
     }
     pub fn display(&self, desk: &Desk) -> String {
         let mut rows = vec![];
+        if !self.registered() && !self.additions.is_empty() {
+            rows.push(format!(
+                "新規担当 {} 名 · 起動なし · タスク {} 件",
+                self.additions.len(),
+                self.items.len()
+            ));
+            for cfg in self.additions.values() {
+                rows.push(format!(
+                    "+ {} · {} · {}\n{}\n{}",
+                    cfg.id,
+                    cfg.provider.label(),
+                    cfg.role,
+                    cfg.stages.join(" / "),
+                    crate::backend::terminal_text(&cfg.cwd.to_string_lossy())
+                ));
+            }
+        }
         if self.registered() {
             match self.commands(&self.session, desk) {
                 Ok(cmds) => rows.push(format!("g の対象: {}", cmds.join(" / "))),
@@ -282,14 +365,12 @@ impl Plan {
             return Err("親セッションが変更されました".into());
         }
         let group = self.group.as_ref().ok_or("未登録です")?;
-        desk.tasks.aggregate(self.first(), |t| {
+        let first = self.items.first().ok_or("集約するタスクがありません")?;
+        desk.tasks.aggregate(&first.id, |t| {
             t.origin
                 .as_ref()
                 .is_some_and(|(s, g)| s == session && g == group)
         })
-    }
-    fn first(&self) -> &str {
-        &self.items[0].id
     }
 }
 
@@ -322,6 +403,57 @@ mod tests {
             .finish("parent", &json!({"tasks":items}).to_string(), d)?
             .ok_or("計画なし".into())
     }
+    #[test]
+    fn proposed_agents_are_checked_before_registration() {
+        let mut d = Desk::default();
+        let propose = |d: &Desk, value: Value| {
+            Planning::begin(Mode::Team, "parent", "調査", d)?
+                .0
+                .finish("parent", &value.to_string(), d)?
+                .ok_or("計画なし".to_string())
+        };
+        let a = json!({"id":"inspect","provider":"Pi","role":"構成調査"});
+        let t = task("scan", "inspect");
+        let mut plan = propose(&d, json!({"agents":[a],"tasks":[t]})).unwrap();
+        assert!(plan.display(&d).contains("構成調査"));
+        assert!(d.manager.agents.is_empty());
+        assert!(!propose(&d, json!({"agents":[a]})).unwrap().has_tasks());
+        for (key, bad) in [
+            ("cwd", json!(".")),
+            ("model", json!("x")),
+            ("auto_start", json!(true)),
+            ("instructions", json!("hidden")),
+            ("features", json!([])),
+            ("role", json!("a\nb")),
+            ("provider", json!("missing")),
+            ("id", json!("x/y")),
+        ] {
+            let mut b = a.clone();
+            b["id"] = json!("other");
+            b[key] = bad;
+            assert!(propose(&d, json!({"agents":[a,b]})).is_err());
+        }
+        assert!(propose(&d, json!({"agents":[a,a]})).is_err());
+        assert!(propose(&d, json!({"agents":[a],"tasks":[task("x","unknown")]})).is_err());
+        let mut imp = t.clone();
+        imp["stage"] = json!("実装");
+        assert!(propose(&d, json!({"agents":[a],"tasks":[imp]})).is_err());
+        let many = (0..9)
+            .map(|i| json!({"id":format!("a{i}"),"provider":"Pi","role":"調査"}))
+            .collect::<Vec<_>>();
+        assert!(propose(&d, json!({"agents":many})).is_err());
+        d.manager
+            .put(Config::parse(&json!({"id":"inspect","provider":"fx"})).unwrap())
+            .unwrap();
+        assert!(plan.register("parent", &mut d).is_err());
+        assert_eq!(d.manager.agents["inspect"].config.provider, Provider::Fx);
+        assert!(d.tasks.rows.is_empty());
+        let b = json!({"id":"extra","provider":"Pi","role":"検証"});
+        let mut next = task("check", "extra");
+        next["depends"] = json!(["scan"]);
+        assert!(propose(&d, json!({"agents":[b],"tasks":[t,next]})).is_ok());
+    }
+
     #[test]
     fn invalid_plans_never_partially_register() {
         let mut d = desk();
@@ -368,7 +500,7 @@ mod tests {
         let mut next = task("next", "reader");
         next["depends"] = json!(["scan"]);
         let mut p = parse(&d, Mode::Auto, vec![task("scan", "dev"), next, imp]).unwrap();
-        d.tasks = p.validate(&d).unwrap();
+        d.tasks = p.validate(&d).unwrap().0;
         p.group = Some("group".into());
         for t in d.tasks.rows.values_mut() {
             t.origin = Some(("parent".into(), "group".into()));

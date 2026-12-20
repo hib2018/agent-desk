@@ -440,6 +440,8 @@ impl Agent {
     }
 }
 
+pub(crate) const MAX_AGENTS: usize = 32;
+
 pub struct Manager {
     pub agents: BTreeMap<String, Agent>,
     pub limit: usize,
@@ -490,7 +492,7 @@ impl Manager {
                 a.config = config;
             }
         } else {
-            if self.agents.len() >= 32 {
+            if self.agents.len() >= MAX_AGENTS {
                 return Err("登録上限です".into());
             }
             self.agents.insert(config.id.clone(), Agent::new(config));
