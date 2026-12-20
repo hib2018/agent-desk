@@ -855,6 +855,10 @@ const TASK_EXAMPLE: &str =
 fn guide(rows: &mut Vec<Line<'static>>, width: usize, full: bool) {
     super::section_heading(rows, width, Color::Cyan, "最初のエージェント");
     rows.extend(panel_lines(
+        "自動提案: m → Esc → i で依頼 → Esc → A → P で確認 → y 登録\n手動で追加する場合:",
+        width,
+    ));
+    rows.extend(panel_lines(
         r#"1. + を押し、次の JSON を入力して Enter
 {"id":"dev","provider":"fx"}
 2. o で起動し、Idle になるまで待つ
@@ -877,7 +881,8 @@ cwd は作業場所。省略時は起動場所です。
 Team は分担案、Auto は必要なときだけ提案。
 担当 ID・役割・工程・状態を親に共有します。
 Esc → i で依頼 → 応答後 Esc → A → P
-y 登録のみ · n 破棄 · g 非実装を実行
+不足する担当も提案します。y 一括登録 · n 破棄
+新規担当は Esc → j/k → o で起動。P → g 非実装を実行
 Auto の g は Pi / Sakana のみ一度実行予約。
 実装は個別承認が必要です。
 b で完了結果を親の下書きへ。確認後 Enter。
