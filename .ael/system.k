@@ -5,7 +5,10 @@ import ael.ref
 ael.Component("terminal_ui") {
     title = "端末 UI"
     statement = "キー操作を解釈し、会話、選択範囲、下書きを表示する。"
-    uses = [ael.Use(ref.component("agent_backend")) { purpose = "セッションの読み込みと明示的な送信を依頼する。" }]
+    uses = [
+        ael.Use(ref.component("agent_backend")) { purpose = "セッションの読み込みと明示的な送信を依頼する。" },
+        ael.Use(ref.component("agent_management")) { purpose = "独立したエージェントの状態と確認待ちを表示し、利用者の選択を渡す。" }
+    ]
     preserves = [ref.invariant("fork_requires_explicit_send")]
 }
 
@@ -77,7 +80,7 @@ ael.Operation(ref.component("terminal_ui"), "open_fork") {
     preserves = [ref.invariant("fork_requires_explicit_send")]
 }
 
-impl.Bind(ref.component("terminal_ui")) { owns = [impl.glob("src/tui.rs"), impl.glob("src/tui/review.rs"), impl.glob("src/tui/sticky.rs")] }
+impl.Bind(ref.component("terminal_ui")) { owns = [impl.glob("src/tui.rs"), impl.glob("src/tui/agents.rs"), impl.glob("src/tui/review.rs"), impl.glob("src/tui/sticky.rs")] }
 impl.Bind(ref.component("fx_connection")) { owns = [impl.glob("src/fx.rs")] }
 impl.Bind(ref.component("cli")) { owns = [impl.glob("src/main.rs")] }
 impl.Bind(ref.component("workspace_tools")) {
@@ -89,3 +92,27 @@ impl.Bind(ref.component("terminal_ui").operation("open_fork")) {
 impl.Bind(ref.invariant("fork_requires_explicit_send")) {
     verified_by = [impl.file("tests/fork_draft_pty.py")]
 }
+
+ael.Component("agent_management") {
+    title = "並列エージェントとタスク管理"
+    statement = "Provider とは独立した ID で会話、セッション、作業場所、担当と履歴を管理する。"
+    uses = [ael.Use(ref.component("agent_backend")) { purpose = "専用ワーカーから既存のアダプターを呼ぶ。" }]
+    preserves = [ref.invariant("agent_isolation"), ref.invariant("task_execution_gate")]
+}
+impl.Bind(ref.component("agent_management")) {
+    owns = [impl.glob("src/agents.rs"), impl.glob("src/worker.rs"), impl.glob("src/tasks.rs"), impl.glob("src/worktrees.rs")]
+}
+ael.Invariant("agent_isolation") {
+    title = "作業場所と権限要求の分離"
+    category = "safety"
+    statement = "作業場所は子プロセスごとに指定し、書き込み可能なターンの同一ツリーでの競合を拒否する。権限は現在のワーカーの該当ターンにのみ返す。"
+    scope = [ref.component("agent_management"), ref.component("agent_backend")]
+}
+ael.Invariant("task_execution_gate") {
+    title = "割り当てと送信の分離"
+    category = "safety"
+    statement = "割り当てや復元だけでは実行せず、実装タスクは担当・作業場所・セッションと全件承認済みの提案を送信前に再照合する。"
+    scope = [ref.component("agent_management"), ref.component("terminal_ui")]
+}
+impl.Bind(ref.invariant("agent_isolation")) { verified_by = [impl.file("tests/agents_pty.py")] }
+impl.Bind(ref.invariant("task_execution_gate")) { verified_by = [impl.file("tests/agents_pty.py")] }

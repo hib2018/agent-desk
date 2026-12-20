@@ -1,5 +1,12 @@
 {
   "entities": {
+    "invariant.agent_isolation": {
+      "verifier_files": {
+        "tests/agents_pty.py": {
+          "content_hash": "a4a8e0df018c7c4563135e3679fec17740f377dc3a0433beead9398a250a8aa2"
+        }
+      }
+    },
     "invariant.fork_requires_explicit_send": {
       "verifier_files": {
         "tests/fork_draft_pty.py": {
@@ -11,6 +18,13 @@
       "verifier_files": {
         "tests/providers_pty.py": {
           "content_hash": "2741f4412c6bad6d9efe1771c84cecae83277e9d3d4ee44b20cebecb8ae7bc91"
+        }
+      }
+    },
+    "invariant.task_execution_gate": {
+      "verifier_files": {
+        "tests/agents_pty.py": {
+          "content_hash": "a4a8e0df018c7c4563135e3679fec17740f377dc3a0433beead9398a250a8aa2"
         }
       }
     },
