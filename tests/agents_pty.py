@@ -76,7 +76,27 @@ for line in sys.stdin:
         stop = 'end_turn'
         if 'Task build ·' in text:
             (cwd / 'changed.rs').write_text('OnlyInBuildWorkspace\n')
-        if text == 'permission':
+        if 'AUTO_RESULT' in text and 'agent-desk-team' not in text:
+            if 'ParallelChild' in text:
+                gate = Path(os.environ['HOME']) / 'release'
+                deadline = time.monotonic() + 10
+                while not gate.exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.02)
+                update('{"ok":true,"summary":"ParallelResult"}')
+            elif 'AuditChild' in text:
+                if os.environ.get('MOCK_FAIL_AUDIT') == '1':
+                    update('{"ok":false,"summary":"FailedCheck"}')
+                else:
+                    update('{"ok":true,"summary":"AuditResult"}')
+            else:
+                assert 'ImplementScope' in text, text
+                if os.environ.get('MOCK_AUTO_CANCEL'):
+                    cancel = json.loads(sys.stdin.readline())
+                    assert cancel['method'] == '$/cancel_request'
+                    stop = 'cancelled'
+                update('{"ok":true,"summary":"BuildResult"}')
+        elif text == 'permission':
             emit(id='permission-1', method='session/request_permission', params=dict(sessionId=session,
                 toolCall=dict(toolCallId='sample', title=f'MockOperation {cwd.name}'),
                 options=[dict(optionId='allow', name='Allow once', kind='allow_once'),
@@ -95,12 +115,14 @@ for line in sys.stdin:
             update(json.dumps(proposal, ensure_ascii=False))
         elif 'SoloChoice' in text and 'agent-desk-team' in text:
             update('{"solo":true}')
-        elif 'QuickPlan' in text and 'agent-desk-team' in text:
+        elif ('QuickPlan' in text or 'AutoRunFixture' in text) and 'agent-desk-team' in text:
             update(json.dumps(dict(agents=[dict(id='coder', provider='fx', role='Dev'),
                                            dict(id='tester', provider='fx', role='QA')], tasks=[
                 dict(id='build', title='Build', agent='coder', text='ImplementScope', stage='実装'),
                 dict(id='audit', title='Check', agent='tester', text='AuditChild', stage='検証', depends=['build'])
             ]), ensure_ascii=False))
+        elif 'ParallelFixture' in text and 'agent-desk-team' in text:
+            update(json.dumps({'tasks':[dict(id=k, agent=k, stage='調査', text='ParallelChild', title=k) for k in ['left','right']]}, ensure_ascii=False))
         elif 'TeamFixture' in text and 'agent-desk-team' in text:
             update(json.dumps({'tasks': [
                 dict(id='scan', title='Check', agent='left', text='ScanChild', stage='調査'),
@@ -663,35 +685,41 @@ print(json.dumps({'type':'turn.completed'}))
         assert_reaped()
 
 
+@contextmanager
+def plan_tui(executable, root, **options):
+    env = dict(fixture(root), MOCK_PANEL='1', **options)
+    (root / 'git').symlink_to('/usr/bin/git')
+    subprocess.run(['git', 'init', '-q'], cwd=root, env=env, check=True)
+    (root / '.git/info/exclude').write_text('/prop-review-tmp/\n')
+    with tui(executable, root, env) as (send, wait_for, quit_app):
+        def agents():
+            send(b'\x1b')
+            wait_for(cursor=False)
+            send(b'A')
+            wait_for('AGENTS')
+
+        def request(text):
+            send(b'\x1b')
+            wait_for(absent='AGENTS')
+            send(b'i' + text + b'\r')
+            wait_for('計画あり')
+            send(b'\x1b')
+            wait_for(cursor=False)
+            send(b'P')
+            wait_for('チーム計画')
+
+        wait_for('Ready', cursor=True)
+        agents()
+        send(b'mm')
+        wait_for('AGENTS · Auto')
+        yield send, wait_for, quit_app, agents, request
+
+
 def test_quick_plan(executable):
     with tempfile.TemporaryDirectory(prefix='agent-desk-quick-plan-') as directory:
         root = Path(directory).resolve()
-        env = dict(fixture(root), MOCK_PANEL='1')
-        (root / 'git').symlink_to('/usr/bin/git')
-        subprocess.run(['git', 'init', '-q'], cwd=root, env=env, check=True)
-        (root / '.git/info/exclude').write_text('/prop-review-tmp/\n')
         log = root / 'prompts.jsonl'
-        with tui(executable, root, env) as (send, wait_for, quit_app):
-            def agents():
-                send(b'\x1b')
-                wait_for(cursor=False)
-                send(b'A')
-                wait_for('AGENTS')
-
-            def request(text):
-                send(b'\x1b')
-                wait_for(absent='AGENTS')
-                send(b'i' + text + b'\r')
-                wait_for('計画あり')
-                send(b'\x1b')
-                wait_for(cursor=False)
-                send(b'P')
-                wait_for('チーム計画')
-
-            wait_for('Ready', cursor=True)
-            agents()
-            send(b'mm')
-            wait_for('AGENTS · Auto')
+        with plan_tui(executable, root) as (send, wait_for, quit_app, agents, request):
             request(b'SoloChoice')
             wait_for('単独対応の提案')
             send(b'y')
@@ -757,6 +785,95 @@ def test_quick_plan(executable):
             wait_for('❯ 親 audit への報告。', 'BuildResult', 'AuditResult', cursor=True, absent='AGENTS')
             assert len(log.read_text().splitlines()) == 5
             quit_app()
+
+
+def test_auto_parallel(executable):
+    with tempfile.TemporaryDirectory(prefix='agent-desk-parallel-') as directory:
+        root = Path(directory).resolve()
+        with plan_tui(executable, root) as (send, wait_for, quit_app, _, request):
+            for name in ('left', 'right'):
+                cwd = root / name
+                cwd.mkdir()
+                subprocess.run(['/usr/bin/git', 'init', '-q'], cwd=cwd, check=True)
+                config = json.dumps(dict(id=name, provider='fx', cwd=str(cwd)))
+                send(b'+\x1b[200~' + config.encode() + b'\x1b[201~\r')
+                wait_for(f'{name} · Offline')
+            request(b'ParallelFixture')
+            send(b'y')
+            wait_for('登録済み')
+            send(b'o')
+            wait_for('left (fx · Idle)', 'right (fx · Idle)')
+            send(b'a')
+            wait_for('自律実行確認 · y 全件承認のみ')
+            send(b'yg')
+            wait_for('left · Running', 'right · Running')
+            send(b'p')
+            wait_for('一時停止 · p 再開')
+            (root / 'release').touch()
+            wait_for('left · Review', 'right · Review', absent='報告案あり')
+            send(b'p')
+            wait_for('報告案あり', 'left · Done', 'right · Done')
+            assert len((root / 'prompts.jsonl').read_text().splitlines()) == 3
+            quit_app()
+
+
+def test_auto_run(executable):
+    for scenario in ('ok', 'fail', 'stale', 'cancel'):
+        fail = scenario == 'fail'
+        with tempfile.TemporaryDirectory(prefix='agent-desk-auto-run-') as directory:
+            root = Path(directory).resolve()
+            log = root / 'prompts.jsonl'
+            with plan_tui(executable, root, MOCK_FAIL_AUDIT=str(int(fail)), MOCK_AUTO_CANCEL='1' if scenario == 'cancel' else '') as panel:
+                send, wait_for, quit_app, _, request = panel
+                request(b'AutoRunFixture')
+                [parent] = log.read_text().splitlines()
+                send(b'y')
+                wait_for('提案作成済み')
+                send(b'o')
+                wait_for('coder (fx · Idle)', 'tester (fx · Idle)')
+                for key, stage in [(b'a', '一括提案確認'), (b'y', '自律実行確認 · y 全件承認のみ'), (b'y', '自律実行を承認済み')]:
+                    send(key)
+                    wait_for(stage)
+                    assert log.read_text().splitlines() == [parent], stage
+                if scenario == 'stale':
+                    [proposal] = (root / 'prop-review-tmp').glob('review.*/proposal.txt')
+                    proposal.write_text('changed')
+                    send(b'g')
+                    wait_for('自律実行停止')
+                    assert log.read_text().splitlines() == [parent]
+                    quit_app()
+                    continue
+                send(b'g')
+                if scenario == 'cancel':
+                    wait_for('build · Running')
+                    deadline = time.monotonic() + 5
+                    while not (root / 'changed.rs').exists():
+                        assert time.monotonic() < deadline
+                        time.sleep(0.02)
+                    send(b'x')
+                    wait_for('build · Cancelled')
+                    assert len(log.read_text().splitlines()) == 2
+                    quit_app()
+                    continue
+                if fail:
+                    wait_for('自律実行停止', absent='build · Done')
+                else:
+                    wait_for('報告案あり', 'Done')
+                    send(b'b')
+                    wait_for('BuildResult', 'AuditResult', cursor=True, absent='AGENTS')
+                quit_app()
+
+            [first, build, audit] = log.read_text().splitlines()
+            assert first == parent
+            for line, scope in [(build, 'ImplementScope'), (audit, 'AuditChild')]:
+                _, cwd, prompt = json.loads(line)
+                assert cwd == str(root) and 'AUTO_RESULT' in prompt and scope in prompt, prompt
+            [saved] = (root / 'state').rglob('agents.json')
+            states = {row['task']['id']: row['status'] for row in json.loads(saved.read_text())['tasks']}
+            if fail:
+                assert states['build'] != 'Done', states
+            else:
+                assert states == {'build': 'Done', 'audit': 'Done'}, states
 
 
 def test_quick_tasks(executable):
@@ -971,6 +1088,9 @@ if __name__ == '__main__':
     print('mock fx AGENTS panel: OK')
     test_quick_plan(executable)
     print('mock quick plan: OK')
+    test_auto_parallel(executable)
+    test_auto_run(executable)
+    print('mock fx autonomous execution: OK')
     test_quick_tasks(executable)
     print('mock fx quick tasks: OK')
     test_recruit(executable)
