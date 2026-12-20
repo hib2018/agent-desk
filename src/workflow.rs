@@ -104,9 +104,7 @@ impl Handoff {
         }
         let instruction = match self.stage {
             Stage::Research => "調査: 変更せず、調査結果を報告してください。",
-            Stage::Plan => {
-                "計画: 実装せず、承認事項を維持し、却下を除き、指摘を反映した新しい未承認の提案を作成してください。既存の提案や判定は上書きせず、prop-review-tmp/review.<一意な番号>/proposal.txt に各項目を1行、次行に Approval/Comment: を空欄で記し、項目間は空行にしてください。title.txt には3〜5語の題名を書いてください。ファイルを書けない場合は提案を本文に示してください。"
-            }
+            Stage::Plan => PLAN,
             Stage::Implement => {
                 if !review.approved() || !self.include[1] {
                     return Err(io::Error::other(
@@ -145,3 +143,5 @@ impl Handoff {
         Ok(text)
     }
 }
+
+pub const PLAN: &str = "計画: 実装せず、承認事項を維持し、却下を除き、指摘を反映した新しい未承認の提案を作成してください。既存の提案や判定は上書きせず、prop-review-tmp/review.<一意な番号>/proposal.txt に各項目を1行、次行に Approval/Comment: を空欄で記し、項目間は空行にしてください。title.txt には3〜5語の題名を書いてください。ファイルを書けない場合は提案を本文に示してください。";
