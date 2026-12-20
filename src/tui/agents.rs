@@ -528,6 +528,7 @@ impl Pane {
                 if self.edit != Some('p') {
                     rows.extend(panel_lines(&header, w));
                 }
+                let room = space.saturating_sub(rows.len());
                 let mut body = vec![];
                 if self.edit == Some('p') {
                     if let Some(p) = &a.pending {
@@ -543,12 +544,8 @@ impl Pane {
                     }
                 } else {
                     a.unread = false;
-                    for m in &a.chat.messages {
-                        let who = if m.role == Role::User { "❯" } else { "▋" };
-                        body.extend(panel_lines(&format!("{who} {}", m.text), w));
-                    }
+                    body = history_rows(&a.chat.messages, w, room.saturating_add(self.scroll));
                 }
-                let room = space.saturating_sub(rows.len());
                 let max = body.len().saturating_sub(room);
                 self.scroll = self.scroll.min(max);
                 let start = if self.edit == Some('p') {
@@ -566,4 +563,40 @@ impl Pane {
         }
         frame.render_widget(Paragraph::new(rows).block(block), rect);
     }
+}
+
+// 末尾基準のスクロールなので、表示範囲より古い発言は折り返さない。
+fn history_rows(messages: &[crate::Message], width: usize, needed: usize) -> Vec<Line<'static>> {
+    let mut rows = Vec::new();
+    for m in messages.iter().rev() {
+        if rows.len() >= needed {
+            break;
+        }
+        let who = if m.role == Role::User { "❯" } else { "▋" };
+        rows.extend(panel_lines(&format!("{who} {}", m.text), width).rev());
+    }
+    rows.reverse();
+    rows
+}
+
+#[test]
+fn history_keeps_wrapped_tail_in_order() {
+    let messages = (0..10000)
+        .map(|id| crate::Message {
+            id,
+            role: Role::User,
+            text: format!("{id}\nend\n"),
+            attachments: vec![],
+        })
+        .collect::<Vec<_>>();
+    let rows = history_rows(&messages, 20, 3);
+    assert_eq!(
+        rows,
+        vec![
+            Line::raw("❯ 9998"),
+            Line::raw("end"),
+            Line::raw("❯ 9999"),
+            Line::raw("end")
+        ]
+    );
 }
