@@ -3,7 +3,7 @@
     "invariant.agent_isolation": {
       "verifier_files": {
         "tests/agents_pty.py": {
-          "content_hash": "373cfc9d8add872238b16c32e0dc60827adfc02608d523c59226d432ff9606d0"
+          "content_hash": "4dc65f3dea92010f2e5d5d664c8fa99c40db1ef9aec92dbd27f5d6d32cd9ebca"
         }
       }
     },
@@ -24,7 +24,7 @@
     "invariant.task_execution_gate": {
       "verifier_files": {
         "tests/agents_pty.py": {
-          "content_hash": "373cfc9d8add872238b16c32e0dc60827adfc02608d523c59226d432ff9606d0"
+          "content_hash": "4dc65f3dea92010f2e5d5d664c8fa99c40db1ef9aec92dbd27f5d6d32cd9ebca"
         }
       }
     },

@@ -93,6 +93,14 @@ for line in sys.stdin:
                 proposal['tasks'] = [dict(id='scan', title='Check', agent='alpha', text='ScanChild', stage='調査'),
                                      dict(id='audit', title='Audit', agent='beta', text='AuditChild', stage='検証')]
             update(json.dumps(proposal, ensure_ascii=False))
+        elif 'SoloChoice' in text and 'agent-desk-team' in text:
+            update('{"solo":true}')
+        elif 'QuickPlan' in text and 'agent-desk-team' in text:
+            update(json.dumps(dict(agents=[dict(id='coder', provider='fx', role='Dev'),
+                                           dict(id='tester', provider='fx', role='QA')], tasks=[
+                dict(id='build', title='Build', agent='coder', text='ImplementScope', stage='実装'),
+                dict(id='audit', title='Check', agent='tester', text='AuditChild', stage='検証', depends=['build'])
+            ]), ensure_ascii=False))
         elif 'TeamFixture' in text and 'agent-desk-team' in text:
             update(json.dumps({'tasks': [
                 dict(id='scan', title='Check', agent='left', text='ScanChild', stage='調査'),
@@ -105,6 +113,8 @@ for line in sys.stdin:
             ]}, ensure_ascii=False))
         elif 'AutoFixture' in text:
             update('AutoNaturalReply')
+        elif 'ImplementScope' in text:
+            update('BuildResult')
         elif 'ScanChild' in text:
             update('ScanResult')
         elif 'AuditChild' in text:
@@ -653,6 +663,161 @@ print(json.dumps({'type':'turn.completed'}))
         assert_reaped()
 
 
+def test_quick_plan(executable):
+    with tempfile.TemporaryDirectory(prefix='agent-desk-quick-plan-') as directory:
+        root = Path(directory).resolve()
+        env = dict(fixture(root), MOCK_PANEL='1')
+        (root / 'git').symlink_to('/usr/bin/git')
+        subprocess.run(['git', 'init', '-q'], cwd=root, env=env, check=True)
+        (root / '.git/info/exclude').write_text('/prop-review-tmp/\n')
+        log = root / 'prompts.jsonl'
+        with tui(executable, root, env) as (send, wait_for, quit_app):
+            def agents():
+                send(b'\x1b')
+                wait_for(cursor=False)
+                send(b'A')
+                wait_for('AGENTS')
+
+            def request(text):
+                send(b'\x1b')
+                wait_for(absent='AGENTS')
+                send(b'i' + text + b'\r')
+                wait_for('計画あり')
+                send(b'\x1b')
+                wait_for(cursor=False)
+                send(b'P')
+                wait_for('チーム計画')
+
+            wait_for('Ready', cursor=True)
+            agents()
+            send(b'mm')
+            wait_for('AGENTS · Auto')
+            request(b'SoloChoice')
+            wait_for('単独対応の提案')
+            send(b'y')
+            wait_for('❯ SoloChoice', cursor=True, absent='AGENTS')
+            assert len(log.read_text().splitlines()) == 1
+            send(b'\x7f' * len('SoloChoice'))
+            wait_for('メッセージを入力')
+            agents()
+            wait_for('AGENTS · Solo')
+            send(b'm')
+            wait_for('AGENTS · Team')
+            request(b'QuickPlan')
+            wait_for('未承認の提案')
+            assert not (root / 'prop-review-tmp').exists()
+            send(b'e')
+            wait_for('❯ QuickPlan', cursor=True, absent='AGENTS')
+            send(b'\r')
+            wait_for('計画あり')
+            agents()
+            send(b'P')
+            wait_for('未承認の提案')
+            send(b'y')
+            wait_for('提案作成済み', 'review.task-')
+            [proposal] = (root / 'prop-review-tmp').glob('review.*/proposal.txt')
+            result = proposal.with_name('proposal.review.txt')
+            assert not result.exists() and len(log.read_text().splitlines()) == 3
+            send(b'o')
+            wait_for('coder (fx · Idle)', 'tester (fx · Idle)')
+            send(b'T\r')
+            wait_for('build · Ready', 'ImplementScope')
+            send(b'g')
+            wait_for('a で提案と実装内容')
+            send(b'a')
+            wait_for('提案確認 · y')
+            send(b'\x1b')
+            wait_for('build · Ready', absent='提案確認 · y')
+            assert not result.exists()
+            send(b'a')
+            wait_for('提案確認 · y')
+            send(b'y')
+            wait_for('実装確認 · y 承認のみ')
+            send(b'y')
+            wait_for('承認済み・未送信')
+            assert len(log.read_text().splitlines()) == 3
+            send(b'g')
+            wait_for('build · Review', '差分')
+            assert (root / 'changed.rs').read_text() == 'OnlyInBuildWorkspace\n'
+            send(b'd')
+            wait_for('build · Done')
+            send(b'\x1b')
+            wait_for('TASKS','audit · Ready')
+            send(b'k\r')
+            wait_for('audit · Ready','AuditChild')
+            send(b'g')
+            wait_for('audit · Review','AuditResult')
+            send(b'd')
+            wait_for('報告案あり', 'audit · Done')
+            send(b'\x1b')
+            wait_for('TASKS')
+            send(b'\x1b')
+            wait_for('o 起動',absent='TASKS')
+            send(b'b')
+            wait_for('❯ 親 audit への報告。', 'BuildResult', 'AuditResult', cursor=True, absent='AGENTS')
+            assert len(log.read_text().splitlines()) == 5
+            quit_app()
+
+
+def test_quick_tasks(executable):
+    with tempfile.TemporaryDirectory(prefix='agent-desk-quick-tasks-') as directory:
+        root = Path(directory).resolve()
+        env = dict(fixture(root), MOCK_PANEL='1')
+        (root / 'git').symlink_to('/usr/bin/git')
+        workspace = root / 'workspace'
+        workspace.mkdir()
+        subprocess.run(['git', 'init', '-q'], cwd=workspace, env=env, check=True)
+        (workspace / '.git/info/exclude').write_text('/prop-review-tmp/\n')
+        log = root / 'prompts.jsonl'
+        config = dict(id='owner', provider='fx', cwd=str(workspace))
+        task = dict(id='build', title='QuickBuild', text='QuickTaskScope', agent='owner',
+                    stage='実装', cwd=str(workspace))
+
+        with tui(executable, root, env) as (send, wait_for, quit_app):
+            wait_for('Ready', cursor=True)
+            send(b'\x1b')
+            wait_for(cursor=False)
+            send(b'A')
+            wait_for('AGENTS', 'o 起動')
+            send(b'+\x1b[200~' + json.dumps(config).encode() + b'\x1b[201~\r')
+            wait_for('owner · Offline')
+            send(b't\x1b[200~' + json.dumps(task).encode() + b'\x1b[201~\r')
+            wait_for('タスク保存')
+            send(b'T')
+            wait_for('TASKS', 'build · Ready')
+            send(b'o')
+            wait_for('Idle')
+            send(b'\r')
+            wait_for('build · Ready', 'QuickTaskScope')
+            assert not log.exists()
+
+            send(b'a')
+            wait_for('提案確認')
+            [proposal] = (workspace / 'prop-review-tmp').glob('review.*/proposal.txt')
+            source = proposal.read_text()
+            assert 'QuickTaskScope' in source and source.splitlines().count('Approval/Comment:') == 1, source
+            result = proposal.with_name('proposal.review.txt')
+            assert not result.exists() and not log.exists()
+            send(b'y')
+            wait_for('実装確認 · y 承認のみ', 'QuickTaskScope')
+            assert result.read_text().strip() == source.replace('Approval/Comment:', 'Approval/Comment:Approved').strip()
+            assert not log.exists()
+            send(b'y')
+            wait_for('承認済み・未送信')
+            assert not log.exists()
+
+            send(b'g')
+            wait_for('build · Review')
+            [(_, cwd, prompt)] = [json.loads(line) for line in log.read_text().splitlines()]
+            assert cwd == str(workspace) and 'Task build · QuickBuild' in prompt and 'QuickTaskScope' in prompt, prompt
+            assert (workspace / 'changed.rs').read_text() == 'OnlyInBuildWorkspace\n'
+            quit_app()
+
+        [saved] = (root / 'state').rglob('agents.json')
+        [row] = json.loads(saved.read_text())['tasks']
+        assert row['task']['id'] == 'build' and row['task']['review'] == proposal.parent.name, row
+
+
 def test_recruit(executable):
     for only in (False, True):
         with tempfile.TemporaryDirectory(prefix='agent-desk-recruit-') as directory:
@@ -804,6 +969,10 @@ if __name__ == '__main__':
     print('mock fx agent workers: OK')
     test_panel(executable)
     print('mock fx AGENTS panel: OK')
+    test_quick_plan(executable)
+    print('mock quick plan: OK')
+    test_quick_tasks(executable)
+    print('mock fx quick tasks: OK')
     test_recruit(executable)
     print('mock agent registration: OK')
     test_team(executable)
