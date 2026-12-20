@@ -41,9 +41,9 @@ ael.Component("fx_connection") {
 
 ael.Component("desktop_ui") {
     title = "GPUI プレビュー"
-    statement = "macOS の明示的な GUI 起動時のみサンプルを描画する。接続や管理状態の読み書きは行わない。"
+    statement = "macOS の明示的な GUI 起動で IME 入力とセッション別の仮想履歴を提供する。共通の Conversation にローカルの Markdown 表示を逐次反映し、中止後の断片を無視する。外部送信・履歴の永続化・管理状態の読み書きは行わない。"
 }
-impl.Bind(ref.component("desktop_ui")) { owns = [impl.glob("src/gui.rs")] }
+impl.Bind(ref.component("desktop_ui")) { owns = [impl.glob("src/gui.rs"), impl.glob("src/gui/*.rs")] }
 
 ael.Component("cli") {
     title = "CLI 起動と共通データ"
