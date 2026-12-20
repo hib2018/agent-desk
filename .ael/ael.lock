@@ -18,7 +18,7 @@
       "signatures": {
         "crate::tui::screen_loop": {
           "file": "src/tui.rs",
-          "signature_hash": "ac74039054e57668538636ed2fdc53509f75e81a81f67ae56d945526b21ec378"
+          "signature_hash": "b297629b6be1ead52e5e46b84d7e62bb93fd6fa21af0a3b4874cf9bac396093a"
         }
       }
     }

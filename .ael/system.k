@@ -28,7 +28,7 @@ impl.Bind(ref.invariant("handoff_requires_confirmation")) {
 }
 
 impl.Bind(ref.component("agent_backend")) {
-    owns = [impl.glob("src/backend.rs"), impl.glob("src/pi.rs"), impl.glob("src/sakana.rs"), impl.glob("src/codex.rs"), impl.glob("src/workflow.rs")]
+    owns = [impl.glob("src/backend.rs"), impl.glob("src/chat.rs"), impl.glob("src/session.rs"), impl.glob("src/pi.rs"), impl.glob("src/sakana.rs"), impl.glob("src/codex.rs"), impl.glob("src/workflow.rs")]
 }
 
 ael.Component("fx_connection") {
