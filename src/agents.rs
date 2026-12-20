@@ -784,16 +784,19 @@ impl Drop for Lease {
     }
 }
 
+pub(crate) fn lease_root(dir: &std::path::Path) -> &std::path::Path {
+    dir.ancestors()
+        .find(|p| p.join(".git").exists())
+        .unwrap_or(dir)
+}
+
 // Codex は承認後に権限が広がり得るため、読み取り専用として共有しない。
 pub fn lease(cwd: &std::path::Path, provider: Provider) -> std::io::Result<Option<Lease>> {
     if matches!(provider, Provider::Pi | Provider::Sakana) {
         return Ok(None);
     }
     let dir = cwd.canonicalize()?;
-    let root = dir
-        .ancestors()
-        .find(|p| p.join(".git").exists())
-        .unwrap_or(&dir);
+    let root = lease_root(&dir);
     let file = std::fs::File::open(root)?;
     file.try_lock().map_err(|e| {
         std::io::Error::other(format!("同一作業場所で実行中、またはロック不可: {e}"))

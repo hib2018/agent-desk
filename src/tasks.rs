@@ -563,6 +563,10 @@ impl Tasks {
         if t.stage != Stage::Implement || t.status != Status::Ready {
             return Err("Ready の実装タスクを指定してください".into());
         }
+        Self::implementation(t, m, "")
+    }
+    fn implementation(t: &Task, m: &Manager, prefix: &str) -> Result<Approval, String> {
+        let id = &t.id;
         Self::check_owner(t, &t.agent, m)?;
         let a = &m.agents[&t.agent];
         if a.state != State::Idle || a.config.provider != Provider::Fx {
@@ -579,7 +583,10 @@ impl Tasks {
         let (request, source) = review
             .approved_implementation(&t.cwd)
             .map_err(|e| e.to_string())?;
-        let text = format!("Task {} · {}\n{}\n\n{}", t.id, t.title, t.text, request);
+        let text = format!(
+            "{prefix}Task {} · {}\n{}\n\n{}",
+            t.id, t.title, t.text, request
+        );
         let scope = json!({"task":t.value(),"config":a.config.value(),"session":a.session,"turn":a.turn+1,"generation":a.generation,"prompt":a.config.prompt(&text),"source":source});
         Ok(Approval {
             id: id.into(),
@@ -608,16 +615,27 @@ impl Tasks {
             }
             (proof.text, proof.scope)
         } else {
-            let rule = match t.stage {
-                Stage::Plan => crate::workflow::PLAN,
-                Stage::Verify => "検証: 変更せず方法・結果・未確認事項を報告してください。",
-                _ => "調査: コード変更は禁止です。",
-            };
-            (
-                format!("{rule} {} (Task {})\n{}", t.title, t.id, t.text),
-                Value::Null,
-            )
+            (Self::read_request(t), Value::Null)
         };
+        self.dispatch(id, m, text, proof)
+    }
+    fn read_request(t: &Task) -> String {
+        let id = &t.id;
+        let rule = match t.stage {
+            Stage::Plan => crate::workflow::PLAN,
+            Stage::Verify => "検証: 変更せず方法・結果・未確認事項を報告してください。",
+            _ => "調査: コード変更は禁止です。",
+        };
+        format!("{rule} {} (Task {})\n{}", t.title, id, t.text)
+    }
+    fn dispatch(
+        &mut self,
+        id: &str,
+        m: &mut Manager,
+        text: String,
+        proof: Value,
+    ) -> Result<(), String> {
+        let t = &self.rows[id];
         m.dispatch(&t.agent, &text, proof.clone())?;
         let a = &m.agents[&t.agent];
         let run = json!({"approval":proof,"task":t.value(),"session":a.session,"turn":a.turn,"start":a.chat.messages.len(),"result":"実行中"});
