@@ -5,6 +5,23 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub struct SendCheck {
+    root: PathBuf,
+    session: String,
+    proposal: String,
+    digest: String,
+}
+
+impl SendCheck {
+    pub fn validate(&self, session: &str, text: &str) -> io::Result<()> {
+        let review = Review::reopen(&self.root, &self.proposal)?;
+        if self.session != session || review.fingerprint(&self.root, text)? != self.digest {
+            return Err(io::Error::other("送信先または承認範囲が変わりました"));
+        }
+        Ok(())
+    }
+}
+
 const LIMIT: u64 = 1024 * 1024;
 const BASE: &str = "prop-review-tmp";
 const PROPOSAL: &str = "proposal.txt";
@@ -210,6 +227,15 @@ impl Review {
         }
         review.saved = true;
         Ok(review)
+    }
+
+    pub fn send_check(&self, root: &Path, session: &str, text: &str) -> io::Result<SendCheck> {
+        Ok(SendCheck {
+            root: root.to_owned(),
+            proposal: self.name.clone(),
+            session: session.to_owned(),
+            digest: self.fingerprint(root, text)?,
+        })
     }
 
     pub fn fingerprint(&self, root: &Path, prompt: &str) -> io::Result<String> {

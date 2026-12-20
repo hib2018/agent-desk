@@ -1,8 +1,9 @@
 use super::{
     Color, Composer, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Line, Modifier, Paragraph,
-    Rect, Span, Style, panel_lines, state_dir, terminal_text, workspace_panel, write_private_state,
+    Rect, Span, Style, panel_lines, terminal_text, workspace_panel,
 };
-use crate::prop_review::{self, Answer, Review};
+use crate::prop_review::{self, Answer, Review, SendCheck};
+use crate::session::{comment_path, saved_path, state_dir, write_private_state};
 use crate::{
     Message, Role,
     backend::Provider,
@@ -30,22 +31,6 @@ impl RequestDraft {
         } else {
             format!("{}\n\n追記: {}", self.prompt, self.note.text.trim())
         }
-    }
-}
-
-pub(super) struct SendCheck {
-    root: PathBuf,
-    session: String,
-    proposal: String,
-    digest: String,
-}
-impl SendCheck {
-    pub(super) fn validate(&self, session: &str, text: &str) -> io::Result<()> {
-        let review = Review::reopen(&self.root, &self.proposal)?;
-        if self.session != session || review.fingerprint(&self.root, text)? != self.digest {
-            return Err(io::Error::other("送信先または承認範囲が変わりました"));
-        }
-        Ok(())
     }
 }
 
@@ -92,7 +77,7 @@ fn turn<'a>(
         .next_back()
         .ok_or_else(|| io::Error::other("依頼がありません"))?;
     let number = users.count() + 1;
-    let path = super::comment_path(session)?.with_extension(format!("turn-{number}.json"));
+    let path = comment_path(session)?.with_extension(format!("turn-{number}.json"));
     Ok((path, number, &prompt.text))
 }
 
@@ -137,12 +122,7 @@ impl ReviewPane {
             .request
             .as_ref()
             .ok_or_else(|| io::Error::other("依頼がありません"))?;
-        Ok(SendCheck {
-            root: self.root.clone(),
-            proposal: review.name.clone(),
-            session: draft.session.clone(),
-            digest: review.fingerprint(&self.root, text)?,
-        })
+        review.send_check(&self.root, &draft.session, text)
     }
 
     pub(super) fn link_turn(
@@ -206,7 +186,7 @@ impl ReviewPane {
 
     pub(super) fn from_turn(session: &str, messages: &[Message], index: usize) -> io::Result<Self> {
         let (_, number, prompt) = turn(session, messages, index)?;
-        let path = super::saved_path(session, &format!("turn-{number}.json"))?;
+        let path = saved_path(session, &format!("turn-{number}.json"))?;
         let mut bytes = Vec::new();
         std::fs::File::open(&path)?
             .take(RECORD_LIMIT as u64 + 1)

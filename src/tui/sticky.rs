@@ -1,4 +1,5 @@
-use super::{Comment, Quote, comment_path, restore_comments, save_comments};
+use super::{Comment, Quote, restore_comments, save_comments};
+use crate::session::{comment_path, saved_path};
 use crate::Message;
 use crate::rex_edit::{Job, Scratch};
 use std::fs::File;
@@ -19,7 +20,7 @@ pub(super) struct Book {
 
 impl Book {
     pub fn load(session: &str, messages: &[Message]) -> Self {
-        match super::saved_path(session,"sticky.json")
+        match saved_path(session, "sticky.json")
             .and_then(|path| restore_comments(&path, messages))
         {
             Ok((entries, omitted)) => Self {

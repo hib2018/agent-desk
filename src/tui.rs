@@ -2,9 +2,11 @@ mod review;
 mod sticky;
 
 use crate::attachment::{Attachment, MAX_ATTACHMENTS, MAX_IMAGE_BYTES};
+use crate::chat::{ChatConnection, ChatEvent, ChatRequest, Conversation, ForkOpener};
+use crate::session::{Branch, COMMENT_LIMIT, SessionFilter, SessionRow, SessionSwitch, comment_path, read_branch, saved_path, write_private_state};
 use crate::workspace::{self, NOTE_PATH, skill_name_char};
 use crate::{Message, Role};
-use crate::backend::{self, ModelOptions, PermissionRequest, PromptCancel, PromptEvent, PromptRejected, Provider, SessionHistory, SessionInfo, ToolUpdate, terminal_text};
+use crate::backend::{ModelOptions, PermissionRequest, Provider, ToolUpdate, terminal_text};
 use crate::rex_edit::{ProgramStatus, State as RexState};
 use crossterm::{cursor::SetCursorStyle, execute};
 use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
@@ -13,8 +15,8 @@ use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
 use ratatui::text::{Line, Span, Text};
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{self, Read};
 use std::ops::{ControlFlow, Range};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -24,463 +26,8 @@ pub fn run_demo() -> io::Result<()> {
     run_screen(demo_messages(), None).map(|_| ())
 }
 
-enum ChatEvent {
-    Started(PromptCancel),
-    Text(String),
-    Image(serde_json::Value),
-    Notice(String),
-    Tool(ToolUpdate),
-    Permission(PermissionRequest, mpsc::Sender<Option<usize>>),
-    Done(Result<bool, String>, Option<String>),
-    Sessions(Result<(Vec<SessionRow>, usize), String>),
-    ForkTab(Result<(), String>),
-    ModelChanged(Result<ModelOptions, String>),
-    Switched(
-        Result<(String, SessionHistory, backend::Capabilities), String>,
-        SessionSwitch,
-    ),
-}
-
-const SKILL_WARNING: &str = "skill discovery warning: candidate ";
-const CONTEXT_NOTICE: &str = "[context] skill descriptions shortened: ";
-
-#[derive(Default)]
-struct ReplyFilter {
-    pending: String,
-    passthrough: bool,
-}
-
-impl ReplyFilter {
-    fn push(&mut self, text: &str, mut emit: impl FnMut(ChatEvent) -> io::Result<()>) -> io::Result<()> {
-        for piece in text.split_inclusive('\n') {
-            let ends_line = piece.ends_with('\n');
-            if self.passthrough {
-                emit(ChatEvent::Text(piece.to_owned()))?;
-            } else {
-                self.pending.push_str(piece);
-                let start = self.pending.trim_start_matches([' ', '\t']);
-                // 本文は診断の接頭辞と一致する可能性がなくなった時点で描画へ渡す。
-                let possible = [SKILL_WARNING, CONTEXT_NOTICE]
-                    .iter()
-                    .any(|prefix| prefix.starts_with(start) || start.starts_with(prefix));
-                if !possible || self.pending.len() > 64 * 1024 {
-                    emit(ChatEvent::Text(std::mem::take(&mut self.pending)))?;
-                    self.passthrough = true;
-                } else if ends_line {
-                    if let Some(event) = self.finish() {
-                        emit(event)?;
-                    }
-                }
-            }
-            if ends_line {
-                self.passthrough = false;
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Option<ChatEvent> {
-        let line = std::mem::take(&mut self.pending);
-        if line.is_empty() {
-            return None;
-        }
-        let trimmed = line.trim_matches([' ', '\t', '\r', '\n']);
-        let skill_warning = trimmed.starts_with(SKILL_WARNING)
-            && trimmed.contains("was skipped because its linked skill directory could not be resolved to an authorized readable directory");
-        let context_notice = trimmed.strip_prefix(CONTEXT_NOTICE)
-            .and_then(|detail| detail.split_once("; source="))
-            .is_some_and(|(count, source)| count.parse::<usize>().is_ok() && !source.is_empty());
-        Some(if skill_warning || context_notice {
-            ChatEvent::Notice(terminal_text(trimmed))
-        } else {
-            ChatEvent::Text(line)
-        })
-    }
-}
-
-#[test]
-fn reply_filter_routes_only_known_diagnostics_across_chunks() {
-    let mut filter = ReplyFilter::default();
-    let mut reply = String::new();
-    let mut notices = Vec::new();
-    let mut collect = |event| {
-        match event {
-            ChatEvent::Text(text) => reply.push_str(&text),
-            ChatEvent::Notice(text) => notices.push(text),
-            _ => panic!("予期しないイベント"),
-        }
-        Ok(())
-    };
-    for part in [
-        " skill disco",
-        r#"very warning: candidate "terminal-browser" was skipped because its linked skill directory could not be resolved to an authorized readable directory"#,
-        "\n[context] ordinary reply\n本文",
-        "です。\n[context] skill descriptions shor",
-        "tened: 2; source=compiled default",
-    ] {
-        filter.push(part, &mut collect).unwrap();
-    }
-    collect(filter.finish().unwrap()).unwrap();
-    assert_eq!(reply, "[context] ordinary reply\n本文です。\n");
-    assert_eq!(notices.len(), 2);
-    assert!(notices[0].starts_with(SKILL_WARNING));
-    assert_eq!(notices[1], "[context] skill descriptions shortened: 2; source=compiled default");
-}
-
-enum ChatRequest {
-    Prompt(String, Vec<serde_json::Value>, Option<review::SendCheck>),
-    ListSessions,
-    SwitchSession(Provider, Option<String>, SessionSwitch),
-    Fork(Branch),
-    SetModel(String),
-}
-
-struct ChatConnection {
-    requests: mpsc::Sender<ChatRequest>,
-    initial_session: String,
-    capabilities: backend::Capabilities,
-    events: mpsc::Receiver<ChatEvent>,
-    diagnostics: Diagnostics,
-}
-
-impl ChatConnection {
-    fn send(
-        &self,
-        history: &mut Vec<Message>,
-        text: String,
-        attachments: &mut Vec<Attachment>,
-        record: Option<review::SendCheck>,
-    ) -> io::Result<usize> {
-        if !attachments.is_empty() {
-            if !self.capabilities.images {
-                return Err(io::Error::other("画像添付に対応していません"));
-            }
-            let encoded: usize = attachments.iter().map(|file| file.size.div_ceil(3) * 4).sum();
-            if serde_json::to_vec(&text)?.len() + encoded > 7 * 1024 * 1024 {
-                return Err(io::Error::other("本文と添付が送信サイズの上限を超えています"));
-            }
-        }
-        let blocks = attachments
-            .iter()
-            .map(Attachment::block)
-            .collect::<io::Result<Vec<_>>>()?;
-        self.requests
-            .send(ChatRequest::Prompt(text.clone(), blocks, record))
-            .map_err(io::Error::other)?;
-        let id = history.len();
-        history.push(Message { id, role: Role::User, text, attachments: std::mem::take(attachments) });
-        Ok(id)
-    }
-}
-
-struct Diagnostics {
-    path: PathBuf,
-    reader: File,
-    start: u64,
-}
-
-impl Diagnostics {
-    fn open() -> io::Result<(Self, File)> {
-        let configured = std::env::var_os("AGENT_DESK_FX_LOG");
-        let path = configured.as_ref().map_or_else(
-            || {
-                let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-                std::env::temp_dir().join(format!("agent-desk-fx-{}-{stamp}.log", std::process::id()))
-            },
-            PathBuf::from,
-        );
-        let mut options = OpenOptions::new();
-        options.append(true).create(true).create_new(configured.is_none());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let writer = options.open(&path)?;
-        let start = writer.metadata()?.len();
-        let reader = File::open(&path)?;
-        Ok((Self { path, reader, start }, writer))
-    }
-
-    fn recent(&mut self) -> io::Result<String> {
-        const LIMIT: u64 = 16 * 1024;
-        let end = self.reader.metadata()?.len();
-        let start = end.saturating_sub(LIMIT).max(self.start.min(end));
-        self.reader.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        self.reader.by_ref().take(end - start).read_to_end(&mut bytes)?;
-        Ok(String::from_utf8_lossy(&bytes).lines().map(terminal_text).collect::<Vec<_>>().join("\n"))
-    }
-}
-
-fn record_tool(tools: &mut Vec<ToolUpdate>, update: ToolUpdate) {
-    if let Some(tool) = tools.iter_mut().find(|tool| tool.id == update.id) {
-        if update.title.is_some() {
-            tool.title = update.title;
-        }
-        if update.target.is_some() {
-            tool.target = update.target;
-        }
-        if update.kind.is_some() {
-            tool.kind = update.kind;
-        }
-        if update.status.is_some() {
-            tool.status = update.status;
-        }
-    } else {
-        if tools.len() == 100 {
-            tools.remove(0);
-        }
-        tools.push(update);
-    }
-}
-
-#[test]
-fn tool_status_updates_one_row_without_erasing_title() {
-    let mut tools = Vec::new();
-    record_tool(&mut tools, ToolUpdate {
-        id: "one".into(), starts_call: true, title: Some("ファイルを読む".into()),
-        kind: Some("read".into()), target: Some("src/tui.rs".into()), status: Some("in_progress".into()),
-    });
-    record_tool(&mut tools, ToolUpdate {
-        id: "one".into(), starts_call: false, title: None, target: None, kind: None, status: Some("completed".into()),
-    });
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].title.as_deref(), Some("ファイルを読む"));
-    assert_eq!(tools[0].status.as_deref(), Some("completed"));
-    assert_eq!(tools[0].target.as_deref(), Some("src/tui.rs"));
-}
-
 pub fn run_chat(target: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let (diagnostics, log) = Diagnostics::open()?;
-    let (mut session, history) = backend::connect(Some(log), Some(workspace::note_instructions()), target)
-        .map_err(|err| io::Error::other(format!("{err}（fx の診断ログ: {:?}）", diagnostics.path)))?;
-    let abort = session.abort_handle();
-    let external_abort = std::sync::Arc::new(std::sync::Mutex::new(None::<backend::Abort>));
-    let active_abort = external_abort.clone();
-    let capabilities = session.capabilities();
-    let initial_session = session.id().to_owned();
-    let (requests, incoming) = mpsc::channel();
-    let (outgoing, events) = mpsc::channel();
-    outgoing
-        .send(ChatEvent::Switched(
-            Ok((initial_session.clone(), history, capabilities)),
-            SessionSwitch::Ordinary,
-        ))
-        .map_err(io::Error::other)?;
-
-    // バックエンドの応答待ちで画面操作を止めないよう、通信は別スレッドに任せる。
-    let worker = std::thread::spawn(move || {
-        let mut external: Option<Box<dyn backend::AgentBackend>> = None;
-        let mut active_provider = Provider::Fx;
-        let mut disconnected = false;
-        for request in incoming {
-            let (message, attachments, record) = match request {
-                ChatRequest::Prompt(message, attachments, record) => (message, attachments, record),
-                ChatRequest::ListSessions => {
-                    let result = session
-                        .list_sessions()
-                        .and_then(|mut entries| {
-                            entries.retain(|row| matches!(Provider::split(&row.id), Ok((Provider::Fx, _))));
-                            entries.extend(known_sessions()?);
-                            let branches = entries
-                                .iter()
-                                .filter_map(|entry| {
-                                    read_branch(&entry.id)
-                                        .ok()
-                                        .flatten()
-                                        .map(|branch| (entry.id.clone(), branch))
-                                })
-                                .collect();
-                            let (mut rows, grouped) = session_rows(entries, &branches);
-                            for row in &mut rows {
-                                row.alias = row.read_alias().ok();
-                            }
-                            Ok((rows, grouped))
-                        })
-                        .map_err(|err| err.to_string());
-                    if outgoing.send(ChatEvent::Sessions(result)).is_err() {
-                        break;
-                    }
-                    continue;
-                }
-                ChatRequest::SetModel(id) => {
-                    let result = external
-                        .as_mut()
-                        .unwrap_or(&mut session)
-                        .set_model(&id)
-                        .map_err(|err| err.to_string());
-                    if outgoing.send(ChatEvent::ModelChanged(result)).is_err() {
-                        break;
-                    }
-                    continue;
-                }
-                ChatRequest::Fork(branch) => {
-                    let created = (|| -> Result<_, Box<dyn std::error::Error>> {
-                        let data = branch.encode()?;
-                        let id = session.fork(&branch.parent)?;
-                        branch_path(&id).and_then(|path| write_private_state(&path, &data))
-                            .map_err(|err| format!("分岐 {id} の情報を保存できません: {err}"))?;
-                        Ok(id)
-                    })().map_err(|err| err.to_string());
-                    let event = if let Some(anchor) = crate::rex_edit::anchor() {
-                        ChatEvent::ForkTab(created.and_then(|id| {
-                            crate::rex_edit::open_chat_tab(&anchor, &id)
-                                .map_err(|err| format!("分岐 {id} のタブを開けません。s から開き直せます: {err}"))
-                        }))
-                    } else {
-                        ChatEvent::Switched(
-                            created.and_then(|id| {
-                                session
-                                    .switch_session(Some(id.clone()))
-                                    .map(|history| (id.clone(), history, session.capabilities()))
-                                    .map_err(|err| format!("分岐 {id} を開けません: {err}"))
-                            }),
-                            SessionSwitch::Ordinary,
-                        )
-                    };
-                    if outgoing.send(event).is_err() { break; }
-                    continue;
-                }
-                ChatRequest::SwitchSession(provider, target, intent) => {
-                    let result = (|| -> backend::BackendResult<_> {
-                        let (id, history, caps, replacement) = if provider == Provider::Fx {
-                            let history = session.switch_session(target)?;
-                            (session.id().to_owned(), history, session.capabilities(), None)
-                        } else {
-                            let (next, history) = provider.connect_external(target)?;
-                            let id = provider.key(next.id());
-                            let caps = next.capabilities();
-                            let saved = comment_path(&id).and_then(|path| {
-                                if caps.resume {
-                                    write_private_state(
-                                        &path.with_extension("session"),
-                                        std::env::current_dir()?.as_os_str().as_encoded_bytes(),
-                                    )
-                                } else {
-                                    Ok(())
-                                }
-                            });
-                            if let Err(err) = saved {
-                                let _ = next.close();
-                                return Err(err.into());
-                            }
-                            (id, history, caps, Some(next))
-                        };
-                        active_provider = provider;
-                        disconnected = false;
-                        *active_abort.lock().unwrap() = replacement.as_ref().map(|s| s.abort_handle());
-                        if let Some(old) = std::mem::replace(&mut external, replacement) {
-                            let _ = old.close();
-                        }
-                        Ok((id, history, caps))
-                    })()
-                    .map_err(|err| format!("{}: {err}", provider.label()));
-                    if outgoing.send(ChatEvent::Switched(result, intent)).is_err() {
-                        break;
-                    }
-                    continue;
-                }
-            };
-            if disconnected {
-                let error = "接続が切れました。会話を再開するか、別の宛先を選んでください";
-                if outgoing.send(ChatEvent::Done(Err(error.into()), None)).is_err() {
-                    break;
-                }
-                continue;
-            }
-            let mut filter = ReplyFilter::default();
-            let emit = |event| outgoing.send(event).map_err(io::Error::other);
-            let before = record.as_ref().map(|_| crate::agent_diff::Snapshot::capture());
-            // 作業ツリー取得中にも提案や判定が書き換わるため、通信の直前に再照合する。
-            if let Some(check) = record {
-                let id = active_provider.key(external.as_ref().unwrap_or(&session).id());
-                if let Err(err) = check.validate(&id, &message) {
-                    if outgoing.send(ChatEvent::Done(Err(err.to_string()), None)).is_err() {
-                        break;
-                    }
-                    continue;
-                }
-            }
-            let is_fx = external.is_none();
-            let result = external.as_mut().unwrap_or(&mut session).prompt(
-                &message,
-                attachments,
-                &mut |event| match event {
-                    PromptEvent::Started(cancel) => emit(ChatEvent::Started(cancel)),
-                    PromptEvent::Text(text) if is_fx => filter.push(text, emit),
-                    PromptEvent::Text(text) => emit(ChatEvent::Text(text.to_owned())),
-                    PromptEvent::Image(image) => {
-                        if let Some(event) = std::mem::take(&mut filter).finish() { emit(event)?; }
-                        emit(ChatEvent::Image(image.clone()))
-                    }
-                    PromptEvent::Tool(tool) => {
-                        if tool.starts_call && let Some(event) = std::mem::take(&mut filter).finish() {
-                            emit(event)?;
-                        }
-                        emit(ChatEvent::Tool(tool))
-                    }
-                },
-                &mut |request| {
-                    let (answer, response) = mpsc::channel();
-                    if outgoing.send(ChatEvent::Permission(request.clone(), answer)).is_err() {
-                        return Ok(None);
-                    }
-                    Ok(response.recv().unwrap_or(None))
-                },
-            );
-            if let Some(event) = filter.finish() {
-                if emit(event).is_err() {
-                    break;
-                }
-            }
-            disconnected = result.as_ref().is_err_and(|err| !err.is::<PromptRejected>());
-            let refused = matches!(
-                result.as_ref().err().and_then(|err| err.downcast_ref::<PromptRejected>()),
-                Some(PromptRejected::BeforeTurn(_))
-            );
-            let diff = before.filter(|_| !refused).map(|snapshot| {
-                snapshot
-                    .and_then(crate::agent_diff::Snapshot::finish)
-                    .unwrap_or_else(|err| format!("比較不能: {err}"))
-            });
-            if outgoing
-                .send(ChatEvent::Done(result.map_err(|e| e.to_string()), diff))
-                .is_err()
-            {
-                break;
-            }
-        }
-        if let Some(other) = external {
-            let _ = other.close();
-        }
-        session
-    });
-
-    let result = run_screen(
-        Vec::new(),
-        Some(ChatConnection {
-            requests,
-            initial_session,
-            events,
-            diagnostics,
-            capabilities,
-        }),
-    );
-    // 応答待ちで終了するときは、通信スレッドを待つ前に子プロセスを止める。
-    let interrupted = !matches!(result, Ok(false));
-    if interrupted {
-        if let Some(stop) = external_abort.lock().unwrap().take() {
-            let _ = stop();
-        }
-        abort()?;
-    }
-    let closed = worker.join().map_err(|_| "fx 通信スレッドが異常終了しました")?.close();
-    result?;
-    if !interrupted {
-        closed?;
-    }
-    Ok(())
+    crate::chat::run(target, |chat| run_screen(Vec::new(), Some(chat)))
 }
 
 fn run_screen(messages: Vec<Message>, chat: Option<ChatConnection>) -> io::Result<bool> {
@@ -674,83 +221,6 @@ struct Comment {
     text: String,
 }
 
-const COMMENT_LIMIT: u64 = 1024 * 1024;
-
-fn workspace_state() -> io::Result<PathBuf> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hash = DefaultHasher::new();
-    std::env::current_dir()?.hash(&mut hash);
-    Ok(state_dir()?.join(format!("workspace-{:016x}", hash.finish())))
-}
-
-fn comment_path(session: &str) -> io::Result<PathBuf> {
-    let (provider, id) = Provider::split(session)?;
-    Ok(workspace_state()?.join(provider.label()).join(format!("{id}.json")))
-}
-
-fn saved_path(session: &str, extension: &str) -> io::Result<PathBuf> {
-    let path = comment_path(session)?.with_extension(extension);
-    // 旧形式には接続先がないため、fx の読み込みにだけ使う。
-    if Provider::split(session)?.0 == Provider::Fx && !path.try_exists()? {
-        let legacy = state_dir()?.join(format!("{session}.{extension}"));
-        if legacy.try_exists()? {
-            return Ok(legacy);
-        }
-    }
-    Ok(path)
-}
-
-fn known_sessions() -> io::Result<Vec<SessionInfo>> {
-    let mut rows = Vec::new();
-    for &provider in Provider::ALL.iter().filter(|p| **p != Provider::Fx) {
-        let folder = workspace_state()?.join(provider.label());
-        let entries = match std::fs::read_dir(folder) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if !entry.file_type()?.is_file() || path.extension().is_none_or(|ext| ext != "session") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let key = provider.key(id);
-            if Provider::split(&key).is_err() {
-                continue;
-            }
-            let mut cwd = String::new();
-            File::open(&path)?.take(8192).read_to_string(&mut cwd)?;
-            if std::path::Path::new(&cwd) != std::env::current_dir()? {
-                continue;
-            }
-            let updated_at = entry
-                .metadata()?
-                .modified()?
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .map(|s| s.as_secs() as i64);
-            rows.push(SessionInfo {
-                id: key,
-                title: format!("{} · {id}", provider.label()),
-                updated_at,
-            });
-        }
-    }
-    rows.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
-    Ok(rows)
-}
-
-fn state_dir() -> io::Result<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .ok_or_else(|| io::Error::other("状態ディレクトリを決定できません"))?;
-    Ok(state.join("agent-desk"))
-}
-
 fn save_comments(path: &std::path::Path, comments: &[Comment], messages: &[Message]) -> io::Result<()> {
     let entries: Vec<_> = comments.iter().filter_map(|comment| {
         quote_text(messages, &comment.quote).map(|quote| (comment.quote.message_id,
@@ -761,252 +231,9 @@ fn save_comments(path: &std::path::Path, comments: &[Comment], messages: &[Messa
     write_private_state(path, &data)
 }
 
-fn write_private_state(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    let mut file = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        builder.mode(0o700);
-        file.mode(0o600);
-    }
-    builder.recursive(true).create(path.parent().unwrap())?;
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let temp = path.with_extension(format!("{}-{stamp}.tmp", std::process::id()));
-    let mut file = file.write(true).create_new(true).open(&temp)?;
-    let result = io::Write::write_all(&mut file, data).and_then(|()| std::fs::rename(&temp, path));
-    if result.is_err() { let _ = std::fs::remove_file(&temp); }
-    result
-}
-
-struct Branch {
-    parent: String,
-    user: bool,
-    text: String,
-    range: Range<usize>,
-}
-
-impl Branch {
-    fn quote(&self) -> &str { &self.text[self.range.clone()] }
-
-    fn encode(&self) -> io::Result<Vec<u8>> {
-        let data = serde_json::to_vec(&(&self.parent, self.user, &self.text, self.range.start, self.range.end))?;
-        if data.len() as u64 > COMMENT_LIMIT { return Err(io::Error::other("分岐元の発言が保存上限を超えています")); }
-        Ok(data)
-    }
-
-    fn locate(&self, messages: &[Message]) -> Option<(usize, Range<usize>)> {
-        let same_role = || messages.iter().enumerate().filter(|(_, entry)| (entry.role == Role::User) == self.user);
-        let mut exact = same_role().filter(|(_, entry)| entry.text == self.text);
-        if let Some((index, _)) = exact.next() {
-            return exact.next().is_none().then(|| (index, self.range.clone()));
-        }
-        if self.range.is_empty() { return None; }
-        // 再生時に発言の境界が変わっても、引用が一意なら復元できる。
-        let mut matches = same_role().flat_map(|(index, entry)| {
-            entry.text.match_indices(self.quote()).map(move |(at, text)| (index, at..at + text.len()))
-        });
-        let found = matches.next()?;
-        matches.next().is_none().then_some(found)
-    }
-}
-
-fn branch_path(session: &str) -> io::Result<PathBuf> {
-    Ok(comment_path(session)?.with_extension("branch.json"))
-}
-
-fn read_branch(session: &str) -> io::Result<Option<Branch>> {
-    let file = match File::open(saved_path(session, "branch.json")?) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let mut bytes = Vec::new();
-    file.take(COMMENT_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > COMMENT_LIMIT { return Err(io::Error::other("分岐情報が大きすぎます")); }
-    let (parent, user, text, start, end): (String, bool, String, usize, usize) = serde_json::from_slice(&bytes)?;
-    branch_path(&parent)?;
-    // 空範囲は発言だけを指し、旧形式の引用付き分岐も読み込む。
-    if parent == session || ((start, end) != (0, 0) && !text.get(start..end).is_some_and(|quote| !quote.trim().is_empty())) {
-        return Err(io::Error::other("分岐元の情報が不正です"));
-    }
-    Ok(Some(Branch { parent, user, text, range: start..end }))
-}
-
-enum SessionSwitch {
-    Ordinary,
-    Origin(Branch),
-    Handoff,
-    Peer(usize),
-}
-
-struct SessionRow {
-    entry: SessionInfo,
-    tree: Option<String>,
-    alias: Option<String>,
-    parent: Option<usize>,
-    folded: bool,
-    legacy_quote: Option<String>,
-}
-
-impl SessionRow {
-    fn title(&self) -> &str {
-        self.alias.as_deref().unwrap_or(&self.entry.title)
-    }
-
-    fn read_alias(&self) -> io::Result<String> {
-        let mut title = String::new();
-        File::open(saved_path(&self.entry.id, "title")?)?
-            .take(241).read_to_string(&mut title)?;
-        if title.len() > 240 || title.trim().is_empty() || title.chars().any(char::is_control) {
-            return Err(io::Error::other("表示名が不正です"));
-        }
-        Ok(title)
-    }
-
-    fn rename(&mut self, title: &str) -> io::Result<()> {
-        let path = comment_path(&self.entry.id)?.with_extension("title");
-        let title = title.trim();
-        if title.is_empty() {
-            write_private_state(&path, b"")?;
-            self.alias = None;
-        } else {
-            write_private_state(&path, title.as_bytes())?;
-            self.alias = Some(title.to_owned());
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct SessionFilter {
-    query: String,
-    searching: bool,
-    rename: Option<String>,
-}
-
-impl SessionFilter {
-    fn visible(&self, rows: &[SessionRow]) -> Vec<usize> {
-        let query = self.query.to_lowercase();
-        if !query.is_empty() {
-            return rows.iter().enumerate().filter_map(|(i, row)| {
-                row.title().to_lowercase().contains(&query).then_some(i)
-            }).collect();
-        }
-        let mut hidden = vec![false; rows.len()];
-        let mut visible = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            if row.parent.is_some_and(|p| hidden[p] || rows[p].folded) {
-                hidden[i] = true;
-            } else {
-                visible.push(i);
-            }
-        }
-        visible
-    }
-
-    fn editing(&self) -> bool { self.searching || self.rename.is_some() }
-
-    fn edit(&mut self, text: Option<&str>, index: &mut usize) -> Result<(), String> {
-        let value = if let Some(title) = &mut self.rename {
-            title
-        } else {
-            *index = 1;
-            &mut self.query
-        };
-        if let Some(text) = text {
-            if value.len() + text.len() > 240 || text.chars().any(char::is_control) {
-                return Err("1行・240バイト以内で入力してください".into());
-            }
-            value.push_str(text);
-        } else {
-            value.pop();
-        }
-        Ok(())
-    }
-}
-
-fn session_rows(entries: Vec<SessionInfo>, branches: &BTreeMap<String, Branch>) -> (Vec<SessionRow>, usize) {
-    let mut remaining: BTreeMap<_, _> = entries.into_iter().enumerate().map(|(i, entry)| (entry.id.clone(), (i, entry))).collect();
-    let mut children = BTreeMap::<&str, Vec<&str>>::new();
-    for (id, branch) in branches {
-        if remaining.contains_key(id) && remaining.contains_key(&branch.parent) {
-            children.entry(&branch.parent).or_default().push(id);
-        }
-    }
-    for siblings in children.values_mut() { siblings.sort_by_key(|id| remaining[*id].0); }
-    let mut roots: Vec<_> = children.keys().copied().filter(|id| {
-        !branches.get(*id).is_some_and(|branch| remaining.contains_key(&branch.parent))
-    }).collect();
-    roots.sort_by_key(|id| remaining[*id].0);
-    let mut rows = Vec::new();
-    for root in roots {
-        let mut stack = vec![(root, String::new(), true, None)];
-        while let Some((id, indent, last, parent)) = stack.pop() {
-            let Some((_, entry)) = remaining.remove(id) else { continue; };
-            let tree = if id == root {
-                "main  ".to_owned()
-            } else {
-                format!("{indent}{}", if last { "└─ " } else { "├─ " })
-            };
-            let legacy_quote = branches.get(id).filter(|b| !b.range.is_empty()).map(|b| {
-                terminal_text(&b.quote().split_whitespace().collect::<Vec<_>>().join(" ")).chars().take(48).collect()
-            });
-            let index = rows.len();
-            rows.push(SessionRow { entry, tree: Some(tree), alias: None, parent, folded: false, legacy_quote });
-            if let Some(siblings) = children.get(id) {
-                let mut next = indent;
-                if id != root && next.chars().count() < 18 { next.push_str(if last { "   " } else { "│  " }); }
-                stack.extend(siblings.iter().enumerate().rev().map(|(i, child)| (*child, next.clone(), i + 1 == siblings.len(), Some(index))));
-            }
-        }
-    }
-    let grouped = rows.len();
-    let mut others: Vec<_> = remaining.into_values().collect();
-    others.sort_by_key(|(i, _)| *i);
-    rows.extend(others.into_iter().map(|(_, entry)| SessionRow { entry, tree: None, alias: None, parent: None, folded: false, legacy_quote: None }));
-    (rows, grouped)
-}
-
 #[test]
-fn branch_tree_groups_nested_sessions_without_hiding_unrelated_sessions() {
-    let branch = |parent: &str, text: &str| Branch { parent: parent.into(), user: false, text: text.into(), range: 0..text.len() };
-    let entries = ["nested", "other", "latest", "first", "root"].into_iter().map(|id| SessionInfo {
-        id: id.into(), title: id.into(), updated_at: None,
-    }).collect();
-    let branches = BTreeMap::from([
-        ("first".into(), branch("root", "First")),
-        ("latest".into(), branch("root", "Latest")),
-        ("nested".into(), branch("latest", "Nested")),
-    ]);
-    let (mut rows, grouped) = session_rows(entries, &branches);
-    assert_eq!(grouped, 4);
-    let mut filter = SessionFilter::default();
-    rows[1].folded = true;
-    assert_eq!(filter.visible(&rows), [0, 1, 3, 4]);
-    rows[0].folded = true;
-    assert_eq!(filter.visible(&rows), [0, 4]);
-    rows[2].alias = Some("別案 API".into());
-    filter.query = "案 api".into();
-    assert_eq!(filter.visible(&rows), [2]);
-    assert_eq!(rows[2].legacy_quote.as_deref(), Some("Nested"));
-    assert_eq!(rows.iter().map(|row| (row.entry.id.as_str(), row.tree.as_deref())).collect::<Vec<_>>(), [
-        ("root", Some("main  ")), ("latest", Some("├─ ")), ("nested", Some("│  └─ ")),
-        ("first", Some("└─ ")), ("other", None),
-    ]);
-}
-
-#[test]
-fn branch_origin_restores_wrapped_quote_without_guessing_between_matches() {
-    let branch = Branch { parent: "root".into(), user: false, text: "a引用z".into(), range: 1..7 };
-    let entry = |id, text: &str| Message { id, role: Role::Agent, text: text.into(), attachments: Vec::new() };
-    let mut messages = vec![entry(0, "別の引用"), entry(1, "a引用z")];
-    assert_eq!(branch.locate(&messages), Some((1, 1..7)));
-    assert_eq!(quote_positions(&messages[1].text, 3, 1..7), Some(((0, 1), (1, 0))));
-    messages[1].text = "引用".into();
-    assert!(branch.locate(&messages).is_none());
-    messages.remove(0);
-    assert_eq!(branch.locate(&messages), Some((0, 0..6)));
+fn branch_quote_wraps_across_rows() {
+    assert_eq!(quote_positions("a引用z", 3, 1..7), Some(((0, 1), (1, 0))));
 }
 
 fn restore_comments(path: &std::path::Path, messages: &[Message]) -> io::Result<(Vec<Comment>, usize)> {
@@ -2783,7 +2010,7 @@ impl SpecView {
 
 fn screen_loop(
     terminal: &mut ratatui::DefaultTerminal,
-    mut message: Vec<Message>,
+    messages: Vec<Message>,
     mut chat: Option<ChatConnection>,
 ) -> io::Result<bool> {
     let focus_style = terminal_focus_style();
@@ -2819,7 +2046,7 @@ fn screen_loop(
     let mut session_error = None;
     let mut confirm_switch = false;
     let mut activity_top: usize = 0;
-    let mut tools = Vec::new();
+    let mut conversation = Conversation::new(messages);
     let mut notices = VecDeque::new();
     let mut quit_keys = QuitKeys::default();
     let mut input = Composer::default();
@@ -2834,16 +2061,8 @@ fn screen_loop(
     let mut composer_width = 0;
     let mut composing = chat.is_some();
     let mut busy = chat.is_some();
-    let mut reply_index = None;
-    let mut after_tool = false;
-    let mut tool_markers = BTreeMap::<usize, Vec<usize>>::new();
-    let mut turn_active = false;
-    let mut prompt_cancel = None::<PromptCancel>;
-    let mut cancelling = false;
     let mut cancelled = false;
-    let mut writing = false;
     let mut separator_clock = Instant::now();
-    let mut turn_tools = BTreeSet::new();
     let mut turn_message = 0;
     let mut follow_tail = true;
     let mut selected = 0;
@@ -2895,7 +2114,7 @@ fn screen_loop(
             if let Some(result) = result {
                 view.job = None;
                 view.error = match result {
-                    Ok(answer) => stickies.save(&current_session, &message, view.quote.clone(), &view.question, &answer)
+                    Ok(answer) => stickies.save(&current_session, &conversation.messages, view.quote.clone(), &view.question, &answer)
                         .err().map(|err| format!("回答を保存できません: {err}")),
                     Err(err) => Some(format!("回答を取得できません: {err}")),
                 };
@@ -2913,42 +2132,17 @@ fn screen_loop(
             while busy {
                 match chat.events.try_recv() {
                     Ok(ChatEvent::Text(text)) if !text.is_empty() => {
-                        writing = true;
-                        let index = *reply_index.get_or_insert_with(|| {
-                            let id = message.len();
-                            message.push(Message { attachments: Vec::new(), id, role: Role::Agent, text: String::new() });
-                            if follow_tail {
-                                selected = id;
-                            }
-                            id
-                        });
-                        if let Some(at) = crate::fx::append_reply(&mut message[index].text, &text, &mut after_tool) {
-                            tool_markers.entry(message[index].id).or_default().push(at);
-                        }
+                        let index = conversation.text(&text);
+                        if follow_tail { selected = index; }
                         history_layout.invalidate_from(index);
                     }
                     Ok(ChatEvent::Text(_)) => {}
                     Ok(ChatEvent::Image(image)) => {
-                        writing = true;
-                        let index = *reply_index.get_or_insert_with(|| {
-                            let id = message.len();
-                            message.push(Message { attachments: Vec::new(), id, role: Role::Agent, text: String::new() });
-                            if follow_tail { selected = id; }
-                            id
-                        });
-                        if let Err(err) = crate::fx::append_image(&mut message[index].attachments, &image) {
-                            message[index].text.push_str(&format!("\n[画像を表示できません: {err}]"));
-                        }
+                        let index = conversation.image(&image);
+                        if follow_tail { selected = index; }
                         history_layout.invalidate_from(index);
                     }
-                    Ok(ChatEvent::Tool(tool)) => {
-                        after_tool |= tool.starts_call;
-                        if tool.starts_call {
-                            writing = false;
-                        }
-                        turn_tools.insert(tool.id.clone());
-                        record_tool(&mut tools, tool);
-                    }
+                    Ok(ChatEvent::Tool(tool)) => conversation.tool(tool),
                     Ok(ChatEvent::Notice(notice)) => {
                         if notices.len() == 20 {
                             notices.pop_front();
@@ -2957,14 +2151,10 @@ fn screen_loop(
                     }
                     Ok(ChatEvent::Started(cancel)) => {
                         if let Some(status) = &mut rex_status { status.set(RexState::Working); }
-                        if cancelling {
-                            cancel.send()?;
-                        } else {
-                            prompt_cancel = Some(cancel);
-                        }
+                        conversation.started(cancel)?;
                     }
                     Ok(ChatEvent::Permission(request, answer)) => {
-                        let choice = if cancelling {
+                        let choice = if conversation.cancelling {
                             None
                         } else {
                             if let Some(status) = &mut rex_status { status.set(RexState::Permission); }
@@ -2974,8 +2164,7 @@ fn screen_loop(
                             if choice.is_some() && let Some(status) = &mut rex_status { status.set(RexState::Working); }
                             choice
                         };
-                        cancelling |= choice.is_none();
-                        answer.send(choice).map_err(io::Error::other)?;
+                        conversation.answer(answer, choice)?;
                     }
                     Ok(ChatEvent::Sessions(result)) => {
                         busy = false;
@@ -3017,14 +2206,9 @@ fn screen_loop(
                                 if !matches!(intent, SessionSwitch::Handoff) {
                                     proposal_review = review::ReviewPane::default();
                                 }
-                                models = history.model;
+                                models = conversation.restore(history);
                                 model_error = None;
-                                tool_markers.clear();
-                                message = history.messages.into_iter().enumerate().map(|(id, item)| {
-                                    if !item.markers.is_empty() { tool_markers.insert(id, item.markers); }
-                                    Message { attachments: item.attachments, id, role: item.role, text: item.text }
-                                }).collect();
-                                selected = message.len().saturating_sub(1);
+                                selected = conversation.messages.len().saturating_sub(1);
                                 top_row = 0;
                                 follow_tail = true;
                                 reveal_selection = false;
@@ -3032,11 +2216,11 @@ fn screen_loop(
                                 selection_anchor = None;
                                 quote_preview = None;
                                 comments.clear();
-                                stickies = sticky::Book::load(&current_session, &message);
+                                stickies = sticky::Book::load(&current_session, &conversation.messages);
                                 comments_unsaved = false;
                                 comments_write_blocked = false;
                                 match saved_path(&current_session, "json")
-                                    .and_then(|path| restore_comments(&path, &message))
+                                    .and_then(|path| restore_comments(&path, &conversation.messages))
                                 {
                                     Ok((saved, omitted)) => {
                                         comments = saved;
@@ -3054,8 +2238,6 @@ fn screen_loop(
                                 history_position = None;
                                 detail_top = None;
                                 comments_top = 0;
-                                tools.clear();
-                                for tool in history.tools { record_tool(&mut tools, tool); }
                                 draft = None;
                                 input = Composer::default();
                                 attachments.clear();
@@ -3067,7 +2249,7 @@ fn screen_loop(
                                 match intent {
                                     SessionSwitch::Origin(branch) => {
                                         composing = false;
-                                        if let Some((index, range)) = branch.locate(&message) {
+                                        if let Some((index, range)) = branch.locate(&conversation.messages) {
                                             selected = index;
                                             opened = Some(index);
                                             follow_tail = false;
@@ -3084,13 +2266,13 @@ fn screen_loop(
                                         continue;
                                     }
                                     SessionSwitch::Peer(turn) => {
-                                        if let Some((index, _)) = message
+                                        if let Some((index, _)) = conversation.messages
                                             .iter()
                                             .enumerate()
                                             .filter(|(_, m)| m.role == Role::User)
                                             .nth(turn.saturating_sub(1))
                                         {
-                                            match review::ReviewPane::from_turn(&current_session, &message, index) {
+                                            match review::ReviewPane::from_turn(&current_session, &conversation.messages, index) {
                                                 Ok(pane) => {
                                                     proposal_review = pane;
                                                     selected = index;
@@ -3133,18 +2315,12 @@ fn screen_loop(
                             });
                         }
                         busy = false;
-                        turn_active = false;
-                        prompt_cancel = None;
-                        cancelling = false;
-                        writing = false;
-                        let completed_tools = std::mem::take(&mut turn_tools);
-                        reply_index = None;
-                        after_tool = false;
+                        let completed_tools = conversation.finish();
                         if std::mem::take(&mut review_sending) {
                             match result {
                                 Ok(was_cancelled) => {
                                     cancelled = was_cancelled;
-                                    let log = tools
+                                    let log = conversation.tools
                                         .iter()
                                         .filter(|tool| completed_tools.contains(&tool.id))
                                         .map(|tool| {
@@ -3164,7 +2340,7 @@ fn screen_loop(
                                     editor_error = Some(
                                         match proposal_review.link_turn(
                                             &current_session,
-                                            &message,
+                                            &conversation.messages,
                                             turn_message,
                                             record,
                                         ) {
@@ -3176,9 +2352,9 @@ fn screen_loop(
                                     proposal_review = review::ReviewPane::default();
                                 }
                                 Err(err) => {
-                                    if diff.is_none() && message.len() == turn_message + 1 {
-                                        message.pop();
-                                        selected = message.len().saturating_sub(1);
+                                    if diff.is_none() && conversation.messages.len() == turn_message + 1 {
+                                        conversation.messages.pop();
+                                        selected = conversation.messages.len().saturating_sub(1);
                                         history_layout.invalidate_from(turn_message);
                                     }
                                     // 通常の入力欄に復元すると、版の再確認なしで再送できてしまう。
@@ -3193,7 +2369,7 @@ fn screen_loop(
                             Err(err) => {
                                 failed_draft = Some(turn_message);
                                 if !editing_composer(&input, &attachments, draft_editor.is_some() || rex_editor.is_some()) {
-                                    recover_draft(&mut message, &mut failed_draft, &mut input, &mut attachments);
+                                    recover_draft(&mut conversation.messages, &mut failed_draft, &mut input, &mut attachments);
                                     attachment_index = 0;
                                 }
                                 history_layout.invalidate_from(turn_message);
@@ -3354,10 +2530,10 @@ fn screen_loop(
             let [area, status_area] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
             let status: std::borrow::Cow<'_, str> = if let Some(err) = &editor_error {
                 terminal_text(err).into()
-            } else if cancelling {
+            } else if conversation.cancelling {
                 "cancelling".into()
-            } else if turn_active {
-                tool_status(&tools, &turn_tools, writing).unwrap_or_else(|| if writing { "writing".into() } else { "thinking".into() })
+            } else if conversation.active {
+                tool_status(&conversation.tools, &conversation.turn_tools, conversation.writing).unwrap_or_else(|| if conversation.writing { "writing".into() } else { "thinking".into() })
             } else if busy {
                 "sessions".into()
             } else if commit_job.is_some() {
@@ -3374,7 +2550,7 @@ fn screen_loop(
             } else {
                 "Ready".into()
             };
-            let animation = (turn_active && !cancelling && editor_error.is_none()).then(|| separator_clock.elapsed());
+            let animation = (conversation.active && !conversation.cancelling && editor_error.is_none()).then(|| separator_clock.elapsed());
             if !status_area.is_empty() {
                 frame.render_widget(chat_separator(&status, usize::from(status_area.width), animation), status_area);
             }
@@ -3637,8 +2813,8 @@ fn screen_loop(
                     let notices = notices.iter().rev().map(String::as_str).collect::<Vec<_>>().join("\n\n");
                     append_section(&mut lines, width, "fx の通知", &notices);
                 }
-                section_heading(&mut lines, width, Color::Magenta, &format!("ツール操作 · {} 件", tools.len()));
-                for tool in tools.iter().rev() {
+                section_heading(&mut lines, width, Color::Magenta, &format!("ツール操作 · {} 件", conversation.tools.len()));
+                for tool in conversation.tools.iter().rev() {
                     let kind = match tool.kind.as_deref() {
                         Some("execute") => "run",
                         Some(kind) => kind,
@@ -3665,7 +2841,7 @@ fn screen_loop(
                         lines.extend(panel_lines(&format!("{prefix}{title}"), width));
                     }
                 }
-                if tools.is_empty() {
+                if conversation.tools.is_empty() {
                     lines.push(Line::styled("ツール通知なし", Style::default().add_modifier(Modifier::DIM)));
                 }
                 if let Some((log, diagnostics)) = &diagnostics {
@@ -3714,9 +2890,9 @@ fn screen_loop(
                         append_section(&mut lines, width, "質問入力 · Enter: 付箋に質問 / Esc: 戻る", &format!("› {}▏", view.question));
                     }
                     if let Some(error) = &view.error { append_section(&mut lines, width, "付箋", &terminal_text(error)); }
-                    if let Some(quote) = quote_text(&message, &view.quote) { append_section(&mut lines, width, "引用", quote); }
+                    if let Some(quote) = quote_text(&conversation.messages, &view.quote) { append_section(&mut lines, width, "引用", quote); }
                 } else {
-                    if let Some(quote) = quote_preview.as_ref().and_then(|quote| quote_text(&message, quote)) {
+                    if let Some(quote) = quote_preview.as_ref().and_then(|quote| quote_text(&conversation.messages, quote)) {
                         if let Some(text) = &draft {
                             append_section(&mut lines, width, "コメント入力", &format!("› {text}▏\n\n{quote}"));
                         } else {
@@ -3724,11 +2900,11 @@ fn screen_loop(
                         }
                     }
                     for (index, comment) in comments.iter().enumerate().rev() {
-                        let quote = quote_text(&message, &comment.quote).unwrap_or("（引用を表示できません）");
+                        let quote = quote_text(&conversation.messages, &comment.quote).unwrap_or("（引用を表示できません）");
                         append_section(&mut lines, width, &format!("#{} コメント", index + 1), &format!("{}\n\n引用: {quote}", comment.text));
                     }
                     for (quote, (question, answer)) in stickies.answers().rev() {
-                        if let Some(text) = quote_text(&message, quote) {
+                        if let Some(text) = quote_text(&conversation.messages, quote) {
                             append_section(&mut lines, width, "付箋 · 回答済み", &format!("引用: {text}\n質問: {}\n\n{}", terminal_text(&question), safe_sticky_text(&answer)));
                         }
                     }
@@ -3747,7 +2923,7 @@ fn screen_loop(
             let previous_width = std::mem::replace(&mut viewport_width, area.width);
             
             if let Some(index) = opened {
-                let entry = &message[index];
+                let entry = &conversation.messages[index];
                 
                 let width = text_width(&entry.role, area.width);
                 if previous_width != 0 && previous_width != area.width {
@@ -3814,7 +2990,7 @@ fn screen_loop(
             let position = (!following).then(|| history_position.filter(|(row, _)| *row == top_row).map(|(_, position)| position)
                 .or_else(|| history_layout.position_at(top_row))).flatten();
             let reflow = history_layout.width != area.width;
-            history_layout.update(&message, area.width, &comments, &tool_markers);
+            history_layout.update(&conversation.messages, area.width, &comments, &conversation.tool_markers);
             if reflow && let Some(row) = position.and_then(|position| history_layout.row_at(position)) { top_row = row; }
             let anchored_row = top_row;
             let rows = history_layout.rows();
@@ -4042,10 +3218,7 @@ fn screen_loop(
             && key.kind == KeyEventKind::Press && input.text.trim() == "/cancel" && attachments.is_empty();
         if cancel_key(key) || cancel_command {
             if cancel_command { input = Composer::default(); }
-            if turn_active && !cancelling {
-                if let Some(cancel) = prompt_cancel.take() { cancel.send()?; }
-                cancelling = true;
-            }
+            conversation.cancel()?;
             continue;
         }
 
@@ -4072,7 +3245,7 @@ fn screen_loop(
                 KeyCode::PageDown => comments_top = comments_top.saturating_add(10),
                 KeyCode::Char('y') if key.modifiers.is_empty() && stickies.has(&view.quote) => {
                     if let Some((question, answer)) = stickies.answers().find_map(|(quote, pair)| (quote == &view.quote).then_some(pair))
-                        && let Some(quote) = quote_text(&message, &view.quote)
+                        && let Some(quote) = quote_text(&conversation.messages, &view.quote)
                     {
                         append_quote_draft(&mut input, &format!("{}\n質問: {question}\n\n回答:\n{}\n", sticky::quoted(quote), sticky::quoted(&answer)));
                         sticky_view = None;
@@ -4084,7 +3257,7 @@ fn screen_loop(
                 KeyCode::Enter if key.kind == KeyEventKind::Press && key.modifiers.is_empty() && !view.question.trim().is_empty() => {
                     if let Some(error) = &stickies.error {
                         view.error = Some(error.clone());
-                    } else if let Some(quote) = quote_text(&message, &view.quote) {
+                    } else if let Some(quote) = quote_text(&conversation.messages, &view.quote) {
                         view.error = None;
                         view.job = Some(sticky::ask(quote.to_owned(), view.question.trim().to_owned()));
                     }
@@ -4106,14 +3279,13 @@ fn screen_loop(
                 }
                 KeyCode::Enter if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
                     if let (Some(chat), Some(prompt)) = (&chat, send_preview.take()) {
-                        match chat.send(&mut message, prompt, &mut Vec::new(), None) {
+                        match chat.send(&mut conversation, prompt, &mut Vec::new(), None) {
                             Ok(index) => selected = index,
                             Err(err) => { editor_error = Some(format!("送信: {err}")); continue; }
                         }
                         opened = None;
                         selection_anchor = None;
                         follow_tail = true;
-                        turn_active = true;
                         separator_clock = Instant::now();
                         cancelled = false;
                         turn_message = selected;
@@ -4314,7 +3486,7 @@ fn screen_loop(
                         if target.is_some_and(|session| session.id == current_session) {
                             workspace_view = Workspace::Home;
                         } else if !confirm_switch
-                            && ((!chat.as_ref().is_some_and(|c| c.capabilities.resume) && !message.is_empty())
+                            && ((!chat.as_ref().is_some_and(|c| c.capabilities.resume) && !conversation.messages.is_empty())
                                 || failed_draft.is_some()
                                 || !input.text.is_empty()
                                 || !attachments.is_empty()
@@ -4485,7 +3657,7 @@ fn screen_loop(
                 {
                     match proposal_review
                         .send_check(&prompt)
-                        .and_then(|check| chat.send(&mut message, prompt, &mut Vec::new(), Some(check)))
+                        .and_then(|check| chat.send(&mut conversation, prompt, &mut Vec::new(), Some(check)))
                     {
                         Ok(index) => selected = index,
                         Err(err) => { proposal_review.failed(&err.to_string()); continue; }
@@ -4496,7 +3668,6 @@ fn screen_loop(
                     opened = None;
                     selection_anchor = None;
                     follow_tail = true;
-                    turn_active = true;
                     separator_clock = Instant::now();
                     cancelled = false;
                     turn_message = selected;
@@ -4519,7 +3690,7 @@ fn screen_loop(
                 if review_sending || proposal_review.has_request() {
                     editor_error = Some("レビュー依頼を送信中、または再確認待ちです".into());
                 } else {
-                    match review::ReviewPane::from_turn(&current_session, &message, opened.unwrap_or(selected)) {
+                    match review::ReviewPane::from_turn(&current_session, &conversation.messages, opened.unwrap_or(selected)) {
                         Ok(mut pane) => {
                             pane.restore_selection(&proposal_review);
                             proposal_review = pane;
@@ -4541,7 +3712,7 @@ fn screen_loop(
                 continue;
             }
             if key.code == KeyCode::Char('Y') && !history_area.is_empty() {
-                let text = message.get(opened.unwrap_or(selected)).and_then(|entry| {
+                let text = conversation.messages.get(opened.unwrap_or(selected)).and_then(|entry| {
                     if let (Some(_), Some(anchor)) = (opened, selection_anchor) {
                         let range = selected_range(&entry.text, text_width(&entry.role, viewport_width),
                             anchor, (cursor.row, cursor.col))?;
@@ -4562,7 +3733,7 @@ fn screen_loop(
             let document = match key.code {
                 KeyCode::Char('D') => Some(Ok(crate::leaf::Document::CodeDiff)),
                 KeyCode::Char('L') if !history_area.is_empty() => Some(crate::leaf::turn_text(
-                    &message, opened.unwrap_or(selected), turn_active.then_some(turn_message),
+                    &conversation.messages, opened.unwrap_or(selected), conversation.active.then_some(turn_message),
                 ).map(crate::leaf::Document::Turn)),
                 _ => None,
             };
@@ -4755,7 +3926,7 @@ fn screen_loop(
             }
             KeyCode::Char('b') if shortcut && chat.is_some() && !busy =>
             {
-                send_preview = comment_prompt(&message, &comments);
+                send_preview = comment_prompt(&conversation.messages, &comments);
                 if send_preview.is_some() {
                     workspace_view = Workspace::Comments;
                     comments_top = 0;
@@ -4806,7 +3977,7 @@ fn screen_loop(
                 
                 KeyCode::Enter if !text.trim().is_empty() => {
                     if let Some(quote) = quote_preview.take() {
-                        if let Some(index) = message.iter().position(|entry| entry.id == quote.message_id) {
+                        if let Some(index) = conversation.messages.iter().position(|entry| entry.id == quote.message_id) {
                             history_layout.invalidate_from(index);
                         }
                         comments.push(Comment {
@@ -4817,7 +3988,7 @@ fn screen_loop(
                             let result = if comments_write_blocked {
                                 Err(io::Error::other("元の保存ファイルを上書きできません"))
                             } else {
-                                comment_path(&current_session).and_then(|path| save_comments(&path, &comments, &message))
+                                comment_path(&current_session).and_then(|path| save_comments(&path, &comments, &conversation.messages))
                             };
                             comments_unsaved = result.is_err();
                             if let Err(err) = result { editor_error = Some(format!("コメントの保存: {err}")); }
@@ -4855,7 +4026,7 @@ fn screen_loop(
                     KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL && key.kind == KeyEventKind::Press => {
                         if input.text.is_empty() && attachments.is_empty() {
                             if let Some(index) = failed_draft {
-                                recover_draft(&mut message, &mut failed_draft, &mut input, &mut attachments);
+                                recover_draft(&mut conversation.messages, &mut failed_draft, &mut input, &mut attachments);
                                 attachment_index = 0;
                                 history_layout.invalidate_from(index);
                             }
@@ -4877,7 +4048,7 @@ fn screen_loop(
                     }
                     KeyCode::Enter if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
                         if !busy && (!input.text.trim().is_empty() || !attachments.is_empty()) {
-                            match chat.send(&mut message, input.text.clone(), &mut attachments, None) {
+                            match chat.send(&mut conversation, input.text.clone(), &mut attachments, None) {
                                 Ok(index) => selected = index,
                                 Err(err) => { editor_error = Some(format!("送信: {err}")); continue; }
                             }
@@ -4887,7 +4058,6 @@ fn screen_loop(
                             opened = None;
                             selection_anchor = None;
                             follow_tail = true;
-                            turn_active = true;
                             separator_clock = Instant::now();
                             cancelled = false;
                             turn_message = selected;
@@ -4905,7 +4075,7 @@ fn screen_loop(
             && let Some(quote) = &quote_preview
         {
             if key.code == KeyCode::Char('y') {
-                if let Some(text) = quote_text(&message, quote) {
+                if let Some(text) = quote_text(&conversation.messages, quote) {
                     append_quote_draft(&mut input, &format!("{}\n", sticky::quoted(text)));
                     workspace_only = false;
                     composing = true;
@@ -4936,13 +4106,13 @@ fn screen_loop(
                 composing = true;
             }
 
-            (None, KeyCode::Char('j')) if !message.is_empty() => {
+            (None, KeyCode::Char('j')) if !conversation.messages.is_empty() => {
                 follow_tail = false;
-                selected = (selected + 1).min(message.len() - 1);
+                selected = (selected + 1).min(conversation.messages.len() - 1);
                 reveal_selection = true;
             }
 
-            (None, KeyCode::Char('k')) if !message.is_empty() => {
+            (None, KeyCode::Char('k')) if !conversation.messages.is_empty() => {
                 follow_tail = false;
                 selected = selected.saturating_sub(1);
                 reveal_selection = true;
@@ -4957,7 +4127,7 @@ fn screen_loop(
                 top_row = top_row.saturating_sub(1);
             }
 
-            (None, KeyCode::Enter) if !message.is_empty() && reply_index != Some(selected) => {
+            (None, KeyCode::Enter) if !conversation.messages.is_empty() && conversation.reply_index != Some(selected) => {
                 opened = Some(selected);
                 cursor = BodyCursor::default();
                 detail_top = None;
@@ -4966,14 +4136,14 @@ fn screen_loop(
 
             (Some(index), KeyCode::Char(key @ ('h' | 'j' | 'k' | 'l'))) => {
                 history_attachment = None;
-                let entry = &message[index];
+                let entry = &conversation.messages[index];
                 let lines = wrap_lines(&entry.text, text_width(&entry.role, viewport_width));
                 cursor.move_by_key(&lines, key);
                 detail_top = None;
             }
 
             (index, KeyCode::Tab) if shortcut => {
-                if let Some(entry) = message.get(index.unwrap_or(selected)).filter(|entry| !entry.attachments.is_empty()) {
+                if let Some(entry) = conversation.messages.get(index.unwrap_or(selected)).filter(|entry| !entry.attachments.is_empty()) {
                     let at = history_attachment.filter(|(id, _)| *id == entry.id)
                         .map_or(0, |(_, at)| (at + 1) % entry.attachments.len());
                     history_attachment = Some((entry.id, at));
@@ -4982,7 +4152,7 @@ fn screen_loop(
             }
 
             (index, KeyCode::Char('o')) if shortcut => {
-                if let Some(entry) = message.get(index.unwrap_or(selected)) {
+                if let Some(entry) = conversation.messages.get(index.unwrap_or(selected)) {
                     let chosen = history_attachment.filter(|(id, _)| *id == entry.id).map(|(_, at)| at);
                     let markup = crate::markdown::markup(&entry.text);
                     if let Some(attachment) = chosen.and_then(|at| entry.attachments.get(at)).or_else(|| {
@@ -5035,13 +4205,19 @@ fn screen_loop(
                     editor_error = Some(format!("{} は分岐に対応していません", provider.label()));
                     continue;
                 }
-                if let (Some(chat), Some(entry)) = (&chat, message.get(index.unwrap_or(selected))) {
+                if let (Some(chat), Some(entry)) = (&chat, conversation.messages.get(index.unwrap_or(selected))) {
                     if !input.text.is_empty() || !attachments.is_empty() || comments_unsaved {
                         editor_error = Some("分岐する前に下書き・未保存のコメントを整理してください".into());
                         continue;
                     }
                     let branch = Branch { parent: current_session.clone(), user: entry.role == Role::User, text: entry.text.clone(), range: 0..0 };
-                    match chat.requests.send(ChatRequest::Fork(branch)) {
+                    let open = crate::rex_edit::anchor().map(|anchor| {
+                        Box::new(move |id: String| {
+                            crate::rex_edit::open_chat_tab(&anchor, &id)
+                                .map_err(|err| format!("分岐 {id} のタブを開けません。s から開き直せます: {err}"))
+                        }) as ForkOpener
+                    });
+                    match chat.requests.send(ChatRequest::Fork(branch, open)) {
                         Ok(()) => busy = true,
                         Err(_) => editor_error = Some("エージェントとの接続が切れています".into()),
                     }
@@ -5049,7 +4225,7 @@ fn screen_loop(
             }
 
             (Some(index), KeyCode::Char('g')) if !busy && key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
-                let entry = &message[index];
+                let entry = &conversation.messages[index];
                 let range = selection_anchor.and_then(|anchor| selected_range(
                     &entry.text, text_width(&entry.role, viewport_width), anchor, (cursor.row, cursor.col),
                 ));
@@ -5072,7 +4248,7 @@ fn screen_loop(
 
             (Some(index), KeyCode::Enter) => {
                 if let Some(anchor) = selection_anchor {
-                    let entry = &message[index];
+                    let entry = &conversation.messages[index];
                     quote_preview = selected_range(
                         &entry.text, 
                         text_width(&entry.role, viewport_width),
