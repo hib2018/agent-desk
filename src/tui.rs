@@ -2238,6 +2238,7 @@ fn screen_loop(
                                 if let Some(status) = &mut rex_status { status.set(RexState::Idle); }
                                 provider = Provider::split(&id)?.0;
                                 current_session = id;
+                                agents.switch_session(&current_session);
                                 if !matches!(intent, SessionSwitch::Handoff) {
                                     proposal_review = review::ReviewPane::default();
                                 }
@@ -2353,6 +2354,10 @@ fn screen_loop(
                         if let Err(err) = &result {
                             conversation.notice(format!("送信エラー: {err}"));
                         }
+                        let reply = conversation.reply_index.and_then(|i| conversation.messages.get(i))
+                            .filter(|_| matches!(result, Ok(false)) && !conversation.cancelling)
+                            .map(|m| m.text.as_str());
+                        if let Err(e) = agents.finish(reply) { editor_error = Some(e); }
                         let completed_tools = conversation.finish();
                         if std::mem::take(&mut review_sending) {
                             match result {
@@ -2590,6 +2595,8 @@ fn screen_loop(
             };
             let animation = (conversation.active && !conversation.cancelling && editor_error.is_none()).then(|| separator_clock.elapsed());
             if !status_area.is_empty() {
+                let mode = agents.status();
+                let status = if mode.is_empty() { status } else {format!("{mode} · {status}").into()};
                 let status = if agents.waiting() > 0 { format!("A 権限待ち {} · {status}", agents.waiting()).into() } else { status };
                 frame.render_widget(chat_separator(&status, usize::from(status_area.width), animation), status_area);
             }
@@ -3228,6 +3235,17 @@ fn screen_loop(
         editor_error = None;
         if workspace_view == Workspace::Agents {
             if agents.key(key) { workspace_view = Workspace::Home; workspace_only = false; }
+            if let Some(report) = agents.report.take() {
+                if busy || editing_composer(&input, &attachments, draft_editor.is_some() || rex_editor.is_some()) {
+                    editor_error = Some("親チャットの処理と下書きを確認してください".into());
+                } else {
+                    agents.report_sent_to_draft();
+                    input.paste(&report);
+                    composing = true;
+                    workspace_view = Workspace::Home;
+                    workspace_only = false;
+                }
+            }
             continue;
         }
 
@@ -4069,9 +4087,16 @@ fn screen_loop(
                     }
                     KeyCode::Enter if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
                         if !busy && (!input.text.trim().is_empty() || !attachments.is_empty()) {
-                            match chat.send(&mut conversation, input.text.clone(), &mut attachments, None) {
-                                Ok(index) => selected = index,
-                                Err(err) => { editor_error = Some(format!("送信: {err}")); continue; }
+                            let prompt = match agents.prepare(&input.text) {
+                                Ok(prompt) => prompt,
+                                Err(err) => { editor_error = Some(err); continue; }
+                            };
+                            match chat.send(&mut conversation, prompt, &mut attachments, None) {
+                                Ok(index) => {
+                                    selected = index;
+                                    conversation.messages[index].text = std::mem::take(&mut input.text);
+                                }
+                                Err(err) => { let _ = agents.finish(None); editor_error = Some(format!("送信: {err}")); continue; }
                             }
                             input = Composer::default();
                             attachment_index = 0;

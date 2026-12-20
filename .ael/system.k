@@ -111,7 +111,7 @@ ael.Invariant("agent_isolation") {
 ael.Invariant("task_execution_gate") {
     title = "割り当てと送信の分離"
     category = "safety"
-    statement = "割り当てや復元だけでは実行せず、実装タスクは担当・作業場所・セッションと全件承認済みの提案を送信前に再照合する。再接続時もレビュー待ちの担当に次の作業を送らない。"
+    statement = "割り当てや復元だけでは実行せず、実装タスクは担当・作業場所・セッションと全件承認済みの提案を送信前に再照合する。再接続時もレビュー待ちの担当に次の作業を送らない。親の構造化された計画は全件検証し、登録と実行を別々に確認する。Auto の予約は Pi・Sakana の非実装のみとし、集約結果は元の親への下書きに留める。"
     scope = [ref.component("agent_management"), ref.component("terminal_ui")]
 }
 impl.Bind(ref.invariant("agent_isolation")) { verified_by = [impl.file("tests/agents_pty.py")] }

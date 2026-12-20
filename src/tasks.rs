@@ -643,10 +643,13 @@ impl Tasks {
         }
         Ok(text)
     }
-    pub fn list(&self) -> String {
+    pub fn board(&self) -> Vec<&Task> {
         let mut queue = self.rows.values().collect::<Vec<_>>();
         queue.sort_by_key(|t| (t.status != Status::Ready, std::cmp::Reverse(t.priority)));
         queue
+    }
+    pub fn list(&self) -> String {
+        self.board()
             .iter()
             .map(|t| {
                 format!(
