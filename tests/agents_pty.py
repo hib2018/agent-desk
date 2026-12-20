@@ -93,6 +93,19 @@ for line in sys.stdin:
             assert cancel == {'jsonrpc': '2.0', 'method': '$/cancel_request',
                               'params': {'id': request_id}}, cancel
             stop = 'cancelled'
+        elif text == 'trace':
+            emit(method='session/update', params=dict(sessionId=session, update=dict(
+                sessionUpdate='tool_call', toolCallId='read1', kind='read', status='in_progress',
+                title='Read the complete workspace instructions', rawInput=dict(path='nested/note.md', token='NeverDisplay'))))
+            emit(method='session/update', params=dict(sessionId=session, update=dict(
+                sessionUpdate='tool_call_update', toolCallId='read1', status='completed')))
+            update('TraceReply')
+        elif text == 'limited':
+            emit(id=request_id, error=dict(code=-32000, message='HTTP 429 NeverDisplay'))
+            continue
+        elif text == 'truncated' or '(Task cutoff)' in text:
+            update('PartialText')
+            stop = 'max_tokens'
         elif text == 'fail':
             emit(id=request_id, error=dict(code=-32000, message='MockPromptRejected'))
             continue
@@ -367,6 +380,22 @@ def test_panel(executable):
             choose(b'kk', 'left')
             wait_for('left · Idle', 'GateReleased')
 
+            prompt('trace')
+            wait_for('TraceReply', 'left · Idle')
+            prompt('limited')
+            wait_for('レート制限', absent='NeverDisplay')
+            prompt('truncated')
+            wait_for('出力トークン上限', 'PartialText')
+            send(b'a')
+            wait_for('left · ログ', 'Read the complete workspace', 'nested/note.md', 'レート制限', '出力トークン上限', absent='NeverDisplay')
+            send(b'\x1b')
+            wait_for('o 起動')
+            choose(b'j', 'middle')
+            send(b'a')
+            wait_for('middle · ログ', 'ツール通知なし', absent='nested/note.md')
+            send(b'\x1b')
+            wait_for('o 起動')
+            choose(b'k', 'left')
             prompt('permission')
             wait_for('left · WaitingForPermission')
             choose(b'jj', 'right')
@@ -397,6 +426,23 @@ def test_panel(executable):
             assert len(prompts()) == count
             send(b'\x1b')
             wait_for('o 起動')
+            send(b':edit job\r')
+            wait_for('タスク JSON', 'TaskPrompt')
+            send(b'\x1b')
+            wait_for('o 起動', absent='タスク JSON')
+            assert len(prompts()) == count
+            cutoff = dict(task, id='cutoff')
+            send(b't\x1b[200~' + json.dumps(cutoff).encode() + b'\x1b[201~\r')
+            wait_for('タスク保存')
+            send(b':run cutoff\r')
+            wait_for('right · Idle', '出力トークン上限')
+            send(b':show cutoff\r')
+            wait_for('cutoff · Failed', 'PartialText', absent='o 起動')
+            send(b'\x1b')
+            wait_for('o 起動')
+            send(b':retry cutoff\r')
+            wait_for('cutoff Ready')
+            assert len(prompts()) == count + 1
             send(b':run job\r')
             wait_for('right · WaitingForReview')
             assert 'TaskPrompt' in prompts()[-1][-1]
@@ -477,6 +523,8 @@ def test_panel(executable):
             send(b'\x1b[5~' * 10)
             wait_for('RightAfterFailure')
             send(b'T')
+            wait_for('cutoff · Ready', 'PartialText')
+            send(b'\x1b[6~' * 3)
             wait_for('build · Done')
             assert prompts() == before
             send(b'\x1b')
@@ -507,8 +555,32 @@ print(json.dumps({'type':'turn.completed'}))
             send(b':queue inspect\r')
             wait_for('verify · WaitingForReview', 'CheckResult')
             assert 'read diff' in (second / 'checked.log').read_text()
+            quit_app()
+        assert_reaped()
+        before = prompts()
+        with tui(executable, root, env) as (send, wait_for, quit_app):
+            open_panel()
+            send(b':focus inspect\r')
+            wait_for('verify · Sakana')
+            send(b'o')
+            wait_for('verify · WaitingForReview')
+            send(b':show build\r')
+            wait_for('build · Done', 'ChangedScope', absent='o 起動')
+            send(b'\x1b[6~' * 3)
+            wait_for('OnlyInBuildWorkspace', 'verified')
+            send(b'\x1b')
+            wait_for('o 起動')
+            assert prompts() == before
             send(b':done inspect OK\r')
-            wait_for('inspect Done')
+            wait_for('inspect Done', 'verify · Idle')
+            send(b'\x1b')
+            wait_for('Ready', absent='AGENTS')
+            send(b'itrace\r')
+            wait_for('TraceReply', 'Ready')
+            send(b'\x1b')
+            wait_for(cursor=False)
+            send(b'a')
+            wait_for('アクティビティ', 'Read the complete workspace', 'nested/note.md', absent='NeverDisplay')
             quit_app()
         assert_reaped()
 
