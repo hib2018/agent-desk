@@ -10,7 +10,7 @@ use crate::{
     workspace,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
     path::PathBuf,
@@ -527,6 +527,7 @@ pub fn run(
 pub struct Conversation {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolUpdate>,
+    pub notices: VecDeque<String>,
     pub tool_markers: BTreeMap<usize, Vec<usize>>,
     pub turn_tools: BTreeSet<String>,
     pub reply_index: Option<usize>,
@@ -596,6 +597,13 @@ impl Conversation {
                 .push_str(&format!("\n[画像を表示できません: {err}]"));
         }
         index
+    }
+
+    pub fn notice(&mut self, text: String) {
+        if self.notices.len() == 20 {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(terminal_text(&text));
     }
 
     pub fn tool(&mut self, tool: ToolUpdate) {
@@ -695,4 +703,28 @@ fn replay_replaces_streamed_reply_and_tool_boundaries() {
     assert_eq!(chat.tool_markers[&0], [3]);
     assert_eq!(chat.text("新しい応答"), 1);
     assert_eq!(chat.messages[0].text, "a\n\nb");
+}
+
+#[test]
+fn activity_is_bounded_and_reset_on_switch() {
+    let mut chat = Conversation::default();
+    for i in 0..1000 {
+        chat.notice(format!("notice {i}"));
+        chat.tool(ToolUpdate {
+            id: i.to_string(),
+            starts_call: true,
+            title: Some("詳細".into()),
+            target: Some("note.md".into()),
+            kind: None,
+            status: None,
+        });
+        chat.finish();
+    }
+    assert_eq!(chat.notices.len(), 20);
+    assert_eq!(chat.notices[0], "notice 980");
+    assert_eq!(chat.tools.len(), 100);
+    assert_eq!(chat.tools[0].id, "900");
+    assert_eq!(chat.tools[0].description(), "詳細 · note.md");
+    chat.restore(SessionHistory::default());
+    assert!(chat.tools.is_empty() && chat.notices.is_empty());
 }

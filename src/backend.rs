@@ -176,6 +176,19 @@ pub struct ToolUpdate {
     pub status: Option<String>,
 }
 
+impl ToolUpdate {
+    pub fn description(&self) -> String {
+        let title = self
+            .title
+            .as_deref()
+            .unwrap_or_else(|| self.kind.as_deref().unwrap_or("tool"));
+        match self.target.as_deref() {
+            Some(target) if !title.contains(target) => format!("{title} · {target}"),
+            _ => title.to_owned(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PermissionRequest {
     pub description: String,

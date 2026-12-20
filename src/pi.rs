@@ -387,7 +387,9 @@ impl AgentBackend for Pi {
                             .ok_or("Pi のツール ID がありません")?
                             .to_owned(),
                         starts_call: kind == "tool_execution_start",
-                        title: frame["toolName"].as_str().map(str::to_owned),
+                        title: frame["toolName"]
+                            .as_str()
+                            .map(crate::backend::terminal_text),
                         target: None,
                         kind: None,
                         status: Some(status.into()),

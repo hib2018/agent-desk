@@ -95,15 +95,11 @@ fn prompt(
         }
         PromptEvent::Text(text) => emit(json!({"event":"text","turn":turn,"text":text})),
         PromptEvent::Image(_) => Ok(()),
-        PromptEvent::Tool(tool) => {
-            let title = tool.title.or(tool.kind).unwrap_or(tool.id);
-            let text = [Some(title), tool.target, tool.status]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" ");
-            emit(json!({"event":"tool","turn":turn,"text":text}))
-        }
+        PromptEvent::Tool(tool) => emit(
+            json!({"event":"tool", "turn":turn, "text":tool.description(),
+                "id":tool.id, "start":tool.starts_call, "title":tool.title,
+                "kind":tool.kind, "target":tool.target, "status":tool.status}),
+        ),
     };
     let mut permission = |request: &backend::PermissionRequest| {
         let mut state = control.lock().unwrap();

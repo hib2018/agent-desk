@@ -2,10 +2,9 @@ use super::{
     Color, Composer, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Line, Paragraph, Rect, Style,
     panel_lines, workspace_panel,
 };
-use crate::tasks::Tasks;
 use crate::{
     Role,
-    agents::{Config, Manager, State},
+    agents::{Config, Desk},
     backend::terminal_text,
     worktrees,
 };
@@ -13,27 +12,33 @@ use std::{path::PathBuf, sync::mpsc};
 
 #[derive(Default)]
 pub(super) struct Pane {
-    manager: Manager,
+    desk: Desk,
     selected: String,
     edit: Option<char>,
+    editing_task: Option<String>,
     input: Composer,
     width: u16,
     notice: String,
     page: Option<String>,
+    log: bool,
     scroll: usize,
     locked: bool,
     git: Option<mpsc::Receiver<Result<String, String>>>,
     create: Option<(PathBuf, String, PathBuf)>,
-    tasks: Tasks,
     approval: Option<crate::tasks::Approval>,
 }
 impl Pane {
     pub fn load() -> Self {
-        match Manager::load().and_then(|(m, t)| Tasks::restore(t).map(|t| (m, t))) {
-            Ok((manager, tasks)) => Self {
-                selected: manager.agents.keys().next().cloned().unwrap_or_default(),
-                manager,
-                tasks,
+        match Desk::load() {
+            Ok(desk) => Self {
+                selected: desk
+                    .manager
+                    .agents
+                    .keys()
+                    .next()
+                    .cloned()
+                    .unwrap_or_default(),
+                desk,
                 ..Self::default()
             },
             Err(e) => Self {
@@ -43,42 +48,15 @@ impl Pane {
             },
         }
     }
-    fn save(&mut self) {
-        if !self.locked
-            && let Err(e) = self.manager.save(self.tasks.snapshot())
-        {
-            self.notice = format!("保存失敗: {e}")
-        }
-    }
     pub fn active(&self) -> bool {
-        self.git.is_some()
-            || self
-                .manager
-                .agents
-                .values()
-                .any(|a| !matches!(a.state, State::Offline | State::Failed))
+        self.git.is_some() || self.desk.active()
     }
     pub fn waiting(&self) -> usize {
-        self.manager
-            .agents
-            .values()
-            .filter(|a| a.pending.is_some())
-            .count()
+        self.desk.waiting()
     }
     pub fn poll(&mut self) {
-        if self.active() {
-            let states = self
-                .manager
-                .agents
-                .values()
-                .map(|a| a.state)
-                .collect::<Vec<_>>();
-            self.manager.poll();
-            if self.tasks.poll(&mut self.manager)
-                || self.manager.agents.values().map(|a| a.state).ne(states)
-            {
-                self.save()
-            }
+        if let Err(e) = self.desk.poll() {
+            self.notice = format!("保存失敗: {e}");
         }
         if let Some(rx) = &self.git
             && let Ok(result) = rx.try_recv()
@@ -114,6 +92,7 @@ impl Pane {
     }
     fn begin(&mut self, mode: char, initial: &str) {
         self.edit = Some(mode);
+        self.editing_task = None;
         self.input = Composer::default();
         self.input.paste(initial);
         self.scroll = 0;
@@ -124,46 +103,78 @@ impl Pane {
             '+' | 'e' => {
                 let v = serde_json::from_str(text).map_err(|e| e.to_string())?;
                 let c = Config::parse(&v)?;
-                if mode == '+' && self.manager.agents.contains_key(&c.id) {
+                if mode == '+' && self.desk.manager.agents.contains_key(&c.id) {
                     return Err("登録済みの ID です".into());
                 }
                 if mode == 'e' && self.selected != c.id {
                     return Err("ID は変更できません".into());
                 }
                 let id = c.id.clone();
-                self.manager.put(c)?;
+                self.desk.manager.put(c)?;
                 self.selected = id;
             }
             't' => {
-                self.tasks.put(
-                    serde_json::from_str(text).map_err(|e| e.to_string())?,
-                    &self.manager,
-                )?;
+                let value: serde_json::Value =
+                    serde_json::from_str(text).map_err(|e| e.to_string())?;
+                if self
+                    .editing_task
+                    .as_ref()
+                    .is_some_and(|id| value["id"] != *id)
+                {
+                    return Err("編集中のタスク ID は変更できません".into());
+                }
+                self.desk.tasks.put(value, &self.desk.manager)?;
                 self.notice = "タスク保存".into();
+            }
+            ':' if text.starts_with("edit ") => {
+                let id = text[5..].to_owned();
+                let draft = self.desk.tasks.draft(&id)?;
+                self.begin('t', &draft);
+                self.editing_task = Some(id);
+                return Ok(());
+            }
+            ':' if text.starts_with("show ") => {
+                self.page = Some(
+                    self.desk
+                        .tasks
+                        .detail(&text[5..])?
+                        .lines()
+                        .map(terminal_text)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+            ':' if text.starts_with("focus ") => {
+                let id = self.desk.tasks.owner(&text[6..])?;
+                if !self.desk.manager.agents.contains_key(id) {
+                    return Err("担当が未登録です".into());
+                }
+                self.selected = id.into();
             }
             ':' if text.starts_with("approve ") => {
                 if self.git.is_some() {
                     return Err("Git 完了後に確認してください".into());
                 }
-                let preview = self.tasks.preview(&text[8..], &self.manager)?;
+                let preview = self.desk.tasks.preview(&text[8..], &self.desk.manager)?;
                 self.page = Some(preview.display());
                 self.approval = Some(preview);
             }
             ':' if text.starts_with("delegate ") => {
-                let draft = self.tasks.delegate(&text[9..], &self.manager)?;
+                let draft = self.desk.tasks.delegate(&text[9..], &self.desk.manager)?;
                 self.begin('t', &draft);
                 return Ok(());
             }
             ':' if text.starts_with("report ") => {
-                let (id, body) = self.tasks.report(&text[7..], &self.manager)?;
+                let (id, body) = self.desk.tasks.report(&text[7..], &self.desk.manager)?;
                 self.selected = id;
                 self.begin('i', &body);
                 return Ok(());
             }
-            ':' => self.notice = self.tasks.command(text, &mut self.manager)?,
-            'i' => self.manager.send(&self.selected, text)?,
+            ':' => self.notice = self.desk.tasks.command(text, &mut self.desk.manager)?,
+            'i' => self.desk.manager.send(&self.selected, text)?,
             'p' => {
                 let a = self
+                    .desk
                     .manager
                     .agents
                     .get_mut(&self.selected)
@@ -176,6 +187,7 @@ impl Pane {
                 a.answer(Some(choice))?;
             }
             'L' => self
+                .desk
                 .manager
                 .limit(text.parse().map_err(|_| "並列数を入力")?)?,
             'W' => {
@@ -187,11 +199,9 @@ impl Pane {
                 if text != self.selected {
                     return Err("削除する ID を入力してください".into());
                 }
-                if self.tasks.busy(text) {
-                    return Err("担当中です".into());
-                }
-                self.manager.remove(text)?;
+                self.desk.remove(text)?;
                 self.selected = self
+                    .desk
                     .manager
                     .agents
                     .keys()
@@ -201,14 +211,25 @@ impl Pane {
             }
             _ => return Err("未対応の操作".into()),
         }
+        let save = match mode {
+            ':' => !matches!(
+                text.split_whitespace().next(),
+                Some("show" | "focus" | "approve" | "suggest")
+            ),
+            'W' | 'L' | 'p' => false,
+            _ => true,
+        };
         self.edit = None;
         self.input = Composer::default();
         self.scroll = 0;
-        self.save();
+        if save && let Err(e) = self.desk.save() {
+            self.notice = format!("保存失敗: {e}");
+        }
         Ok(())
     }
     fn cwd(&self) -> Result<PathBuf, String> {
-        self.manager
+        self.desk
+            .manager
             .agents
             .get(&self.selected)
             .map(|a| a.config.cwd.clone())
@@ -253,14 +274,16 @@ impl Pane {
             }
             return Ok(false);
         }
-        if self.page.is_some() {
+        if self.page.is_some() || self.log {
             match key.code {
                 KeyCode::Esc => {
                     self.page = None;
+                    self.log = false;
+                    self.scroll = 0;
                     self.approval = None;
                 }
                 KeyCode::Char('y') if self.approval.is_some() => {
-                    self.tasks.approve(self.approval.take().unwrap());
+                    self.desk.tasks.approve(self.approval.take().unwrap());
                     self.page = None;
                     self.notice = "承認済み・未送信".into();
                 }
@@ -276,6 +299,7 @@ impl Pane {
             KeyCode::Esc => return Ok(true),
             KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up => {
                 let index = self
+                    .desk
                     .manager
                     .agents
                     .keys()
@@ -286,13 +310,13 @@ impl Pane {
                 } else {
                     index.saturating_sub(1)
                 };
-                if let Some(id) = self.manager.agents.keys().nth(next) {
+                if let Some(id) = self.desk.manager.agents.keys().nth(next) {
                     self.selected = id.clone();
                     self.scroll = 0;
                 }
             }
             KeyCode::Char('T') => {
-                self.page = Some(self.tasks.list());
+                self.page = Some(self.desk.tasks.list());
                 self.scroll = 0;
             }
             KeyCode::Char('+' | 'L' | 'W' | 't' | ':') => {
@@ -306,7 +330,8 @@ impl Pane {
             }
             KeyCode::Char('S') => {
                 self.page = Some(
-                    self.manager
+                    self.desk
+                        .manager
                         .agents
                         .values()
                         .map(|a| {
@@ -325,6 +350,7 @@ impl Pane {
             }
             KeyCode::Char('!') => {
                 if let Some((id, _)) = self
+                    .desk
                     .manager
                     .agents
                     .iter()
@@ -338,6 +364,7 @@ impl Pane {
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(5),
             _ => {
                 let a = self
+                    .desk
                     .manager
                     .agents
                     .get_mut(&self.selected)
@@ -353,6 +380,10 @@ impl Pane {
                     KeyCode::Char('e') => {
                         let v = a.config.value().to_string();
                         self.begin('e', &v)
+                    }
+                    KeyCode::Char('a') => {
+                        self.log = true;
+                        self.scroll = 0;
                     }
                     KeyCode::Char('d') => {
                         self.page = Some(a.diff.clone());
@@ -371,7 +402,7 @@ impl Pane {
     pub fn render(&mut self, frame: &mut ratatui::Frame, rect: Rect, focus: Style) {
         let block = workspace_panel(format!(
             " AGENTS  +   上限 {} · 権限 {} ",
-            self.manager.limit,
+            self.desk.manager.limit,
             self.waiting()
         ));
         let inner = block.inner(rect);
@@ -379,8 +410,16 @@ impl Pane {
         let w = usize::from(inner.width).max(1);
         let h = usize::from(inner.height);
         let mut rows = vec![];
-        if let Some(text) = &self.page {
-            rows.extend(panel_lines(text, w));
+        if self.page.is_some() || self.log {
+            if let Some(text) = &self.page {
+                rows.extend(panel_lines(text, w));
+            } else if let Some(a) = self.desk.manager.agents.get(&self.selected) {
+                rows.extend(panel_lines(
+                    &format!("{} · ログ · Esc 戻る", a.config.id),
+                    w,
+                ));
+                super::activity_lines(&mut rows, w, &a.chat);
+            }
             self.scroll = self.scroll.min(rows.len().saturating_sub(h));
             rows.drain(..self.scroll);
         } else if let Some((cwd, b, p)) = &self.create {
@@ -398,7 +437,7 @@ impl Pane {
                 let label = match mode {
                     '+' => r#"追加 JSON: {"id":"dev","provider":"fx"}"#,
                     't' => "タスク JSON · 同じ ID で編集",
-                    ':' => "操作: run / done / retry / cancel + ID",
+                    ':' => "操作: show / focus / edit / run / done / retry / cancel + ID",
                     'e' => "設定 JSON · Ctrl+U 消去",
                     'p' => "権限: 番号 + Enter / Esc 保留",
                     'i' => "送信 Enter · Esc 取消",
@@ -412,7 +451,7 @@ impl Pane {
                 text.insert(self.input.cursor, '▏');
                 tail.extend(panel_lines(&format!("❯ {text}"), w));
             } else {
-                tail.extend(panel_lines("j/k 選択 · i 送信 · p 権限 · ! 移動\no 起動 s 停止 R 再起動 x 中止\ne 編集 D 削除 L 上限 S 履歴\nw Git W 作成 d 差分 Esc 戻る\nt タスク T 一覧 : 操作",w));
+                tail.extend(panel_lines("j/k 選択 · i 送信 · p 権限 · ! 移動\no 起動 s 停止 R 再起動 x 中止\ne 編集 D 削除 L 上限 S 履歴 a ログ\nw Git W 作成 d 差分 Esc 戻る\nt タスク T 一覧 : 操作",w));
             }
             if !self.notice.is_empty() {
                 tail.extend(
@@ -422,6 +461,7 @@ impl Pane {
             }
             let space = h.saturating_sub(tail.len());
             let index = self
+                .desk
                 .manager
                 .agents
                 .keys()
@@ -433,6 +473,7 @@ impl Pane {
                 (space / 3).max(1)
             };
             for (id, a) in self
+                .desk
                 .manager
                 .agents
                 .iter()
@@ -457,9 +498,9 @@ impl Pane {
                     row
                 });
             }
-            if let Some(a) = self.manager.agents.get_mut(&self.selected) {
+            if let Some(a) = self.desk.manager.agents.get_mut(&self.selected) {
                 let cfg = &a.config;
-                if let Some(title) = self.tasks.current(&cfg.id) {
+                if let Some(title) = self.desk.tasks.current(&cfg.id) {
                     rows.push(Line::from(format!("Task: {}", terminal_text(title))));
                 }
                 let elapsed = a

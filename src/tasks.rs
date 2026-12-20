@@ -462,6 +462,15 @@ impl Tasks {
             }
             changed = true;
         }
+        // 再接続時にも、人間が判定するまでは次の依頼を受け付けない。
+        for t in self.rows.values().filter(|t| t.status == Status::Review) {
+            if let Some(a) = m.agents.get_mut(&t.agent)
+                && a.state == State::Idle
+            {
+                a.state = State::WaitingForReview;
+                changed = true;
+            }
+        }
         let mut ids = self.queued.keys().cloned().collect::<Vec<_>>();
         ids.sort_by_key(|id| std::cmp::Reverse(self.rows[id].priority));
         for id in ids {
@@ -560,6 +569,50 @@ impl Tasks {
         }
         self.refresh();
         Ok(format!("{id} {:?}", self.rows[id].status))
+    }
+    pub fn draft(&self, id: &str) -> Result<String, String> {
+        let t = self.rows.get(id).ok_or("タスクが未登録です")?;
+        if matches!(t.status, Status::Running | Status::Review | Status::Done) {
+            return Err("実行中・確認中・完了済みです".into());
+        }
+        Ok(t.value().to_string())
+    }
+    pub fn owner(&self, id: &str) -> Result<&str, String> {
+        let t = self.rows.get(id).ok_or("タスクが未登録です")?;
+        Ok(&t.agent)
+    }
+    pub fn detail(&self, id: &str) -> Result<String, String> {
+        let t = self.rows.get(id).ok_or("タスクが未登録です")?;
+        let mut text = format!(
+            "{} · {:?} · {} · {}\n{} · {}\n{}\n{}",
+            t.id,
+            t.status,
+            t.agent,
+            t.stage.label(),
+            t.title,
+            t.cwd.display(),
+            t.text,
+            t.review
+        );
+        for run in t.history.iter().rev() {
+            text.push_str(&format!(
+                "\n\n{} · {} · #{}",
+                run["task"]["agent"].as_str().unwrap_or("—"),
+                run["session"].as_str().unwrap_or("—"),
+                run["turn"]
+            ));
+            for (key, label) in [
+                ("result", "実行結果"),
+                ("output", "応答"),
+                ("diff", "差分"),
+                ("verification", "確認結果"),
+            ] {
+                if let Some(value) = run[key].as_str().filter(|s| !s.is_empty()) {
+                    text.push_str(&format!("\n{label}\n{value}"));
+                }
+            }
+        }
+        Ok(text)
     }
     pub fn list(&self) -> String {
         let mut queue = self.rows.values().collect::<Vec<_>>();

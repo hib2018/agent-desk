@@ -95,7 +95,7 @@ impl.Bind(ref.invariant("fork_requires_explicit_send")) {
 
 ael.Component("agent_management") {
     title = "並列エージェントとタスク管理"
-    statement = "Provider とは独立した ID で会話、セッション、作業場所、担当と履歴を管理する。"
+    statement = "Desk が UI に依存せずエージェントとタスクの状態監視・復元・保存を行う。Provider とは独立した ID で会話、操作ログ、セッション、作業場所、担当と履歴を管理する。"
     uses = [ael.Use(ref.component("agent_backend")) { purpose = "専用ワーカーから既存のアダプターを呼ぶ。" }]
     preserves = [ref.invariant("agent_isolation"), ref.invariant("task_execution_gate")]
 }
@@ -105,13 +105,13 @@ impl.Bind(ref.component("agent_management")) {
 ael.Invariant("agent_isolation") {
     title = "作業場所と権限要求の分離"
     category = "safety"
-    statement = "作業場所は子プロセスごとに指定し、書き込み可能なターンの同一ツリーでの競合を拒否する。権限は現在のワーカーの該当ターンにのみ返す。"
+    statement = "作業場所は子プロセスごとに指定し、書き込み可能なターンの同一ツリーでの競合を拒否する。権限は現在のワーカーの該当ターンにのみ返し、操作とエラーの履歴を他の担当に混ぜない。"
     scope = [ref.component("agent_management"), ref.component("agent_backend")]
 }
 ael.Invariant("task_execution_gate") {
     title = "割り当てと送信の分離"
     category = "safety"
-    statement = "割り当てや復元だけでは実行せず、実装タスクは担当・作業場所・セッションと全件承認済みの提案を送信前に再照合する。"
+    statement = "割り当てや復元だけでは実行せず、実装タスクは担当・作業場所・セッションと全件承認済みの提案を送信前に再照合する。再接続時もレビュー待ちの担当に次の作業を送らない。"
     scope = [ref.component("agent_management"), ref.component("terminal_ui")]
 }
 impl.Bind(ref.invariant("agent_isolation")) { verified_by = [impl.file("tests/agents_pty.py")] }

@@ -129,6 +129,7 @@ struct Worker {
     tx: Sender<Value>,
     events: Receiver<Value>,
     thread: JoinHandle<()>,
+    fatal: Option<String>,
 }
 
 impl Worker {
@@ -160,7 +161,14 @@ impl Worker {
                 .stderr(Stdio::null());
             #[cfg(unix)]
             std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-            let Ok(mut child) = cmd.spawn() else { return };
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    let _ =
+                        out.send(json!({"event":"fatal","text":format!("ワーカー起動失敗: {e}")}));
+                    return;
+                }
+            };
             let stdout = child.stdout.take().unwrap();
             let mut stdin = child.stdin.take().unwrap();
             let reader = thread::spawn(move || {
@@ -200,7 +208,12 @@ impl Worker {
             let _ = child.wait();
             let _ = reader.join();
         });
-        Self { tx, events, thread }
+        Self {
+            tx,
+            events,
+            thread,
+            fatal: None,
+        }
     }
 }
 
@@ -278,9 +291,20 @@ impl Agent {
             let _ = w.tx.send(json!({"op":"stop"}));
         } else {
             self.state = State::Offline;
-            if restart {
-                let _ = self.start();
-            }
+            self.restart_if_requested();
+        }
+    }
+    fn restart_if_requested(&mut self) {
+        if std::mem::take(&mut self.restart) {
+            self.start_in_background();
+        }
+    }
+    fn start_in_background(&mut self) {
+        if let Err(e) = self.start() {
+            self.state = State::Failed;
+            self.last = e;
+            self.chat.notice(self.last.clone());
+            self.unread = true;
         }
     }
     fn request(&self, request: Value) -> Result<(), String> {
@@ -324,7 +348,9 @@ impl Agent {
             return;
         }
         if kind == "fatal" {
-            self.last = terminal_text(text);
+            if let Some(worker) = &mut self.worker {
+                worker.fatal = Some(format!("接続エラー: {} · R で再起動", terminal_text(text)));
+            }
             return;
         }
         if !self.chat.active
@@ -338,7 +364,18 @@ impl Agent {
                 self.chat.text(text);
                 self.unread = true;
             }
-            "tool" => self.last = terminal_text(text),
+            "tool" => {
+                let field = |key: &str| e[key].as_str().map(terminal_text);
+                self.last = terminal_text(text);
+                self.chat.tool(crate::backend::ToolUpdate {
+                    id: format!("{}:{}", self.turn, e["id"].as_str().unwrap_or_default()),
+                    starts_call: e["start"] == true,
+                    title: field("title"),
+                    target: field("target"),
+                    kind: field("kind"),
+                    status: field("status"),
+                });
+            }
             "permission" => {
                 let options = e["options"]
                     .as_array()
@@ -361,6 +398,8 @@ impl Agent {
                 self.unread = true;
                 self.diff = e["diff"].as_str().unwrap_or_default().into();
                 let (outcome, label) = if let Some(error) = e["error"].as_str() {
+                    self.chat
+                        .notice(format!("ターン {} · 送信エラー: {error}", self.turn));
                     (Outcome::Failed, terminal_text(error))
                 } else if self.state == State::Cancelling || e["cancelled"] == true {
                     (Outcome::Cancelled, "中止".into())
@@ -380,21 +419,18 @@ impl Agent {
             match worker.events.try_recv() {
                 Ok(event) => self.event(event),
                 Err(mpsc::TryRecvError::Disconnected) if worker.thread.is_finished() => {
-                    self.worker.take();
+                    let fatal = self.worker.take().and_then(|w| w.fatal);
                     self.lease.take();
                     self.chat.finish();
                     self.pending = None;
                     if self.state == State::Stopping {
                         self.state = State::Offline;
-                        if std::mem::take(&mut self.restart) {
-                            let _ = self.start();
-                        }
+                        self.restart_if_requested();
                     } else {
                         self.state = State::Failed;
                         self.unread = true;
-                        if self.last.is_empty() {
-                            self.last = "接続エラー".into()
-                        }
+                        self.last = fatal.unwrap_or_else(|| "接続が切れました · R で再起動".into());
+                        self.chat.notice(self.last.clone());
                     }
                     return;
                 }
@@ -461,7 +497,7 @@ impl Manager {
         }
         Ok(())
     }
-    pub fn remove(&mut self, id: &str) -> Result<(), String> {
+    fn remove(&mut self, id: &str) -> Result<(), String> {
         if self.agents.get(id).ok_or("未登録です")?.worker.is_some() {
             return Err("先に停止してください".into());
         }
@@ -512,10 +548,14 @@ impl Manager {
         a.diff.clear();
         Ok(())
     }
-    pub fn poll(&mut self) {
+    fn poll(&mut self) -> bool {
+        let mut changed = false;
         for agent in self.agents.values_mut() {
-            agent.poll()
+            let before = agent.state;
+            agent.poll();
+            changed |= agent.state != before;
         }
+        changed
     }
 }
 impl Drop for Manager {
@@ -623,47 +663,6 @@ impl Manager {
         }
         Ok(m)
     }
-    pub fn load() -> Result<(Self, Value), String> {
-        let dir = crate::session::workspace_state().map_err(|e| e.to_string())?;
-        // Rex の別タブでも通常の会話は許し、設定を更新できる管理画面だけを一つに絞る。
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .recursive(true)
-            .create(&dir)
-            .map_err(|e| e.to_string())?;
-        let file = std::fs::File::open(&dir).map_err(|e| e.to_string())?;
-        file.try_lock()
-            .map_err(|_| "ほかのタブで管理中、またはロック不可")?;
-        let v: Value = match std::fs::read(dir.join("agents.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"agents":[]}),
-            Err(e) => return Err(e.to_string()),
-        };
-        let mut m = Self::restore(&v)?;
-        m._owner = Some(Lease(file));
-        for a in m
-            .agents
-            .values_mut()
-            .filter(|a| a.config.auto_start && a.state == State::Offline)
-        {
-            a.start()?
-        }
-        Ok((m, v["tasks"].clone()))
-    }
-    pub fn save(&self, tasks: Value) -> Result<(), String> {
-        let mut v = self.snapshot();
-        v["tasks"] = tasks;
-        let path = crate::session::workspace_state()
-            .map_err(|e| e.to_string())?
-            .join("agents.json");
-        crate::session::write_private_state(
-            &path,
-            &serde_json::to_vec(&v).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())
-    }
     pub fn limit(&mut self, n: usize) -> Result<(), String> {
         if !(1..=16).contains(&n) {
             return Err("並列数は1〜16".into());
@@ -677,6 +676,85 @@ impl Manager {
         Ok(())
     }
 }
+#[derive(Default)]
+pub struct Desk {
+    pub manager: Manager,
+    pub tasks: crate::tasks::Tasks,
+}
+
+impl Desk {
+    pub fn load() -> Result<Self, String> {
+        let dir = crate::session::workspace_state().map_err(|e| e.to_string())?;
+        // Rex の別タブでも通常の会話は許し、設定を更新できる管理画面だけを一つに絞る。
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+            .recursive(true)
+            .create(&dir)
+            .map_err(|e| e.to_string())?;
+        let file = std::fs::File::open(&dir).map_err(|e| e.to_string())?;
+        file.try_lock()
+            .map_err(|_| "ほかのタブで管理中、またはロック不可")?;
+        let mut v: Value = match std::fs::read(dir.join("agents.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"agents":[]}),
+            Err(e) => return Err(e.to_string()),
+        };
+        let tasks =
+            crate::tasks::Tasks::restore(v.get_mut("tasks").map(Value::take).unwrap_or_default())?;
+        let mut m = Manager::restore(&v)?;
+        m._owner = Some(Lease(file));
+        for a in m
+            .agents
+            .values_mut()
+            .filter(|a| a.config.auto_start && a.state == State::Offline)
+        {
+            a.start_in_background();
+        }
+        Ok(Self { manager: m, tasks })
+    }
+    pub fn save(&self) -> Result<(), String> {
+        let mut v = self.manager.snapshot();
+        v["tasks"] = self.tasks.snapshot();
+        let path = crate::session::workspace_state()
+            .map_err(|e| e.to_string())?
+            .join("agents.json");
+        crate::session::write_private_state(
+            &path,
+            &serde_json::to_vec(&v).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn active(&self) -> bool {
+        self.manager.agents.values().any(|a| a.worker.is_some())
+    }
+    pub fn waiting(&self) -> usize {
+        self.manager
+            .agents
+            .values()
+            .filter(|a| a.pending.is_some())
+            .count()
+    }
+    pub fn poll(&mut self) -> Result<(), String> {
+        if !self.active() {
+            return Ok(());
+        }
+        let changed = self.manager.poll();
+        if self.tasks.poll(&mut self.manager) || changed {
+            self.save()?;
+        }
+        Ok(())
+    }
+    pub fn remove(&mut self, id: &str) -> Result<(), String> {
+        if self.tasks.busy(id) {
+            return Err("担当中です".into());
+        }
+        self.manager.remove(id)
+    }
+}
+
 #[test]
 fn settings_restore_without_replaying() {
     let mut manager = Manager::default();

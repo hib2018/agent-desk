@@ -15,7 +15,7 @@ use ratatui::style::{Modifier, Style, Color};
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
 use ratatui::text::{Line, Span, Text};
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::ops::{ControlFlow, Range};
@@ -516,8 +516,46 @@ fn workspace_panel(title: impl Into<Line<'static>>) -> Block<'static> {
         .padding(Padding::horizontal(1))
 }
 
-fn panel_lines(text: &str, width: usize) -> impl Iterator<Item = Line<'static>> {
+fn panel_lines(text: &str, width: usize) -> impl DoubleEndedIterator<Item = Line<'static>> {
     wrap_lines(text.trim_end_matches('\n'), width).into_iter().map(Line::raw)
+}
+
+fn activity_lines(lines: &mut Vec<Line<'static>>, width: usize, conversation: &Conversation) {
+    if !conversation.notices.is_empty() {
+        let notices = conversation.notices.iter().rev().map(String::as_str).collect::<Vec<_>>().join("\n\n");
+        append_section(lines, width, "通知・エラー", &notices);
+    }
+    section_heading(lines, width, Color::Magenta, &format!("ツール操作 · {} 件", conversation.tools.len()));
+    for tool in conversation.tools.iter().rev() {
+        let kind = match tool.kind.as_deref() {
+            Some("execute") => "run",
+            Some(kind) => kind,
+            None => "tool",
+        };
+        let (status, color) = match tool.status.as_deref() {
+            Some("pending") => ("待機", Color::Yellow),
+            Some("in_progress") => ("実行中", Color::Cyan),
+            Some("completed") => ("完了", Color::Green),
+            Some("failed") => ("失敗", Color::Red),
+            Some(status) => (status, Color::Reset),
+            None => ("状態不明", Color::Reset),
+        };
+        let prefix = format!("{status}  [{kind}]  ");
+        let title = tool.description();
+        let offset = Span::raw(&prefix).width();
+        if offset + 10 <= width {
+            for (i, mut line) in panel_lines(&title, width - offset).enumerate() {
+                let label = if i == 0 { prefix.clone() } else { " ".repeat(offset) };
+                line.spans.insert(0, Span::styled(label, Style::default().fg(color)));
+                lines.push(line);
+            }
+        } else {
+            lines.extend(panel_lines(&format!("{prefix}{title}"), width));
+        }
+    }
+    if conversation.tools.is_empty() {
+        lines.push(Line::styled("ツール通知なし", Style::default().add_modifier(Modifier::DIM)));
+    }
 }
 
 fn append_section(lines: &mut Vec<Line<'static>>, width: usize, title: &str, body: &str) {
@@ -2049,7 +2087,6 @@ fn screen_loop(
     let mut confirm_switch = false;
     let mut activity_top: usize = 0;
     let mut conversation = Conversation::new(messages);
-    let mut notices = VecDeque::new();
     let mut quit_keys = QuitKeys::default();
     let mut input = Composer::default();
     let mut attachments = Vec::<Attachment>::new();
@@ -2147,12 +2184,7 @@ fn screen_loop(
                         history_layout.invalidate_from(index);
                     }
                     Ok(ChatEvent::Tool(tool)) => conversation.tool(tool),
-                    Ok(ChatEvent::Notice(notice)) => {
-                        if notices.len() == 20 {
-                            notices.pop_front();
-                        }
-                        notices.push_back(notice);
-                    }
+                    Ok(ChatEvent::Notice(notice)) => conversation.notice(notice),
                     Ok(ChatEvent::Started(cancel)) => {
                         if let Some(status) = &mut rex_status { status.set(RexState::Working); }
                         conversation.started(cancel)?;
@@ -2203,7 +2235,6 @@ fn screen_loop(
                         match result {
                             Ok((id, history, caps)) => {
                                 chat.capabilities = caps;
-                                notices.clear();
                                 if let Some(status) = &mut rex_status { status.set(RexState::Idle); }
                                 provider = Provider::split(&id)?.0;
                                 current_session = id;
@@ -2319,6 +2350,9 @@ fn screen_loop(
                             });
                         }
                         busy = false;
+                        if let Err(err) = &result {
+                            conversation.notice(format!("送信エラー: {err}"));
+                        }
                         let completed_tools = conversation.finish();
                         if std::mem::take(&mut review_sending) {
                             match result {
@@ -2816,41 +2850,7 @@ fn screen_loop(
                     }
                     append_section(&mut lines, width, "AEL · 最後の手動検査", &content);
                 }
-                if !notices.is_empty() {
-                    let notices = notices.iter().rev().map(String::as_str).collect::<Vec<_>>().join("\n\n");
-                    append_section(&mut lines, width, "fx の通知", &notices);
-                }
-                section_heading(&mut lines, width, Color::Magenta, &format!("ツール操作 · {} 件", conversation.tools.len()));
-                for tool in conversation.tools.iter().rev() {
-                    let kind = match tool.kind.as_deref() {
-                        Some("execute") => "run",
-                        Some(kind) => kind,
-                        None => "tool",
-                    };
-                    let (status, color) = match tool.status.as_deref() {
-                        Some("pending") => ("待機", Color::Yellow),
-                        Some("in_progress") => ("実行中", Color::Cyan),
-                        Some("completed") => ("完了", Color::Green),
-                        Some("failed") => ("失敗", Color::Red),
-                        Some(status) => (status, Color::Reset),
-                        None => ("状態不明", Color::Reset),
-                    };
-                    let prefix = format!("{status}  [{kind}]  ");
-                    let title = tool_label(tool, true);
-                    let offset = Span::raw(&prefix).width();
-                    if offset + 10 <= width {
-                        for (i, mut line) in panel_lines(&title, width - offset).enumerate() {
-                            let label = if i == 0 { prefix.clone() } else { " ".repeat(offset) };
-                            line.spans.insert(0, Span::styled(label, Style::default().fg(color)));
-                            lines.push(line);
-                        }
-                    } else {
-                        lines.extend(panel_lines(&format!("{prefix}{title}"), width));
-                    }
-                }
-                if conversation.tools.is_empty() {
-                    lines.push(Line::styled("ツール通知なし", Style::default().add_modifier(Modifier::DIM)));
-                }
+                activity_lines(&mut lines, width, &conversation);
                 if let Some((log, diagnostics)) = &diagnostics {
                     let diagnostic_text = if diagnostics.is_empty() {
                         "このセッションの診断なし"
