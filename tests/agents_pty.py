@@ -57,6 +57,13 @@ for line in sys.stdin:
         if method == 'session/load':
             session = req['params']['sessionId']
             assert session.startswith('fake-'), req
+            if os.environ.get('REPLAY_PARENT'):
+                log = Path(os.environ['HOME']) / 'prompts.jsonl'
+                prompt = json.loads(log.read_text().splitlines()[0])[2]
+                for chunk in (prompt[:15], prompt[15:]):
+                    emit(method='session/update', params=dict(sessionId=session, update=dict(
+                        sessionUpdate='user_message_chunk', messageId='parent', content=dict(type='text', text=chunk))))
+                update('RestoredReply')
         result = dict(sessionId=session, **config)
     elif method == 'session/list':
         result = {'sessions': []}
@@ -258,7 +265,7 @@ def test_workers(executable):
 
 
 @contextmanager
-def tui(executable, cwd, env):
+def tui(executable, cwd, env, *args):
     master, slave = pty.openpty()
     process = None
     decoder = codecs.getincrementaldecoder('utf-8')()
@@ -304,7 +311,7 @@ def tui(executable, cwd, env):
 
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 34, 145, 0, 0))
-        process = subprocess.Popen([executable, '--tui'], cwd=cwd, env=env,
+        process = subprocess.Popen([executable, '--tui', *args], cwd=cwd, env=env,
                                    stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
         def quit_app():
             os.write(master, b'\x03\x03')
@@ -741,6 +748,7 @@ def test_team(executable):
                     wait_for('計画あり')
                 else:
                     wait_for('AutoNaturalReply', 'Ready', absent='計画あり')
+                wait_for(text, absent='依頼:')
                 [parent] = prompts()
                 assert parent[1] == str(root) and text in parent[2] and 'agent-desk-team' in parent[2], parent
 
@@ -781,6 +789,11 @@ def test_team(executable):
                 else:
                     sent = [parent]
                 assert prompts() == sent
+                quit_app()
+            assert prompts() == sent
+            with tui(executable, root, dict(env, REPLAY_PARENT='1'), '--session', parent[0]) as (_, wait_for, quit_app):
+                wait_for('RestoredReply', text, absent='依頼:')
+                wait_for('RestoredReply', absent='agent-desk-team')
                 quit_app()
             assert prompts() == sent
 

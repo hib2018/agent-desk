@@ -548,7 +548,12 @@ impl Conversation {
 
     pub fn restore(&mut self, history: SessionHistory) -> Option<ModelOptions> {
         *self = Self::default();
-        for (id, item) in history.messages.into_iter().enumerate() {
+        for (id, mut item) in history.messages.into_iter().enumerate() {
+            if item.role == Role::User
+                && let Some(input) = crate::tasks::team::planning_input(&item.text)
+            {
+                item.text = input;
+            }
             if !item.markers.is_empty() {
                 self.tool_markers.insert(id, item.markers);
             }
@@ -673,6 +678,43 @@ fn early_cancel_reaches_late_start_and_denies_pending_permission() {
     assert_eq!(choice.try_recv().unwrap(), None);
     chat.finish();
     assert!(!chat.active && !chat.cancelling);
+}
+
+#[test]
+fn restored_planning_text_is_user_only_and_keeps_images() {
+    let input = "  original\n依頼: \"test\"";
+    let (_, prompt) = crate::tasks::team::Planning::begin(
+        crate::tasks::team::Mode::Auto,
+        "parent",
+        input,
+        &crate::agents::Desk::default(),
+    )
+    .unwrap();
+    let image =
+        serde_json::json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgoxMjM0"});
+    let msg = |role, text| backend::HistoryMessage {
+        role,
+        text,
+        markers: vec![],
+        attachments: vec![],
+        message_id: None,
+    };
+    let mut user = msg(Role::User, prompt.clone());
+    user.attachments
+        .push(Attachment::from_acp(&image, 1, 1024).unwrap());
+    let mut chat = Conversation::default();
+    chat.restore(SessionHistory {
+        messages: vec![
+            user,
+            msg(Role::Agent, prompt.clone()),
+            msg(Role::User, input.into()),
+        ],
+        ..Default::default()
+    });
+    assert_eq!(chat.messages[0].text, input);
+    assert_eq!(chat.messages[0].attachments.len(), 1);
+    assert_eq!(chat.messages[1].text, prompt);
+    assert_eq!(chat.messages[2].text, input);
 }
 
 #[test]

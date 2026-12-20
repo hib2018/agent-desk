@@ -38,6 +38,28 @@ fn eligible(cfg: &Config) -> bool {
     cfg.allows("tasks") && cfg.allows("delegate")
 }
 
+const SKILL: &str = include_str!("../../skills/agent-desk-team/SKILL.md");
+
+// Provider の履歴には送信用の本文が残るため、チャンク結合後に自動登録導入前の形式も含めて判定する。
+pub(crate) fn planning_input(prompt: &str) -> Option<String> {
+    if !prompt.starts_with("---\nname: agent-desk-team\n") {
+        return None;
+    }
+    let (skill, envelope) = prompt.split_once("\nモード: ")?;
+    let legacy = skill.starts_with("---\nname: agent-desk-team\ndescription: agent-desk の親チャットで作業を分解し、登録済みの担当に割り当てる計画を提案する。\n---\n")
+        && skill.ends_with("作業パス・権限・コマンド・設定を JSON に追加しない。適任者がいないときは不足を説明する。\n");
+    if skill != SKILL && !legacy {
+        return None;
+    }
+    let (mode, data) = envelope.split_once("\n候補: ")?;
+    if !matches!(mode, "Team" | "Auto") {
+        return None;
+    }
+    let (candidates, request) = data.split_once("\n依頼: ")?;
+    serde_json::from_str::<Vec<serde_json::Map<String, Value>>>(candidates).ok()?;
+    serde_json::from_str::<String>(request).ok()
+}
+
 impl Planning {
     pub fn begin(
         mode: Mode,
@@ -58,9 +80,8 @@ impl Planning {
             // 親に渡す情報は担当選びに必要な項目に限り、個別指示やパスは送らない。
             candidates.push(json!({"id":id,"provider":a.config.provider.label(),"role":a.config.role,"stages":a.config.stages,"state":format!("{:?}",a.state)}));
         }
-        let skill = include_str!("../../skills/agent-desk-team/SKILL.md");
         let prompt = format!(
-            "{skill}\nモード: {mode:?}\n候補: {}\n依頼: {}",
+            "{SKILL}\nモード: {mode:?}\n候補: {}\n依頼: {}",
             Value::Array(candidates),
             json!(text)
         );
@@ -403,6 +424,32 @@ mod tests {
             .finish("parent", &json!({"tasks":items}).to_string(), d)?
             .ok_or("計画なし".into())
     }
+    #[test]
+    fn history_decodes_only_planning_envelopes() {
+        let input = "  日本語\n依頼: \"引用\" \\ {\"x\":1}\n";
+        for mode in [Mode::Auto, Mode::Team] {
+            let (_, prompt) = Planning::begin(mode, "parent", input, &desk()).unwrap();
+            assert_eq!(planning_input(&prompt).as_deref(), Some(input));
+            assert_eq!(
+                planning_input(
+                    &prompt
+                        .replace("\nモード: Team", "\nモード: Solo")
+                        .replace("\nモード: Auto", "\nモード: Solo")
+                ),
+                None
+            );
+            assert_eq!(planning_input(&format!("{prompt}末尾")), None);
+        }
+        for text in [
+            input,
+            SKILL,
+            "モード: Auto\n候補: []\n依頼: \"原文\"",
+            r#"{"tasks":[]}"#,
+        ] {
+            assert_eq!(planning_input(text), None);
+        }
+    }
+
     #[test]
     fn proposed_agents_are_checked_before_registration() {
         let mut d = Desk::default();
