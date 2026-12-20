@@ -39,6 +39,12 @@ ael.Component("fx_connection") {
     statement = "fx の子プロセスと通信し、セッションを読み込む。"
 }
 
+ael.Component("desktop_ui") {
+    title = "GPUI プレビュー"
+    statement = "macOS の明示的な GUI 起動時のみサンプルを描画する。接続や管理状態の読み書きは行わない。"
+}
+impl.Bind(ref.component("desktop_ui")) { owns = [impl.glob("src/gui.rs")] }
+
 ael.Component("cli") {
     title = "CLI 起動と共通データ"
     statement = "起動オプションを解釈し、実行する画面または CLI を選ぶ。"
