@@ -535,15 +535,8 @@ impl Manager {
         a.turn = a.turn.checked_add(1).ok_or("ターン番号の上限です")?;
         let prompt = a.config.prompt(text);
         a.request(json!({"op":"send","turn":a.turn,"text":prompt,"proposal":proposal}))?;
-        let id = a.chat.messages.len();
-        a.chat.messages.push(Message {
-            id,
-            role: Role::User,
-            text: text.into(),
-            attachments: vec![],
-        });
+        a.chat.begin_turn(text.into(), vec![]);
         a.lease = lease;
-        a.chat.active = true;
         a.state = State::Running;
         a.started = Some(Instant::now());
         a.last.clear();

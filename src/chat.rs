@@ -172,15 +172,7 @@ impl ChatConnection {
         self.requests
             .send(ChatRequest::Prompt(text.clone(), blocks, record))
             .map_err(io::Error::other)?;
-        let id = conversation.messages.len();
-        conversation.active = true;
-        conversation.messages.push(Message {
-            id,
-            role: Role::User,
-            text,
-            attachments: std::mem::take(attachments),
-        });
-        Ok(id)
+        Ok(conversation.begin_turn(text, std::mem::take(attachments)))
     }
 }
 
@@ -568,6 +560,18 @@ impl Conversation {
             record_tool(&mut self.tools, tool);
         }
         history.model
+    }
+
+    pub(crate) fn begin_turn(&mut self, text: String, attachments: Vec<Attachment>) -> usize {
+        let id = self.messages.len();
+        self.active = true;
+        self.messages.push(Message {
+            id,
+            role: Role::User,
+            text,
+            attachments,
+        });
+        id
     }
 
     fn reply(&mut self) -> usize {
