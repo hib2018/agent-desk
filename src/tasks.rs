@@ -3,6 +3,7 @@ use crate::{
     Role,
     agents::{Manager, Outcome, State},
     backend::Provider,
+    prop_review::{Answer, Review},
     workflow::Stage,
 };
 use serde_json::{Value, json};
@@ -108,6 +109,81 @@ impl Task {
         json!({"id":self.id,"title":self.title,"text":self.text,"agent":self.agent,"cwd":self.cwd,"stage":self.stage.label(),"priority":self.priority,"requires":self.requirement,"depends":self.depends,"issue":self.issue,"parent":self.parent,"review":self.review})
     }
 }
+// Git の除外確認とファイル作成は UI スレッドの外で行い、戻った時点でタスクを再照合する。
+pub struct ProposalSpec {
+    id: String,
+    root: PathBuf,
+    scope: Value,
+    origin: Option<(String, String)>,
+}
+pub struct Proposal {
+    spec: ProposalSpec,
+    review: Review,
+}
+impl ProposalSpec {
+    pub fn prepare(self) -> Result<Proposal, String> {
+        let task = Task::parse(&self.scope)?;
+        if self.root.canonicalize().as_ref().ok() != Some(&self.root) {
+            return Err("作業場所が変わりました".into());
+        }
+        let review = if task.review.is_empty() {
+            let _lock =
+                crate::agents::lease(&self.root, Provider::Fx).map_err(|e| e.to_string())?;
+            Review::create_task(&self.root, &self.id, &task.title, &task.text)
+        } else {
+            Review::pending(&self.root, &task.review)
+        }
+        .map_err(|e| format!("{}: 提案を確認できません: {e}", self.id))?;
+        review
+            .check_task(&self.id, &task.title, &task.text)
+            .map_err(|e| e.to_string())?;
+        Ok(Proposal { spec: self, review })
+    }
+}
+impl Proposal {
+    pub fn id(&self) -> &str {
+        &self.spec.id
+    }
+    pub fn display(&self) -> String {
+        if self.review.name.starts_with("review.task-") {
+            return format!(
+                "提案確認 · y この提案を承認して保存 / Esc 保留\n{} → {}\n{}\n{}\n\n{}\n{}",
+                self.spec.id,
+                self.spec.scope["agent"],
+                self.spec.root.display(),
+                self.review.name,
+                self.spec.scope["title"].as_str().unwrap_or_default(),
+                self.spec.scope["text"].as_str().unwrap_or_default()
+            );
+        }
+        format!(
+            "提案確認 · y 全項目を承認して保存 / Esc 保留\n{} → {}\n{}\n{}\n\n{}",
+            self.spec.id,
+            self.spec.scope["agent"],
+            self.spec.root.display(),
+            self.review.name,
+            self.review
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| format!("{}. {}", i + 1, item.topic))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        )
+    }
+    pub fn save_approved(mut self) -> Result<String, String> {
+        let _lock =
+            crate::agents::lease(&self.spec.root, Provider::Fx).map_err(|e| e.to_string())?;
+        for item in &mut self.review.items {
+            item.answer = Answer::Approved;
+        }
+        self.review
+            .save(&self.spec.root)
+            .map_err(|e| e.to_string())?;
+        Ok(self.spec.id)
+    }
+}
+
 #[derive(Default)]
 pub struct Tasks {
     rows: BTreeMap<String, Task>,
@@ -206,6 +282,16 @@ impl Tasks {
         if let Some(old) = self.rows.get(&t.id) {
             if matches!(old.status, Status::Running | Status::Done | Status::Review) {
                 return Err("実行中・確認中・完了済みです".into());
+            }
+            if t.review.starts_with("review.task-")
+                && t.review == old.review
+                && (t.title != old.title
+                    || t.text != old.text
+                    || t.agent != old.agent
+                    || t.cwd != old.cwd
+                    || t.stage != old.stage)
+            {
+                t.review.clear();
             }
             if old.origin.is_some() {
                 if !t.parent.is_empty() {
@@ -391,6 +477,87 @@ impl Tasks {
             a.generation
         ]))
     }
+    pub fn ready_to_review(&self, id: &str, m: &Manager) -> Result<(), String> {
+        let t = self.rows.get(id).ok_or("タスクがありません")?;
+        if t.stage != Stage::Implement
+            || t.status != Status::Ready
+            || m.agents
+                .get(&t.agent)
+                .is_none_or(|a| a.state != State::Idle)
+        {
+            return Err(self.next_step(id, m));
+        }
+        Ok(())
+    }
+    pub fn proposal(&self, id: &str, m: &Manager) -> Result<ProposalSpec, String> {
+        let t = self.rows.get(id).ok_or("タスクがありません")?;
+        if t.stage != Stage::Implement || !matches!(t.status, Status::Ready | Status::Blocked) {
+            return Err("実装タスクを選択してください".into());
+        }
+        Self::check_owner(t, &t.agent, m)?;
+        Ok(ProposalSpec {
+            id: t.id.clone(),
+            root: t.cwd.clone(),
+            scope: t.value(),
+            origin: t.origin.clone(),
+        })
+    }
+    pub fn link_proposal(&mut self, proposal: &Proposal) -> Result<(), String> {
+        let spec = &proposal.spec;
+        let t = self.rows.get_mut(&spec.id).ok_or("タスクがありません")?;
+        if t.value() != spec.scope
+            || t.origin != spec.origin
+            || !matches!(t.status, Status::Ready | Status::Blocked)
+        {
+            return Err("タスクが変わったため提案を開き直してください".into());
+        }
+        t.review = proposal.review.name.clone();
+        self.approved.remove(&spec.id);
+        Ok(())
+    }
+    pub fn next_step(&self, id: &str, m: &Manager) -> String {
+        let Some(t) = self.rows.get(id) else {
+            return "タスクなし".into();
+        };
+        let state = m.agents.get(&t.agent).map(|a| a.state);
+        let hint = match t.status {
+            Status::Blocked => return format!("依存待ち: {}", t.depends.join(", ")),
+            Status::Backlog => "e 担当を設定",
+            Status::Running => "実行中 · x 中止",
+            Status::Review => "応答と差分を確認 → d 完了 / r 再修正",
+            Status::Failed | Status::Cancelled => "r 再試行の準備（未送信）",
+            Status::Done => "完了",
+            Status::Ready if state.is_none() => "e 担当を設定",
+            Status::Ready if matches!(state, Some(State::Offline | State::Failed)) => {
+                "o 担当を起動"
+            }
+            Status::Ready if state != Some(State::Idle) => "担当の待機中 · 権限やレビューを確認",
+            Status::Ready if self.approved.contains_key(id) => "承認済み・未送信 · g 実行",
+            Status::Ready if t.stage == Stage::Implement => "a 提案・実装確認 → y 承認 → g 実行",
+            Status::Ready if self.queued.contains_key(id) => "実行予約中",
+            Status::Ready => "g 実行",
+        };
+        let mut text = format!(
+            "{} · {hint}",
+            state.map_or("未登録".into(), |s| format!("{s:?}"))
+        );
+        if t.origin.is_some() {
+            text.push_str(" · b 報告案");
+        }
+        text
+    }
+    pub fn completed_report(&self, id: &str, session: &str) -> Option<String> {
+        let origin = self.rows.get(id)?.origin.as_ref()?;
+        if origin.0 != session
+            || self
+                .rows
+                .values()
+                .any(|t| t.origin.as_ref() == Some(origin) && t.status != Status::Done)
+        {
+            return None;
+        }
+        self.collect(id, session).ok()
+    }
     pub fn preview(&self, id: &str, m: &Manager) -> Result<Approval, String> {
         let t = self.rows.get(id).ok_or("タスクがありません")?;
         if t.stage != Stage::Implement || t.status != Status::Ready {
@@ -401,7 +568,16 @@ impl Tasks {
         if a.state != State::Idle || a.config.provider != Provider::Fx {
             return Err("待機中の fx が必要です".into());
         }
-        let (request, source) = crate::prop_review::Review::implementation(&t.cwd, &t.review)
+        if t.review.is_empty() {
+            return Err("提案なし · T → Enter → a で作成".into());
+        }
+        let review = Review::reopen(&t.cwd, &t.review)
+            .map_err(|e| format!("{e} · T → Enter → a で提案確認"))?;
+        review
+            .check_task(&t.id, &t.title, &t.text)
+            .map_err(|e| e.to_string())?;
+        let (request, source) = review
+            .approved_implementation(&t.cwd)
             .map_err(|e| e.to_string())?;
         let text = format!("Task {} · {}\n{}\n\n{}", t.id, t.title, t.text, request);
         let scope = json!({"task":t.value(),"config":a.config.value(),"session":a.session,"turn":a.turn+1,"generation":a.generation,"prompt":a.config.prompt(&text),"source":source});
@@ -516,6 +692,21 @@ impl Tasks {
             }
         }
         changed
+    }
+    pub fn quick_command(&mut self, op: &str, id: &str, m: &mut Manager) -> Result<String, String> {
+        let t = self.rows.get(id).ok_or("タスクがありません")?;
+        let op = match (op, t.status) {
+            ("revise", Status::Cancelled | Status::Failed) => "retry",
+            ("run", Status::Ready) if !self.queued.contains_key(id) => {
+                if t.stage == Stage::Implement && !self.approved.contains_key(id) {
+                    return Err("a で提案と実装内容を確認してください".into());
+                }
+                "run"
+            }
+            ("done" | "revise", Status::Review) | ("cancel", Status::Running) => op,
+            _ => return Err(self.next_step(id, m)),
+        };
+        self.command(&format!("{op} {id}"), m)
     }
     pub fn command(&mut self, line: &str, m: &mut Manager) -> Result<String, String> {
         let (op, rest) = line.split_once(' ').unwrap_or((line, ""));

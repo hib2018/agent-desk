@@ -3781,8 +3781,11 @@ fn screen_loop(
             }
         }
         let shortcut = !composing && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty();
-        if !composing && draft.is_none() && key.kind == KeyEventKind::Press && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && key.code == KeyCode::Char('A') && chat.is_some() && send_preview.is_none() && commit_job.is_none() {
+        if !composing && draft.is_none() && key.kind == KeyEventKind::Press && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && matches!(key.code, KeyCode::Char('A' | 'P')) && chat.is_some() && send_preview.is_none() && commit_job.is_none() {
             workspace_view = Workspace::Agents;
+            if key.code == KeyCode::Char('P') {
+                agents.key(key);
+            }
             continue;
         }
         if workspace_view == Workspace::Spec && !right_area.is_empty() && !composing

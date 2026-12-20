@@ -20,12 +20,14 @@ impl Mode {
 }
 
 pub struct Planning {
+    input: String,
     mode: Mode,
     session: String,
     roster: BTreeMap<String, Value>,
 }
 
 pub struct Plan {
+    pub input: String,
     pub mode: Mode,
     group: Option<String>,
     session: String,
@@ -48,7 +50,10 @@ pub(crate) fn planning_input(prompt: &str) -> Option<String> {
     let (skill, envelope) = prompt.split_once("\nモード: ")?;
     let legacy = skill.starts_with("---\nname: agent-desk-team\ndescription: agent-desk の親チャットで作業を分解し、登録済みの担当に割り当てる計画を提案する。\n---\n")
         && skill.ends_with("作業パス・権限・コマンド・設定を JSON に追加しない。適任者がいないときは不足を説明する。\n");
-    if skill != SKILL && !legacy {
+    let previous = SKILL
+        .split_once("- Auto で、単独で十分")
+        .map(|(old, _)| old);
+    if skill != SKILL && previous != Some(skill) && !legacy {
         return None;
     }
     let (mode, data) = envelope.split_once("\n候補: ")?;
@@ -87,6 +92,7 @@ impl Planning {
         );
         Ok((
             Self {
+                input: text.into(),
                 mode,
                 session: session.into(),
                 roster,
@@ -107,10 +113,12 @@ impl Planning {
         }
         let envelope: Value =
             serde_json::from_str(reply).map_err(|_| "計画 JSON ではないため未登録です")?;
+        let solo = self.mode == Mode::Auto && envelope == json!({"solo":true});
         let fields = envelope.as_object().ok_or("計画は JSON オブジェクトです")?;
-        if fields
-            .keys()
-            .any(|k| !matches!(k.as_str(), "agents" | "tasks"))
+        if !solo
+            && fields
+                .keys()
+                .any(|k| !matches!(k.as_str(), "agents" | "tasks"))
         {
             return Err("計画には agents と tasks のみ指定できます".into());
         }
@@ -121,10 +129,11 @@ impl Planning {
         };
         let items = array("tasks")?;
         let agents = array("agents")?;
-        if items.is_empty() && agents.is_empty() {
+        if !solo && items.is_empty() && agents.is_empty() {
             return Err("担当またはタスクが必要です".into());
         }
         let mut plan = Plan {
+            input: self.input,
             mode: self.mode,
             group: None,
             session: self.session,
@@ -236,11 +245,14 @@ impl Plan {
     pub fn has_tasks(&self) -> bool {
         !self.items.is_empty()
     }
+    pub fn solo(&self) -> bool {
+        self.items.is_empty() && self.additions.is_empty()
+    }
     pub fn registered(&self) -> bool {
         self.group.is_some()
     }
     pub fn register(&mut self, session: &str, desk: &mut Desk) -> Result<(), String> {
-        if self.registered() || self.session != session {
+        if self.solo() || self.registered() || self.session != session {
             return Err("登録対象を再確認してください".into());
         }
         let (mut pending, mut additions) = self.validate(desk)?;
@@ -269,12 +281,51 @@ impl Plan {
         self.group = Some(group);
         Ok(())
     }
-    fn commands(&self, session: &str, desk: &Desk) -> Result<Vec<String>, String> {
+    pub fn proposals(&self, desk: &Desk) -> Result<Vec<ProposalSpec>, String> {
+        self.items
+            .iter()
+            .filter(|t| t.stage == Stage::Implement && t.review.is_empty())
+            .map(|t| desk.tasks.proposal(&t.id, &desk.manager))
+            .collect()
+    }
+    pub fn linked(&mut self, proposal: &Proposal) {
+        if self.group.is_some()
+            && proposal
+                .spec
+                .origin
+                .as_ref()
+                .is_some_and(|(s, g)| s == &self.session && Some(g) == self.group.as_ref())
+            && let Some(t) = self
+                .items
+                .iter_mut()
+                .find(|t| t.value() == proposal.spec.scope)
+        {
+            t.review = proposal.review.name.clone();
+        }
+    }
+    pub fn start_owners(&self, session: &str, desk: &mut Desk) -> Result<String, String> {
+        self.check_registered(session, desk)?;
+        let mut started = Vec::new();
+        for t in &self.items {
+            let a = desk.manager.agents.get_mut(&t.agent).ok_or("担当なし")?;
+            if matches!(a.state, State::Offline | State::Failed) {
+                a.start().map_err(|e| format!("{}: {e}", t.agent))?;
+                started.push(t.agent.as_str());
+            }
+        }
+        Ok(if started.is_empty() {
+            "全担当が起動済みです".into()
+        } else {
+            format!("起動中: {} · 未送信", started.join(", "))
+        })
+    }
+    pub fn first_task(&self) -> Option<&str> {
+        self.items.first().map(|t| t.id.as_str())
+    }
+    fn check_registered(&self, session: &str, desk: &Desk) -> Result<(), String> {
         if !self.registered() || session != self.session {
             return Err("先に計画を登録してください".into());
         }
-        let mut commands = vec![];
-        let mut seen = BTreeSet::new();
         for original in &self.items {
             let id = &original.id;
             let t = desk.tasks.rows.get(id).ok_or("タスクが削除されました")?;
@@ -286,6 +337,16 @@ impl Plan {
             {
                 return Err("計画変更後は個別に実行してください".into());
             }
+        }
+        Ok(())
+    }
+    fn commands(&self, session: &str, desk: &Desk) -> Result<Vec<String>, String> {
+        self.check_registered(session, desk)?;
+        let mut commands = vec![];
+        let mut seen = BTreeSet::new();
+        for original in &self.items {
+            let id = &original.id;
+            let t = &desk.tasks.rows[id];
             if t.stage == Stage::Implement || !t.history.is_empty() {
                 continue;
             }
@@ -304,7 +365,7 @@ impl Plan {
             }
         }
         if commands.is_empty() {
-            return Err("対象なし · 担当の起動・依存・実装承認を確認".into());
+            return Err("一括実行の対象なし · o 起動 / T → Enter で個別確認".into());
         }
         Ok(commands)
     }
@@ -323,6 +384,16 @@ impl Plan {
         Ok(results.join("\n"))
     }
     pub fn display(&self, desk: &Desk) -> String {
+        if self.solo() {
+            return format!(
+                "単独対応の提案 · 元の依頼を Solo に戻します。送信は Enter で確定してください。\n\n{}",
+                self.input
+                    .lines()
+                    .map(crate::backend::terminal_text)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
         let mut rows = vec![];
         if !self.registered() && !self.additions.is_empty() {
             rows.push(format!(
@@ -364,8 +435,14 @@ impl Plan {
                 "未登録".into()
             };
             let provider = self.roster[agent]["provider"].as_str().unwrap_or_default();
+            let connection = desk
+                .manager
+                .agents
+                .get(agent)
+                .map(|a| format!(" · {:?}", a.state))
+                .unwrap_or_default();
             let mut text = format!(
-                "{id} · {state} · {} → {agent} ({provider})\n{}\n{}\n{}",
+                "{id} · {state} · {} → {agent} ({provider}{connection})\n{}\n{}\n{}",
                 original.stage.label(),
                 crate::backend::terminal_text(&original.cwd.to_string_lossy()),
                 original.title,
@@ -375,7 +452,15 @@ impl Plan {
                 text.push_str(&format!("\n依存: {}", original.depends.join(", ")));
             }
             if original.stage == Stage::Implement {
-                text.push_str(&format!("\n個別承認が必要: {}", original.review));
+                if original.review.is_empty() {
+                    text.push_str(if self.registered() {
+                        "\nT → Enter → a で提案作成"
+                    } else {
+                        "\n登録時に作業場所へ未承認の提案を作成"
+                    });
+                } else {
+                    text.push_str(&format!("\n個別承認が必要: {}", original.review));
+                }
             }
             rows.push(text);
         }

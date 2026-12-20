@@ -6,10 +6,18 @@ use crate::{
     Role,
     agents::{Config, Desk, State},
     backend::terminal_text,
-    tasks::team::{Mode, Plan, Planning},
+    tasks::{
+        Proposal, ProposalSpec, Status,
+        team::{Mode, Plan, Planning},
+    },
     worktrees,
 };
 use std::{path::PathBuf, sync::mpsc};
+
+enum ReviewResult {
+    Prepared(Vec<Result<Proposal, String>>, bool),
+    Saved(Result<String, String>),
+}
 
 #[derive(Default)]
 pub(super) struct Pane {
@@ -29,6 +37,11 @@ pub(super) struct Pane {
     page: Option<String>,
     log: bool,
     board: Option<usize>,
+    detail: Option<String>,
+    proposal: Option<Proposal>,
+    reviewing: Option<mpsc::Receiver<ReviewResult>>,
+    summary: Option<String>,
+    revising: bool,
     before_help: Option<usize>,
     scroll: usize,
     locked: bool,
@@ -59,6 +72,8 @@ impl Pane {
     }
     pub fn switch_session(&mut self, session: &str) {
         self.session = session.into();
+        self.summary = None;
+        self.revising = false;
         self.mode = Mode::Solo;
         self.planning = None;
         self.plan = None;
@@ -67,7 +82,9 @@ impl Pane {
     }
     pub fn status(&self) -> String {
         if self.plan.as_ref().is_some_and(|p| !p.registered()) {
-            format!("{:?} · 計画あり A → P", self.mode)
+            format!("{:?} · 計画あり Esc → P", self.mode)
+        } else if self.summary.is_some() {
+            "報告案あり A → b".into()
         } else if self.mode != Mode::Solo {
             format!("{:?}", self.mode)
         } else {
@@ -79,7 +96,7 @@ impl Pane {
             return Ok(text.to_owned());
         }
         if self.plan.as_ref().is_some_and(|p| !p.registered()) {
-            return Err("A → P で前の計画を登録または破棄してください".into());
+            return Err("Esc → P で前の計画を登録または破棄してください".into());
         }
         let (planning, prompt) = Planning::begin(self.mode, &self.session, text, &self.desk)?;
         self.planning = Some(planning);
@@ -97,10 +114,16 @@ impl Pane {
     pub fn report_sent_to_draft(&mut self) {
         self.plan_open = false;
         self.plan = None;
-        self.mode = Mode::Solo;
+        self.board = None;
+        self.detail = None;
+        self.page = None;
+        if !std::mem::take(&mut self.revising) {
+            self.mode = Mode::Solo;
+            self.summary = None;
+        }
     }
     pub fn active(&self) -> bool {
-        self.git.is_some() || self.desk.active()
+        self.reviewing.is_some() || self.git.is_some() || self.desk.active()
     }
     pub fn waiting(&self) -> usize {
         self.desk.waiting()
@@ -108,6 +131,21 @@ impl Pane {
     pub fn poll(&mut self) {
         if let Err(e) = self.desk.poll() {
             self.notice = format!("保存失敗: {e}");
+        }
+        if let Some(rx) = &self.reviewing {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.reviewing = None;
+                    if let Err(e) = self.review_result(result) {
+                        self.notice = terminal_text(&e);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.reviewing = None;
+                    self.notice = "提案処理が中断されました".into();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
         if self.before_help.is_none()
             && self.board.is_none()
@@ -120,6 +158,145 @@ impl Pane {
             self.page = Some(result.unwrap_or_else(|e| e));
             self.scroll = 0;
         }
+    }
+    fn review_job(&mut self, run: impl FnOnce() -> ReviewResult + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        self.reviewing = Some(rx);
+        self.notice = "提案を処理中…".into();
+        std::thread::spawn(move || {
+            let _ = tx.send(run());
+        });
+    }
+    fn prepare_reviews(&mut self, specs: Vec<ProposalSpec>, open: bool) {
+        if !specs.is_empty() {
+            self.review_job(move || {
+                ReviewResult::Prepared(specs.into_iter().map(ProposalSpec::prepare).collect(), open)
+            });
+        }
+    }
+    fn implementation(&mut self, id: &str) -> Result<(), String> {
+        let preview = self.desk.tasks.preview(id, &self.desk.manager)?;
+        self.page = Some(preview.display());
+        self.approval = Some(preview);
+        self.scroll = 0;
+        Ok(())
+    }
+    fn review_result(&mut self, result: ReviewResult) -> Result<(), String> {
+        self.notice.clear();
+        match result {
+            ReviewResult::Saved(result) => {
+                let id = result?;
+                if self.detail.as_deref() == Some(&id) {
+                    self.implementation(&id)?;
+                } else {
+                    self.notice = format!("{id} 提案保存済み · T → Enter → a で実装確認");
+                }
+            }
+            ReviewResult::Prepared(results, open) => {
+                let mut errors = vec![];
+                let mut ready = None;
+                for result in results {
+                    match result.and_then(|p| self.desk.tasks.link_proposal(&p).map(|_| p)) {
+                        Ok(p) => {
+                            if let Some(plan) = &mut self.plan {
+                                plan.linked(&p);
+                            }
+                            if open && self.detail.as_deref() == Some(p.id()) {
+                                ready = Some(p);
+                            }
+                        }
+                        Err(e) => errors.push(e),
+                    }
+                }
+                self.desk
+                    .save()
+                    .map_err(|e| format!("提案の紐付け保存失敗: {e}"))?;
+                if let Some(p) = ready {
+                    self.page = Some(p.display());
+                    self.proposal = Some(p);
+                    self.scroll = 0;
+                }
+                self.notice = if errors.is_empty() {
+                    if open {
+                        String::new()
+                    } else {
+                        "提案作成済み · T → Enter → a 確認".into()
+                    }
+                } else {
+                    terminal_text(&errors.join(" / "))
+                };
+            }
+        }
+        Ok(())
+    }
+    fn start_owner(&mut self, id: &str) -> Result<(), String> {
+        let owner = self.desk.tasks.owner(id)?;
+        self.desk
+            .manager
+            .agents
+            .get_mut(owner)
+            .ok_or("担当が未登録です")?
+            .start()?;
+        self.selected = owner.to_owned();
+        Ok(())
+    }
+    fn edit_task(&mut self, id: String) -> Result<(), String> {
+        let draft = self.desk.tasks.draft(&id)?;
+        self.detail = None;
+        self.page = None;
+        self.board = None;
+        self.begin('t', &draft);
+        self.editing_task = Some(id);
+        Ok(())
+    }
+    fn task_action(&mut self, key: KeyCode, id: &str) -> Result<(), String> {
+        let op = match key {
+            KeyCode::Char('a') => {
+                self.desk.tasks.ready_to_review(id, &self.desk.manager)?;
+                let spec = self.desk.tasks.proposal(id, &self.desk.manager)?;
+                if self.implementation(id).is_err() {
+                    self.prepare_reviews(vec![spec], true);
+                }
+                return Ok(());
+            }
+            KeyCode::Char('o') => return self.start_owner(id),
+            KeyCode::Char('e') => return self.edit_task(id.into()),
+            KeyCode::Char('b') => {
+                self.collect(id)?;
+                return Ok(());
+            }
+            KeyCode::Char('g') => "run",
+            KeyCode::Char('x') => "cancel",
+            KeyCode::Char('d') => "done",
+            KeyCode::Char('r') => "revise",
+            _ => return Ok(()),
+        };
+        self.notice = self
+            .desk
+            .tasks
+            .quick_command(op, id, &mut self.desk.manager)?;
+        self.desk
+            .save()
+            .map_err(|e| format!("操作後の保存失敗: {e}"))?;
+        if op == "run" {
+            self.notice.clear();
+        }
+        self.completed(id);
+        self.scroll = 0;
+        Ok(())
+    }
+    fn completed(&mut self, id: &str) {
+        if let Some(draft) = self.desk.tasks.completed_report(id, &self.session) {
+            self.summary = Some(draft);
+            self.notice.push_str(" · b 報告案を確認");
+        }
+    }
+    fn collect(&mut self, id: &str) -> Result<(), String> {
+        if self.plan.as_ref().is_some_and(|p| !p.registered()) {
+            return Err("P で計画を確認してください".into());
+        }
+        self.report = Some(self.desk.tasks.collect(id, &self.session)?);
+        Ok(())
     }
     fn job(
         &mut self,
@@ -152,7 +329,8 @@ impl Pane {
         self.scroll = 0;
     }
     fn submit(&mut self, mode: char) -> Result<(), String> {
-        let text = self.input.text.trim();
+        let input = self.input.text.clone();
+        let text = input.trim();
         match mode {
             '+' | 'e' => {
                 let v = serde_json::from_str(text).map_err(|e| e.to_string())?;
@@ -180,19 +358,8 @@ impl Pane {
                 self.desk.tasks.put(value, &self.desk.manager)?;
                 self.notice = "タスク保存".into();
             }
-            ':' if text.starts_with("collect ") => {
-                if self.plan.as_ref().is_some_and(|p| !p.registered()) {
-                    return Err("P で計画を確認してください".into());
-                }
-                self.report = Some(self.desk.tasks.collect(&text[8..], &self.session)?);
-            }
-            ':' if text.starts_with("edit ") => {
-                let id = text[5..].to_owned();
-                let draft = self.desk.tasks.draft(&id)?;
-                self.begin('t', &draft);
-                self.editing_task = Some(id);
-                return Ok(());
-            }
+            ':' if text.starts_with("collect ") => self.collect(&text[8..])?,
+            ':' if text.starts_with("edit ") => return self.edit_task(text[5..].to_owned()),
             ':' if text.starts_with("show ") => {
                 self.page = Some(
                     self.desk
@@ -215,9 +382,7 @@ impl Pane {
                 if self.git.is_some() {
                     return Err("Git 完了後に確認してください".into());
                 }
-                let preview = self.desk.tasks.preview(&text[8..], &self.desk.manager)?;
-                self.page = Some(preview.display());
-                self.approval = Some(preview);
+                self.implementation(&text[8..])?;
             }
             ':' if text.starts_with("delegate ") => {
                 let draft = self.desk.tasks.delegate(&text[9..], &self.desk.manager)?;
@@ -230,7 +395,15 @@ impl Pane {
                 self.begin('i', &body);
                 return Ok(());
             }
-            ':' => self.notice = self.desk.tasks.command(text, &mut self.desk.manager)?,
+            ':' => {
+                self.notice = self.desk.tasks.command(text, &mut self.desk.manager)?;
+                if let Some(id) = text
+                    .strip_prefix("done ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                {
+                    self.completed(id);
+                }
+            }
             'i' => self.desk.manager.send(&self.selected, text)?,
             'p' => {
                 let a = self
@@ -299,6 +472,10 @@ impl Pane {
         if self.locked {
             return key.code == KeyCode::Esc;
         }
+        if self.reviewing.is_some() && key.code != KeyCode::Esc {
+            return false;
+        }
+        self.revising = false;
         self.notice.clear();
         match self.apply(key) {
             Ok(exit) => exit,
@@ -345,9 +522,18 @@ impl Pane {
                 KeyCode::Char('k') | KeyCode::Up => *index = index.saturating_sub(1),
                 KeyCode::PageDown => *index = (*index + 6).min(last),
                 KeyCode::PageUp => *index = index.saturating_sub(6),
+                KeyCode::Char('o') if !tasks.is_empty() => {
+                    let id = tasks[*index].id.clone();
+                    self.start_owner(&id)?;
+                }
+                KeyCode::Char('e') if !tasks.is_empty() => {
+                    let id = tasks[*index].id.clone();
+                    self.edit_task(id)?;
+                }
                 KeyCode::Char('v') => self.page = Some(self.desk.tasks.list()),
                 KeyCode::Enter if !tasks.is_empty() => {
-                    self.page = Some(self.desk.tasks.detail(&tasks[*index].id)?)
+                    self.detail = Some(tasks[*index].id.clone());
+                    self.page = Some(String::new());
                 }
                 _ => {}
             }
@@ -359,15 +545,17 @@ impl Pane {
                 KeyCode::Esc | KeyCode::Char('?') if self.before_help.is_some() => {
                     self.scroll = self.before_help.take().unwrap_or_default();
                 }
-                KeyCode::Char('y' | 'g' | 'b' | 'n') if self.plan_open => {
+                KeyCode::Char('y' | 'g' | 'b' | 'n' | 'e' | 'o' | 'T') if self.plan_open => {
                     let plan = self.plan.as_mut().ok_or("計画なし")?;
                     match key.code {
+                        KeyCode::Char('y') if plan.solo() => {
+                            self.report = Some(plan.input.clone());
+                        }
                         KeyCode::Char('y') if !plan.registered() => {
                             plan.register(&self.session, &mut self.desk)?;
                             if let Some(id) = plan.first_new_agent() {
                                 self.selected = id.into();
-                                self.notice =
-                                    "登録済み · 未起動 · Esc → j/k で選択 → o 起動".into();
+                                self.notice = "登録済み · 未起動 · o 一括起動".into();
                             } else {
                                 self.notice = "登録済み · 未送信".into();
                             }
@@ -375,7 +563,27 @@ impl Pane {
                                 self.plan_open = false;
                                 self.plan = None;
                                 self.notice = "担当を登録済み · j/k 選択 · o 起動".into();
+                            } else {
+                                let specs = plan.proposals(&self.desk)?;
+                                self.prepare_reviews(specs, false);
                             }
+                        }
+                        KeyCode::Char('e') if !plan.registered() => {
+                            self.report = Some(plan.input.clone());
+                            self.revising = true;
+                        }
+                        KeyCode::Char('o') if plan.registered() => {
+                            self.notice = plan.start_owners(&self.session, &mut self.desk)?
+                        }
+                        KeyCode::Char('T') if plan.registered() => {
+                            let tasks = self.desk.tasks.board();
+                            self.board = Some(
+                                tasks
+                                    .iter()
+                                    .position(|t| Some(t.id.as_str()) == plan.first_task())
+                                    .unwrap_or(0),
+                            );
+                            self.plan_open = false;
                         }
                         KeyCode::Char('g') if plan.registered() => {
                             self.notice = plan.launch(&self.session, &mut self.desk)?
@@ -392,17 +600,42 @@ impl Pane {
                     }
                     self.scroll = 0;
                 }
+                KeyCode::Esc
+                    if self.detail.is_some()
+                        && (self.proposal.is_some() || self.approval.is_some()) =>
+                {
+                    self.proposal = None;
+                    self.approval = None;
+                    self.page = Some(String::new());
+                    self.scroll = 0;
+                }
                 KeyCode::Esc => {
+                    self.detail = None;
                     self.plan_open = false;
                     self.page = None;
                     self.log = false;
                     self.scroll = 0;
                     self.approval = None;
                 }
+                KeyCode::Char('y') if self.proposal.is_some() => {
+                    let p = self.proposal.take().unwrap();
+                    self.page = Some(String::new());
+                    self.scroll = 0;
+                    self.review_job(move || ReviewResult::Saved(p.save_approved()));
+                }
                 KeyCode::Char('y') if self.approval.is_some() => {
                     self.desk.tasks.approve(self.approval.take().unwrap());
-                    self.page = None;
+                    self.page = self.detail.as_ref().map(|_| String::new());
+                    self.scroll = 0;
                     self.notice = "承認済み・未送信".into();
+                }
+                KeyCode::Char('a' | 'o' | 'e' | 'g' | 'x' | 'd' | 'r' | 'b')
+                    if self.detail.is_some()
+                        && self.proposal.is_none()
+                        && self.approval.is_none() =>
+                {
+                    let id = self.detail.clone().unwrap();
+                    self.task_action(key.code, &id)?;
                 }
                 KeyCode::Char('j') | KeyCode::Down => self.scroll += 1,
                 KeyCode::Char('k') | KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
@@ -447,6 +680,12 @@ impl Pane {
                     Mode::Auto => "Auto · 必要時のみ計画。担当 ID・役割・工程を共有",
                 }
                 .into();
+            }
+            KeyCode::Char('b') if self.summary.is_some() => {
+                if self.plan.as_ref().is_some_and(|p| !p.registered()) {
+                    return Err("P で計画を確認してください".into());
+                }
+                self.report = self.summary.clone();
             }
             KeyCode::Char('P') => {
                 if self.planning.is_some() {
@@ -571,7 +810,9 @@ impl Pane {
             if self.plan_open
                 && let Some(plan) = &self.plan
             {
-                let label = if !plan.registered() {
+                let label = if plan.solo() {
+                    "y Solo 下書き · n 破棄"
+                } else if !plan.registered() {
                     if plan.first_new_agent().is_some() {
                         "y 新規担当を含め一括登録 · n 破棄"
                     } else {
@@ -589,10 +830,39 @@ impl Pane {
                             .map(|l| l.style(Style::default().fg(Color::Yellow))),
                     );
                 }
+                rows.extend(panel_lines(
+                    if plan.registered() {
+                        "o 一括起動 · T タスク選択"
+                    } else {
+                        "e 依頼を修正（下書きに戻す）"
+                    },
+                    w,
+                ));
                 rows.extend(panel_lines(&plan.display(&self.desk), w));
             } else if self.before_help.is_some() {
                 guide(&mut rows, w, true);
             } else if let Some(text) = &self.page {
+                if !self.notice.is_empty() {
+                    rows.extend(
+                        panel_lines(&self.notice, w)
+                            .map(|l| l.style(Style::default().fg(Color::Yellow))),
+                    );
+                }
+                let detail;
+                let text = if let Some(id) = &self.detail
+                    && self.approval.is_none()
+                    && self.proposal.is_none()
+                {
+                    let tasks = &self.desk.tasks;
+                    rows.extend(
+                        panel_lines(&tasks.next_step(id, &self.desk.manager), w)
+                            .map(|l| l.style(Style::default().fg(Color::Cyan))),
+                    );
+                    detail = tasks.detail(id).unwrap_or_else(|e| e);
+                    &detail
+                } else {
+                    text
+                };
                 for line in text.split('\n') {
                     rows.extend(panel_lines(&terminal_text(line), w));
                 }
@@ -606,7 +876,6 @@ impl Pane {
             self.scroll = self.scroll.min(rows.len().saturating_sub(h));
             rows.drain(..self.scroll);
         } else if let Some(index) = self.board {
-            use crate::tasks::Status;
             let tasks = self.desk.tasks.board();
             super::section_heading(
                 &mut rows,
@@ -614,6 +883,18 @@ impl Pane {
                 Color::Cyan,
                 &format!("{} 件 · Enter 詳細 · v 全履歴", tasks.len()),
             );
+            if !self.notice.is_empty() {
+                rows.extend(panel_lines(&self.notice, w));
+            }
+            if let Some(t) = tasks.get(index) {
+                rows.extend(panel_lines(
+                    &format!(
+                        "Enter → {}",
+                        self.desk.tasks.next_step(&t.id, &self.desk.manager)
+                    ),
+                    w,
+                ));
+            }
             if tasks.is_empty() {
                 rows.extend(panel_lines("タスクなし · Esc → t で登録", w));
             }
@@ -855,7 +1136,7 @@ const TASK_EXAMPLE: &str =
 fn guide(rows: &mut Vec<Line<'static>>, width: usize, full: bool) {
     super::section_heading(rows, width, Color::Cyan, "最初のエージェント");
     rows.extend(panel_lines(
-        "自動提案: m → Esc → i で依頼 → Esc → A → P で確認 → y 登録\n手動で追加する場合:",
+        "自動提案: m → Esc → i で依頼 → Esc → P で確認 → y 登録\n手動で追加する場合:",
         width,
     ));
     rows.extend(panel_lines(
@@ -880,11 +1161,12 @@ cwd は作業場所。省略時は起動場所です。
         "m で Solo → Team → Auto を切替。Solo は通常通り。
 Team は分担案、Auto は必要なときだけ提案。
 担当 ID・役割・工程・状態を親に共有します。
-Esc → i で依頼 → 応答後 Esc → A → P
-不足する担当も提案します。y 一括登録 · n 破棄
-新規担当は Esc → j/k → o で起動。P → g 非実装を実行
+Esc → i で依頼 → 応答後 Esc → P
+不足する担当も提案します。y 一括登録 · e 修正 · n 破棄
+Auto の単独提案は y で Solo 下書きへ（未送信）。
+登録後 o 担当を一括起動 · T 一覧 · g 非実装を実行
 Auto の g は Pi / Sakana のみ一度実行予約。
-実装は個別承認が必要です。
+実装は登録時に未承認の提案を作成します。
 b で完了結果を親の下書きへ。確認後 Enter。
 :collect ID で以前の計画も同じ親に集約。",
         width,
@@ -908,6 +1190,10 @@ L 並列上限 1〜16 · S セッション一覧 · a ログ",
     rows.extend(panel_lines(TASK_EXAMPLE, width));
     rows.extend(panel_lines(
         "T 一覧 → Enter 詳細 / v 全履歴 · Esc 戻る
+詳細: o 起動 · e 編集 · g 実行 · x 中止
+実装: a → 提案を確認し y → 実装確認で y → g 送信
+Review: d 完了 / r 再修正 · b 親への報告案
+失敗・中止: r で再試行の準備。自動送信しません。
 : を押してコマンドを入力 → Enter
 :run check    Ready の作業を開始
 :show check   応答・差分・確認結果を表示
@@ -931,12 +1217,15 @@ Review になったら次のどちらかを選択
         width,
     ));
     super::section_heading(rows, width, Color::Magenta, "作業場所・実装レビュー");
-    rows.extend(panel_lines("w worktree と変更を確認 · d 直近ターンの差分
+    rows.extend(panel_lines(
+        "w worktree と変更を確認 · d 直近ターンの差分
 W ブランチ名 新規ディレクトリ名 → Enter → y で作成
 並列で書き込む場合は担当ごとに別の cwd を指定。
-実装は fx のみ。対象の作業場所で通常画面の r から提案を全件承認し、タスクの stage に実装、review に提案 ID を指定。
+実装は fx のみ。T → Enter → a で提案作成・確認。既存の承認済み提案は review に ID を指定可能。
 :approve ID → 内容確認 → y で承認（未送信）
-:run ID で開始。提案変更後は再承認が必要です。", width));
+:run ID で開始。提案変更後は再承認が必要です。",
+        width,
+    ));
 }
 
 // 末尾基準のスクロールなので、表示範囲より古い発言は折り返さない。
