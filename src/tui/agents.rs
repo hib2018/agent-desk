@@ -8,7 +8,7 @@ use crate::{
     backend::terminal_text,
     tasks::{
         Proposal, ProposalSpec, Status,
-        team::{Mode, Plan, Planning},
+        team::{Mode, Plan, Planning, Run},
     },
     worktrees,
 };
@@ -17,6 +17,16 @@ use std::{path::PathBuf, sync::mpsc};
 enum ReviewResult {
     Prepared(Vec<Result<Proposal, String>>, bool),
     Saved(Result<String, String>),
+    Batch(Result<Vec<Proposal>, String>),
+    BatchSaved(Result<(), String>),
+}
+
+enum AutoStep {
+    Proposals(Vec<Proposal>),
+    Confirm(Run),
+    Armed(Run),
+    Running(Run),
+    Stopped(String),
 }
 
 #[derive(Default)]
@@ -27,6 +37,7 @@ pub(super) struct Pane {
     planning: Option<Planning>,
     plan: Option<Plan>,
     plan_open: bool,
+    auto: Option<AutoStep>,
     pub report: Option<String>,
     selected: String,
     edit: Option<char>,
@@ -71,6 +82,7 @@ impl Pane {
         }
     }
     pub fn switch_session(&mut self, session: &str) {
+        self.auto = None;
         self.session = session.into();
         self.summary = None;
         self.revising = false;
@@ -81,6 +93,15 @@ impl Pane {
         self.report = None;
     }
     pub fn status(&self) -> String {
+        if let Some(step) = &self.auto {
+            return match step {
+                AutoStep::Running(r) if r.paused => "一時停止 · Esc → P",
+                AutoStep::Running(_) => "自律実行中 · Esc → P",
+                AutoStep::Stopped(_) => "自律実行停止 · Esc → P",
+                _ => "実行確認 · Esc → P",
+            }
+            .into();
+        }
         if self.plan.as_ref().is_some_and(|p| !p.registered()) {
             format!("{:?} · 計画あり Esc → P", self.mode)
         } else if self.summary.is_some() {
@@ -92,6 +113,9 @@ impl Pane {
         }
     }
     pub fn prepare(&mut self, text: &str) -> Result<String, String> {
+        if self.auto.is_some() || self.reviewing.is_some() {
+            return Err("Esc → P で自律実行の状態を確認してください".into());
+        }
         if self.mode == Mode::Solo {
             return Ok(text.to_owned());
         }
@@ -131,6 +155,22 @@ impl Pane {
     pub fn poll(&mut self) {
         if let Err(e) = self.desk.poll() {
             self.notice = format!("保存失敗: {e}");
+            if self.auto.is_some() {
+                self.auto = Some(AutoStep::Stopped(self.notice.clone()));
+            }
+        } else if let (Some(AutoStep::Running(run)), Some(plan)) = (&mut self.auto, &self.plan) {
+            match run.tick(plan, &self.session, &mut self.desk) {
+                Ok(true) => {
+                    self.auto = None;
+                    self.summary = plan.report(&self.desk, &self.session).ok();
+                    self.notice = "全件完了 · 報告案あり · b 下書き".into();
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.auto = Some(AutoStep::Stopped(terminal_text(&e)));
+                    self.scroll = 0;
+                }
+            }
         }
         if let Some(rx) = &self.reviewing {
             match rx.try_recv() {
@@ -184,6 +224,22 @@ impl Pane {
     fn review_result(&mut self, result: ReviewResult) -> Result<(), String> {
         self.notice.clear();
         match result {
+            ReviewResult::Batch(result) => {
+                let proposals = result?;
+                if self.plan_open && self.plan.is_some() {
+                    self.auto = Some(AutoStep::Proposals(proposals));
+                }
+            }
+            ReviewResult::BatchSaved(result) => {
+                result?;
+                if self.plan_open
+                    && let Some(plan) = &self.plan
+                {
+                    self.auto = Some(AutoStep::Confirm(
+                        plan.preview_run(&self.session, &self.desk)?,
+                    ));
+                }
+            }
             ReviewResult::Saved(result) => {
                 let id = result?;
                 if self.detail.as_deref() == Some(&id) {
@@ -292,6 +348,9 @@ impl Pane {
         }
     }
     fn collect(&mut self, id: &str) -> Result<(), String> {
+        if self.auto.is_some() {
+            return Err("P で自律実行を終了してください".into());
+        }
         if self.plan.as_ref().is_some_and(|p| !p.registered()) {
             return Err("P で計画を確認してください".into());
         }
@@ -545,7 +604,80 @@ impl Pane {
                 KeyCode::Esc | KeyCode::Char('?') if self.before_help.is_some() => {
                     self.scroll = self.before_help.take().unwrap_or_default();
                 }
+                KeyCode::Esc
+                    if self.plan_open
+                        && matches!(
+                            self.auto,
+                            Some(
+                                AutoStep::Proposals(_) | AutoStep::Confirm(_) | AutoStep::Armed(_)
+                            )
+                        ) =>
+                {
+                    self.auto = None;
+                    self.scroll = 0;
+                }
+                KeyCode::Char('a' | 'y' | 'g' | 'p' | 'x')
+                    if self.plan_open
+                        && (self.auto.is_some() || key.code == KeyCode::Char('a')) =>
+                {
+                    let plan = self.plan.as_ref().ok_or("計画なし")?;
+                    match (key.code, self.auto.take()) {
+                        (KeyCode::Char('a'), None) => {
+                            if self.planning.is_some() {
+                                return Err("親が計画中です".into());
+                            }
+                            let specs = plan.batch(&self.session, &self.desk)?;
+                            if specs.is_empty() {
+                                self.auto = Some(AutoStep::Confirm(
+                                    plan.preview_run(&self.session, &self.desk)?,
+                                ));
+                            } else {
+                                self.review_job(move || {
+                                    ReviewResult::Batch(
+                                        specs.into_iter().map(ProposalSpec::prepare).collect(),
+                                    )
+                                });
+                            }
+                        }
+                        (KeyCode::Char('y'), Some(AutoStep::Proposals(items))) => {
+                            plan.batch(&self.session, &self.desk)?;
+                            self.review_job(move || {
+                                ReviewResult::BatchSaved(
+                                    items
+                                        .into_iter()
+                                        .try_for_each(|p| p.save_approved().map(|_| ())),
+                                )
+                            });
+                        }
+                        (KeyCode::Char('y'), Some(AutoStep::Confirm(r))) => {
+                            self.auto = Some(AutoStep::Armed(r))
+                        }
+                        (KeyCode::Char('g'), Some(AutoStep::Armed(r))) => {
+                            self.auto = Some(AutoStep::Running(r))
+                        }
+                        (KeyCode::Char('p'), Some(AutoStep::Running(mut r))) => {
+                            r.paused = !r.paused;
+                            self.auto = Some(AutoStep::Running(r));
+                        }
+                        (KeyCode::Char('x'), Some(AutoStep::Running(r))) => {
+                            r.cancel(&mut self.desk)?;
+                            self.notice = "自律実行を中止 · T で確認".into();
+                        }
+                        (KeyCode::Char('x'), _) => {}
+                        (_, other) => self.auto = other,
+                    }
+                    self.scroll = 0;
+                }
                 KeyCode::Char('y' | 'g' | 'b' | 'n' | 'e' | 'o' | 'T') if self.plan_open => {
+                    if self.auto.is_some()
+                        && (key.code != KeyCode::Char('T')
+                            || !matches!(
+                                self.auto,
+                                Some(AutoStep::Running(_) | AutoStep::Stopped(_))
+                            ))
+                    {
+                        return Ok(false);
+                    }
                     let plan = self.plan.as_mut().ok_or("計画なし")?;
                     match key.code {
                         KeyCode::Char('y') if plan.solo() => {
@@ -669,7 +801,10 @@ impl Pane {
                 self.before_help = Some(std::mem::take(&mut self.scroll));
             }
             KeyCode::Char('m') => {
-                if self.planning.is_some() || self.plan.as_ref().is_some_and(|p| !p.registered()) {
+                if self.auto.is_some()
+                    || self.planning.is_some()
+                    || self.plan.as_ref().is_some_and(|p| !p.registered())
+                {
                     return Err("計画の確認後に切り替えてください".into());
                 }
                 self.mode = self.mode.next();
@@ -681,7 +816,7 @@ impl Pane {
                 }
                 .into();
             }
-            KeyCode::Char('b') if self.summary.is_some() => {
+            KeyCode::Char('b') if self.summary.is_some() && self.auto.is_none() => {
                 if self.plan.as_ref().is_some_and(|p| !p.registered()) {
                     return Err("P で計画を確認してください".into());
                 }
@@ -810,7 +945,17 @@ impl Pane {
             if self.plan_open
                 && let Some(plan) = &self.plan
             {
-                let label = if plan.solo() {
+                let label = if let Some(step) = &self.auto {
+                    match step {
+                        AutoStep::Proposals(_) => "一括提案確認 · y 全提案を承認 · Esc 保留",
+                        AutoStep::Confirm(_) => "自律実行確認 · y 全件承認のみ · Esc 保留",
+                        AutoStep::Armed(_) => "自律実行を承認済み · g 開始 · Esc 解除",
+                        AutoStep::Running(r) if r.paused => "一時停止 · p 再開 · x 中止 · T 詳細",
+                        AutoStep::Running(_) if self.waiting() > 0 => "権限待ち · Esc → ! → p 確認",
+                        AutoStep::Running(_) => "自律実行中 · p 一時停止 · x 中止 · T 詳細",
+                        AutoStep::Stopped(_) => "自律実行停止 · T 詳細 · x 解除",
+                    }
+                } else if plan.solo() {
                     "y Solo 下書き · n 破棄"
                 } else if !plan.registered() {
                     if plan.first_new_agent().is_some() {
@@ -830,15 +975,39 @@ impl Pane {
                             .map(|l| l.style(Style::default().fg(Color::Yellow))),
                     );
                 }
+                if let Some(step) = &self.auto {
+                    let text = match step {
+                        AutoStep::Proposals(ps) => ps
+                            .iter()
+                            .map(Proposal::display)
+                            .collect::<Vec<_>>()
+                            .join("\n\n"),
+                        AutoStep::Confirm(r) => format!(
+                            "依存順に各1回送信。成功報告で自動完了、実装は別担当の検証成功後に完了。失敗時は後続停止。\n{}",
+                            r.display()
+                        ),
+                        AutoStep::Stopped(e) => e.clone(),
+                        _ => String::new(),
+                    };
+                    for line in text.lines() {
+                        rows.extend(panel_lines(&terminal_text(line), w));
+                    }
+                } else {
+                    rows.extend(panel_lines(
+                        if plan.registered() && plan.mode == Mode::Auto {
+                            "o 一括起動 · a 自律実行（fx） · T 詳細"
+                        } else if plan.registered() {
+                            "o 一括起動 · T タスク選択"
+                        } else {
+                            "e 依頼を修正（下書きに戻す）"
+                        },
+                        w,
+                    ));
+                }
                 rows.extend(panel_lines(
-                    if plan.registered() {
-                        "o 一括起動 · T タスク選択"
-                    } else {
-                        "e 依頼を修正（下書きに戻す）"
-                    },
+                    &plan.display(&self.desk, self.auto.is_some()),
                     w,
                 ));
-                rows.extend(panel_lines(&plan.display(&self.desk), w));
             } else if self.before_help.is_some() {
                 guide(&mut rows, w, true);
             } else if let Some(text) = &self.page {
@@ -1165,7 +1334,9 @@ Esc → i で依頼 → 応答後 Esc → P
 不足する担当も提案します。y 一括登録 · e 修正 · n 破棄
 Auto の単独提案は y で Solo 下書きへ（未送信）。
 登録後 o 担当を一括起動 · T 一覧 · g 非実装を実行
-Auto の g は Pi / Sakana のみ一度実行予約。
+Auto の通常 g は Pi / Sakana のみ一度実行予約。
+fx 自律実行: o → a → 提案と送信内容を各 y → g。
+p 次の送信を一時停止・再開 · x 中止 · T 詳細。
 実装は登録時に未承認の提案を作成します。
 b で完了結果を親の下書きへ。確認後 Enter。
 :collect ID で以前の計画も同じ親に集約。",

@@ -1,5 +1,7 @@
+mod auto;
 use super::*;
 use crate::agents::{Config, Desk};
+pub use auto::Run;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -53,7 +55,8 @@ pub(crate) fn planning_input(prompt: &str) -> Option<String> {
     let previous = SKILL
         .split_once("- Auto で、単独で十分")
         .map(|(old, _)| old);
-    if skill != SKILL && previous != Some(skill) && !legacy {
+    let before_run = SKILL.split_once("- Auto 自律実行用").map(|(old, _)| old);
+    if skill != SKILL && before_run != Some(skill) && previous != Some(skill) && !legacy {
         return None;
     }
     let (mode, data) = envelope.split_once("\n候補: ")?;
@@ -383,7 +386,7 @@ impl Plan {
             .map_err(|e| format!("実行操作後の保存失敗: {e}"))?;
         Ok(results.join("\n"))
     }
-    pub fn display(&self, desk: &Desk) -> String {
+    pub fn display(&self, desk: &Desk, autonomous: bool) -> String {
         if self.solo() {
             return format!(
                 "単独対応の提案 · 元の依頼を Solo に戻します。送信は Enter で確定してください。\n\n{}",
@@ -412,7 +415,7 @@ impl Plan {
                 ));
             }
         }
-        if self.registered() {
+        if self.registered() && !autonomous {
             match self.commands(&self.session, desk) {
                 Ok(cmds) => rows.push(format!("g の対象: {}", cmds.join(" / "))),
                 Err(e) => rows.push(e),
@@ -459,7 +462,7 @@ impl Plan {
                         "\n登録時に作業場所へ未承認の提案を作成"
                     });
                 } else {
-                    text.push_str(&format!("\n個別承認が必要: {}", original.review));
+                    text.push_str(&format!("\n提案: {}", original.review));
                 }
             }
             rows.push(text);
@@ -547,7 +550,7 @@ mod tests {
         let a = json!({"id":"inspect","provider":"Pi","role":"構成調査"});
         let t = task("scan", "inspect");
         let mut plan = propose(&d, json!({"agents":[a],"tasks":[t]})).unwrap();
-        assert!(plan.display(&d).contains("構成調査"));
+        assert!(plan.display(&d, false).contains("構成調査"));
         assert!(d.manager.agents.is_empty());
         assert!(!propose(&d, json!({"agents":[a]})).unwrap().has_tasks());
         for (key, bad) in [
@@ -623,6 +626,39 @@ mod tests {
             .clear();
         assert!(plan.register("parent", &mut d).is_err());
         assert!(d.tasks.rows.is_empty());
+    }
+    #[test]
+    fn auto_requires_fresh_independent_agents_and_bound_session() {
+        for (items, valid) in [
+            (vec![task("a", "dev")], true),
+            (vec![task("a", "reader")], false),
+            (vec![task("a", "dev"), task("b", "dev")], false),
+            (
+                vec![json!({"id":"a","agent":"dev","stage":"実装","title":"作業","text":"変更"})],
+                false,
+            ),
+        ] {
+            let mut d = desk();
+            for a in d.manager.agents.values_mut() {
+                a.session = a.config.id.clone();
+            }
+            let mut p = parse(&d, Mode::Auto, items).unwrap();
+            d.tasks = p.validate(&d).unwrap().0;
+            p.group = Some("group".into());
+            for t in d.tasks.rows.values_mut() {
+                t.origin = Some(("parent".into(), "group".into()));
+            }
+            assert!(p.preview_run("other", &d).is_err());
+            let result = p.preview_run("parent", &d);
+            assert_eq!(result.is_ok(), valid);
+            if let Ok(mut run) = result {
+                run.paused = true;
+                assert!(!run.tick(&p, "parent", &mut d).unwrap());
+                d.manager.agents.get_mut("dev").unwrap().generation += 1;
+                assert!(run.tick(&p, "parent", &mut d).is_err());
+                assert_eq!(d.manager.agents["dev"].turn, 0);
+            }
+        }
     }
     #[test]
     fn batch_respects_auto_scope_dependencies_and_implementation_gate() {

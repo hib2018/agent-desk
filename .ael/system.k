@@ -106,7 +106,7 @@ ael.Component("agent_management") {
     preserves = [ref.invariant("agent_isolation"), ref.invariant("task_execution_gate")]
 }
 impl.Bind(ref.component("agent_management")) {
-    owns = [impl.glob("src/agents.rs"), impl.glob("src/worker.rs"), impl.glob("src/tasks.rs"), impl.glob("src/tasks/team.rs"), impl.glob("src/worktrees.rs")]
+    owns = [impl.glob("src/agents.rs"), impl.glob("src/worker.rs"), impl.glob("src/tasks.rs"), impl.glob("src/tasks/team.rs"), impl.glob("src/tasks/team/auto.rs"), impl.glob("src/worktrees.rs")]
 }
 ael.Invariant("agent_isolation") {
     title = "作業場所と権限要求の分離"
@@ -117,7 +117,7 @@ ael.Invariant("agent_isolation") {
 ael.Invariant("task_execution_gate") {
     title = "割り当てと送信の分離"
     category = "safety"
-    statement = "割り当てや復元だけでは実行せず、実装タスクは担当・作業場所・セッションと全件承認済みの提案を送信前に再照合する。再接続時もレビュー待ちの担当に次の作業を送らない。親が提案した新規担当とタスクは全件検証し、確認後のみ一括登録する。既存担当は上書きせず、登録、一括起動、実行を分離する。登録後に生成する実装提案は未承認とし、内容の一致を確かめて提案承認・実装承認・送信を別操作にする。Auto の予約は Pi・Sakana の非実装のみとし、単独対応への切替や完了時の集約結果は元の親への下書きに留める。"
+    statement = "割り当てや復元だけでは実行せず、実装タスクは担当・作業場所・セッションと全件承認済みの提案を送信前に再照合する。再接続時もレビュー待ちの担当に次の作業を送らない。親が提案した新規担当とタスクは全件検証し、確認後のみ一括登録する。既存担当は上書きせず、登録、一括起動、実行を分離する。登録後に生成する実装提案は未承認とし、内容の一致を確かめて提案承認・実装承認・送信を別操作にする。通常予約は Pi・Sakana の非実装に限定する。Auto 自律実行は別途承認された計画の fx 各担当の次の一回に限定し、実装は同一作業場所の独立検証成功まで完了させない。失敗・承認範囲変更・再起動で後続を自動送信しない。単独対応や集約結果は元の親への下書きに留める。"
     scope = [ref.component("agent_management"), ref.component("terminal_ui")]
 }
 impl.Bind(ref.invariant("agent_isolation")) { verified_by = [impl.file("tests/agents_pty.py")] }
