@@ -954,3 +954,21 @@ fn history_keeps_wrapped_tail_in_order() {
         ]
     );
 }
+
+#[test]
+fn help_scroll_is_separate_from_chat_and_text_entry() {
+    let mut pane = Pane {
+        scroll: 7,
+        ..Pane::default()
+    };
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    assert!(!pane.key(key('?')));
+    assert!(!pane.key(key('j')));
+    assert_eq!(pane.scroll, 1);
+    assert!(!pane.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    assert_eq!(pane.scroll, 7);
+    pane.begin('i', "");
+    assert!(!pane.key(key('?')));
+    assert_eq!(pane.input.text, "?");
+    assert!(pane.before_help.is_none());
+}

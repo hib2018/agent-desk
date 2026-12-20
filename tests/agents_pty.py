@@ -78,6 +78,22 @@ for line in sys.stdin:
             assert answer == {'jsonrpc': '2.0', 'id': 'permission-1',
                 'result': {'outcome': {'outcome': 'selected', 'optionId': 'allow'}}}, answer
             update('PermissionAccepted')
+        elif 'TeamFixture' in text and 'agent-desk-team' in text:
+            update(json.dumps({'tasks': [
+                dict(id='scan', title='Check', agent='left', text='ScanChild', stage='調査'),
+                dict(id='audit', title='Audit', agent='right', text='AuditChild', stage='検証'),
+            ]}, ensure_ascii=False))
+        elif 'ReadonlyFixture' in text and 'agent-desk-team' in text:
+            update(json.dumps({'tasks': [
+                dict(id='safe', title='Check', agent='verify', text='ReadOnlyChild', stage='検証'),
+                dict(id='write', title='Implement', agent='right', text='NoWriteChild', stage='実装'),
+            ]}, ensure_ascii=False))
+        elif 'AutoFixture' in text:
+            update('AutoNaturalReply')
+        elif 'ScanChild' in text:
+            update('ScanResult')
+        elif 'AuditChild' in text:
+            update('AuditResult')
         elif text == 'gated':
             update('WaitingForGate')
             gate = cwd / f'{session}.release'
@@ -523,10 +539,18 @@ def test_panel(executable):
             send(b'\x1b[5~' * 10)
             wait_for('RightAfterFailure')
             send(b'T')
+            wait_for('TASKS', 'cutoff · Ready', 'build · Done', absent='PartialText')
+            send(b'\r')
+            wait_for('cutoff · Ready', 'PartialText')
+            send(b'\x1b')
+            wait_for('TASKS', absent='PartialText')
+            send(b'v')
             wait_for('cutoff · Ready', 'PartialText')
             send(b'\x1b[6~' * 3)
             wait_for('build · Done')
             assert prompts() == before
+            send(b'\x1b')
+            wait_for('TASKS')
             send(b'\x1b')
             wait_for('o 起動', absent='build · Done')
             checker = root / 'sakana'
@@ -573,6 +597,35 @@ print(json.dumps({'type':'turn.completed'}))
             assert prompts() == before
             send(b':done inspect OK\r')
             wait_for('inspect Done', 'verify · Idle')
+            send(b':focus job\r')
+            wait_for('right · fx')
+            send(b'o')
+            wait_for('right · Idle')
+            send(b'mm')
+            wait_for('AGENTS · Auto')
+            for action in [b'n', b'y']:
+                send(b'\x1b')
+                wait_for('Ready', absent='AGENTS')
+                send(b'iReadonlyFixture\r')
+                wait_for('計画あり')
+                send(b'\x1b')
+                wait_for(cursor=False)
+                send(b'AP')
+                wait_for('チーム計画', 'ReadOnlyChild', 'NoWriteChild')
+                send(action)
+                if action == b'n':
+                    wait_for('計画を破棄しました', absent='チーム計画')
+                else:
+                    wait_for('登録済み', 'queue safe')
+                assert 'ReadOnlyChild' not in (second / 'checked.log').read_text()
+            send(b'g')
+            wait_for('safe · Review', 'write · Ready')
+            assert 'ReadOnlyChild' in (second / 'checked.log').read_text()
+            assert all('NoWriteChild' not in prompt for _, _, prompt in prompts())
+            send(b'\x1b')
+            wait_for('o 起動')
+            send(b'm')
+            wait_for('AGENTS · Solo')
             send(b'\x1b')
             wait_for('Ready', absent='AGENTS')
             send(b'itrace\r')
@@ -585,9 +638,96 @@ print(json.dumps({'type':'turn.completed'}))
         assert_reaped()
 
 
+def test_team(executable):
+    for mode in ('Team', 'Auto'):
+        with tempfile.TemporaryDirectory(prefix='agent-desk-orchestration-') as directory:
+            root = Path(directory).resolve()
+            env = fixture(root)
+            left, right = root / 'left', root / 'right'
+            left.mkdir()
+            right.mkdir()
+            log = root / 'prompts.jsonl'
+
+            def prompts():
+                return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+            with tui(executable, root, env) as (send, wait_for, quit_app):
+                wait_for('Ready', cursor=True)
+                send(b'\x1b')
+                wait_for(cursor=False)
+                send(b'A')
+                wait_for('AGENTS', 'Solo')
+                for cwd in (left, right):
+                    config = json.dumps(dict(id=cwd.name, provider='fx', cwd=str(cwd)))
+                    send(b'+\x1b[200~' + config.encode() + b'\x1b[201~\r')
+                    wait_for(f'{cwd.name} · Offline')
+                    send(b'o')
+                    wait_for(f'{cwd.name} · Idle')
+                send(b'm')
+                wait_for('Team')
+                if mode == 'Auto':
+                    send(b'm')
+                    wait_for('Auto')
+                assert prompts() == []
+                send(b'\x1b')
+                wait_for(absent='AGENTS')
+                send(b'i')
+                wait_for(cursor=True)
+                text = f'{mode}Fixture'
+                send(text.encode() + b'\r')
+                if mode == 'Team':
+                    wait_for('計画あり')
+                else:
+                    wait_for('AutoNaturalReply', 'Ready', absent='計画あり')
+                [parent] = prompts()
+                assert parent[1] == str(root) and text in parent[2] and 'agent-desk-team' in parent[2], parent
+
+                if mode == 'Team':
+                    send(b'\x1b')
+                    wait_for(cursor=False)
+                    send(b'A')
+                    wait_for('AGENTS')
+                    send(b'P')
+                    wait_for('チーム計画', 'scan', 'audit')
+                    assert prompts() == [parent]
+                    send(b'y')
+                    wait_for('登録済み')
+                    assert prompts() == [parent]
+                    send(b'g')
+                    wait_for('scan · Review', 'audit · Review')
+                    send(b'\x1b')
+                    wait_for('left · WaitingForReview', 'right · WaitingForReview')
+                    sent = prompts()
+                    assert len(sent) == 3, sent
+                    assert {(cwd, child) for _, cwd, prompt in sent[1:]
+                            for child in ('ScanChild', 'AuditChild') if child in prompt} == {
+                                (str(left), 'ScanChild'), (str(right), 'AuditChild'),
+                            }, sent
+                    send(b':done scan OK\r')
+                    wait_for('scan Done', 'left · Idle')
+                    send(b':done audit OK\r')
+                    wait_for('audit Done', 'right · Idle')
+                    send(b'P')
+                    wait_for('チーム計画')
+                    send(b'b')
+                    wait_for('❯ 親 scan への報告。', 'ScanResult', 'AuditResult', absent='AGENTS', cursor=True)
+                    assert prompts() == sent
+                    send(b'\x1b')
+                    wait_for(cursor=False)
+                    send(b'A')
+                    wait_for('AGENTS · Solo')
+                else:
+                    sent = [parent]
+                assert prompts() == sent
+                quit_app()
+            assert prompts() == sent
+
+
 if __name__ == '__main__':
     executable = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/agent-desk').resolve()
     test_workers(executable)
     print('mock fx agent workers: OK')
     test_panel(executable)
     print('mock fx AGENTS panel: OK')
+    test_team(executable)
+    print('mock fx Team and Auto orchestration: OK')
