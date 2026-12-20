@@ -398,6 +398,20 @@ pub fn run(
                 }
                 continue;
             }
+            let _lease = match std::env::current_dir()
+                .and_then(|cwd| crate::agents::lease(&cwd, active_provider))
+            {
+                Ok(lease) => lease,
+                Err(e) => {
+                    if outgoing
+                        .send(ChatEvent::Done(Err(e.to_string()), None))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
             let mut filter = ReplyFilter::default();
             let emit = |event| outgoing.send(event).map_err(io::Error::other);
             let before = record

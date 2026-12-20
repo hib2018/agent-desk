@@ -1,5 +1,6 @@
 mod ael;
 mod agent_diff;
+mod agents;
 mod attachment;
 mod backend;
 mod chat;
@@ -13,9 +14,12 @@ mod prop_review;
 mod rex_edit;
 mod sakana;
 mod session;
+mod tasks;
 mod tui;
+mod worker;
 mod workflow;
 mod workspace;
+mod worktrees;
 
 use std::io::{self, IsTerminal, Write};
 
@@ -35,6 +39,14 @@ struct Message {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("--agent-worker") => {
+            let label = args.next().ok_or("Provider が必要です")?;
+            let provider = backend::Provider::ALL.iter().copied()
+                .find(|p| p.label().eq_ignore_ascii_case(&label)).ok_or("不明な Provider")?;
+            let target = args.next().filter(|v| !v.is_empty());
+            let model = args.next().filter(|v| !v.is_empty());
+            return worker::run(provider, target, model);
+        }
         Some("--demo") => return Ok(tui::run_demo()?),
         Some("--tui") => {
             let target = match (args.next(), args.next(), args.next()) {
@@ -83,6 +95,7 @@ fn chat(session: &mut dyn backend::AgentBackend) -> Result<(), Box<dyn std::erro
         let mut received_text = false;
         let mut reply = String::new();
 
+        let _lease = agents::lease(&std::env::current_dir()?, backend::Provider::Fx)?;
         session.prompt(
             message,
             Vec::new(),

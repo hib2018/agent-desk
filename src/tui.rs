@@ -1,3 +1,4 @@
+mod agents;
 mod review;
 mod sticky;
 
@@ -544,7 +545,7 @@ fn workspace_navigation(
 ) -> Vec<Line<'static>> {
     if matches!(
         view,
-        Workspace::Review | Workspace::Skills | Workspace::Sessions | Workspace::Models
+        Workspace::Agents | Workspace::Review | Workspace::Skills | Workspace::Sessions | Workspace::Models
     ) {
         return Vec::new();
     }
@@ -1850,6 +1851,7 @@ enum CommitState {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Workspace {
+    Agents,
     Home,
     Comments,
     Activity,
@@ -2101,8 +2103,10 @@ fn screen_loop(
     let mut owners = crate::workflow::Assignments::default();
     let mut proposal_review = review::ReviewPane::default();
     let mut review_sending = false;
+    let mut agents = if chat.is_some() { agents::Pane::load() } else { agents::Pane::default() };
 
     loop {
+        agents.poll();
         spec.poll();
         proposal_review.poll();
         if let Some(view) = &mut sticky_view && let Some(job) = &view.job {
@@ -2471,7 +2475,7 @@ fn screen_loop(
             compact = frame.area().width < SPLIT_MIN_WIDTH;
             if !compact { workspace_only = false; }
             let needs_workspace = send_preview.is_some() || draft.is_some() || sticky_view.is_some() || push_pending
-                || commit_job.is_some() || matches!(workspace_view, Workspace::Skills | Workspace::Sessions | Workspace::Models | Workspace::Review);
+                || commit_job.is_some() || matches!(workspace_view, Workspace::Skills | Workspace::Sessions | Workspace::Models | Workspace::Review | Workspace::Agents);
             let [area, workspace] = pane_areas(frame.area(), workspace_only || needs_workspace);
 
             let area = area.inner(Margin::new(1, 0));
@@ -2552,6 +2556,7 @@ fn screen_loop(
             };
             let animation = (conversation.active && !conversation.cancelling && editor_error.is_none()).then(|| separator_clock.elapsed());
             if !status_area.is_empty() {
+                let status = if agents.waiting() > 0 { format!("A 権限待ち {} · {status}", agents.waiting()).into() } else { status };
                 frame.render_widget(chat_separator(&status, usize::from(status_area.width), animation), status_area);
             }
 
@@ -2569,6 +2574,8 @@ fn screen_loop(
             right_area = workspace;
             if workspace.is_empty() {
                 // 非表示のペインは描画せず、次に開いたときのスクロール位置を保つ。
+            } else if workspace_view == Workspace::Agents {
+                agents.render(frame, workspace, focus_style);
             } else if workspace_view == Workspace::Home {
                 let block = Block::default()
                     .borders(Borders::LEFT)
@@ -2594,7 +2601,7 @@ fn screen_loop(
                     lines.insert(
                         0,
                         Line::styled(
-                            format!("{} · {model}", provider.label()),
+                            format!("{} · {model}   A Agents", provider.label()),
                             Style::default().fg(Color::Green),
                         ),
                     );
@@ -3047,7 +3054,7 @@ fn screen_loop(
         }
         let timeout = if busy || commit_job.is_some() {
             Some(Duration::from_millis(30))
-        } else if rex_editor.is_some() || leaf_job.is_some() || note_job.is_some() || (quota_visible && quota_job.is_some())
+        } else if agents.active() || rex_editor.is_some() || leaf_job.is_some() || note_job.is_some() || (quota_visible && quota_job.is_some())
             || sticky_view.as_ref().is_some_and(|view| view.job.is_some())
             || (workspace_view == Workspace::Spec && spec.job.is_some())
             || (workspace_view == Workspace::Review && proposal_review.waiting()) {
@@ -3073,6 +3080,11 @@ fn screen_loop(
         };
         let key = match next {
             Some(Event::Key(key)) => key,
+            Some(Event::Paste(text)) if workspace_view == Workspace::Agents => {
+                agents.paste(&text);
+                continue;
+            }
+            Some(Event::Mouse(_)) if workspace_view == Workspace::Agents => continue,
             Some(Event::Paste(text)) if workspace_view == Workspace::Sessions => {
                 if filter.editing() {
                     session_error = filter.edit(Some(&text), &mut session_index).err();
@@ -3163,6 +3175,7 @@ fn screen_loop(
                     }
                 } else if target == 2 {
                     let offset = match workspace_view {
+                        Workspace::Agents => continue,
                         Workspace::Home => &mut home_top,
                         Workspace::Activity => &mut activity_top,
                         Workspace::Comments => &mut comments_top,
@@ -3213,6 +3226,10 @@ fn screen_loop(
         }
 
         editor_error = None;
+        if workspace_view == Workspace::Agents {
+            if agents.key(key) { workspace_view = Workspace::Home; workspace_only = false; }
+            continue;
+        }
 
         let cancel_command = !editing_draft && composing && key.code == KeyCode::Enter && key.modifiers.is_empty()
             && key.kind == KeyEventKind::Press && input.text.trim() == "/cancel" && attachments.is_empty();
@@ -3746,6 +3763,10 @@ fn screen_loop(
             }
         }
         let shortcut = !composing && draft.is_none() && key.kind == KeyEventKind::Press && key.modifiers.is_empty();
+        if !composing && draft.is_none() && key.kind == KeyEventKind::Press && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && key.code == KeyCode::Char('A') && chat.is_some() && send_preview.is_none() && commit_job.is_none() {
+            workspace_view = Workspace::Agents;
+            continue;
+        }
         if workspace_view == Workspace::Spec && !right_area.is_empty() && !composing
             && draft.is_none() && send_preview.is_none() && key.modifiers.is_empty()
         {

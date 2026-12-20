@@ -14,7 +14,7 @@ use std::{
 };
 pub const COMMENT_LIMIT: u64 = 1024 * 1024;
 
-fn workspace_state() -> io::Result<PathBuf> {
+pub fn workspace_state() -> io::Result<PathBuf> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     std::env::current_dir()?.hash(&mut hash);

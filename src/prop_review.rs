@@ -385,6 +385,15 @@ impl Review {
         Ok(text)
     }
 
+    // ワーカーへ渡す版は本文全体で固定し、同じ項目名でも原文の変更を見逃さない。
+    pub fn implementation(root: &Path, name: &str) -> io::Result<(String, String)> {
+        let review = Self::reopen(root, name)?;
+        if !review.approved() {
+            return Err(io::Error::other("全項目の承認が必要です"));
+        }
+        Ok((review.request(root)?, review.source))
+    }
+
     pub fn original_request(&self, root: &Path) -> io::Result<String> {
         read_text(&review_dir(root, &self.name)?.join("request.txt"))
     }
