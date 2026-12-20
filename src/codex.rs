@@ -151,8 +151,10 @@ impl Codex {
                 }
             } else if frame["id"] == self.sequence {
                 if frame.get("error").is_some() {
-                    let message =
-                        terminal_text(frame["error"]["message"].as_str().unwrap_or("要求エラー"));
+                    let message = {
+                        let message = frame["error"]["message"].as_str().unwrap_or("要求エラー");
+                        terminal_text(crate::backend::failure_hint(message).unwrap_or(message))
+                    };
                     let err = format!("Codex {method}: {message}");
                     return if method == "turn/start" {
                         Err(PromptRejected::BeforeTurn(err).into())
@@ -353,7 +355,11 @@ impl AgentBackend for Codex {
                     Some("completed") => Ok(false),
                     Some("interrupted") => Ok(true),
                     Some("failed") => Err(PromptRejected::AfterStart(
-                        "Codex の応答に失敗しました。モデルと認証設定を確認してください".into(),
+                        crate::backend::failure_hint(
+                            p["turn"]["error"]["message"].as_str().unwrap_or_default(),
+                        )
+                        .unwrap_or("Codex の応答に失敗しました。モデルと認証設定を確認してください")
+                        .into(),
                     )
                     .into()),
                     _ => Err("Codex の終了状態が不正です".into()),
@@ -547,6 +553,19 @@ done('two','completed')
                 .unwrap()
         );
         assert_eq!(text, "next");
+    }
+
+    #[test]
+    fn failed_turn_explains_timeout_without_diagnostics() {
+        let (mut session, _) = fake(None, r#"
+start('one')
+emit(method='turn/completed',params=dict(threadId='thread',turn=dict(id='one',status='failed',error=dict(message='timed out secret'))))
+"#).unwrap();
+        let err = session
+            .prompt("hello", vec![], &mut |_| Ok(()), &mut |_| panic!())
+            .unwrap_err();
+        assert!(err.to_string().contains("タイムアウト"));
+        assert!(!err.to_string().contains("secret"));
     }
 
     #[test]

@@ -76,6 +76,90 @@ impl std::fmt::Display for PromptRejected {
 
 impl Error for PromptRejected {}
 
+// 診断には認証情報が混ざるため、判別できた原因だけを固定文で返す。
+pub(crate) fn failure_hint(message: &str) -> Option<&'static str> {
+    let text = message.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    let code = |n: &str| {
+        let mut words = text.split_whitespace();
+        let matches = |word: &str| word.trim_end_matches([':', ',']) == n;
+        let mut previous = "";
+        words.any(|word| {
+            let matched = matches(word) && matches!(previous, "" | "http" | "status" | "status:");
+            previous = word;
+            matched
+        })
+    };
+    if has(&[
+        "context_length_exceeded",
+        "context window",
+        "maximum context length",
+        "prompt is too long",
+    ]) {
+        Some("コンテキスト上限です。入力を短くするか新しい会話を開始してください")
+    } else if has(&["max_tokens", "token limit exceeded", "too many tokens"]) {
+        Some("トークン上限に達しました。依頼を分割してください")
+    } else if has(&[
+        "insufficient_quota",
+        "quota exceeded",
+        "usage limit",
+        "out of credits",
+        "insufficient credit",
+        "payment required",
+    ]) || code("402")
+    {
+        Some("利用枠を確認してください。残高・更新時刻を確認後に再試行できます")
+    } else if has(&["rate limit", "rate_limit", "too many requests"]) || code("429") {
+        Some("レート制限です。時間をおいて再試行してください")
+    } else if has(&[
+        "unauthorized",
+        "invalid api key",
+        "invalid_api_key",
+        "authentication failed",
+        "token expired",
+        "not logged in",
+    ]) || code("401")
+    {
+        Some("認証エラーです。接続先 CLI のログイン状態を確認してください")
+    } else if has(&["timed out", "timeout", "etimedout"]) {
+        Some("通信がタイムアウトしました。接続先とネットワークを確認してください")
+    } else if has(&[
+        "network is unreachable",
+        "network error",
+        "network request failed",
+        "connection refused",
+        "connection reset",
+        "failed to connect",
+        "dns error",
+        "failed to lookup address",
+        "enotfound",
+        "econnrefused",
+        "enetunreach",
+        "internet connection appears to be offline",
+    ]) {
+        Some("通信エラーです。ネットワークと接続先を確認してください")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn provider_hints_do_not_repeat_diagnostics() {
+    for (reason, category) in [
+        ("HTTP 429", "レート"),
+        ("401 Unauthorized", "認証"),
+        ("insufficient_quota", "利用枠"),
+        ("Network is unreachable", "通信"),
+        ("context_length_exceeded", "コンテキスト"),
+        ("max_tokens", "トークン"),
+        ("timed out", "タイムアウト"),
+    ] {
+        let hint = failure_hint(&format!("{reason} secret")).unwrap();
+        assert!(hint.contains(category) && !hint.contains("secret"));
+    }
+    assert_eq!(failure_hint("HTTP 4291 failed"), None);
+}
+
 pub enum PromptEvent<'a> {
     Started(PromptCancel),
     Text(&'a str),

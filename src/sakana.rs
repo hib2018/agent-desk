@@ -236,7 +236,8 @@ fn failure(message: &str) -> &'static str {
     {
         "Sakana Code の認証を確認してください（sakana login）"
     } else {
-        "Sakana Code の実行に失敗しました。CLI のバージョンと設定を確認してください"
+        crate::backend::failure_hint(message)
+            .unwrap_or("Sakana Code の実行に失敗しました。CLI のバージョンと設定を確認してください")
     }
 }
 
@@ -345,6 +346,10 @@ mod tests {
                 "残高",
             ),
             (fake("echo 'secret'"), "JSONL"),
+            (
+                fake("echo 'Network is unreachable secret' >&2; exit 1"),
+                "通信",
+            ),
             (fake("exit 0"), "失敗"),
             (fake(r#"echo '{"type":"turn.completed"}'; exit 1"#), "失敗"),
         ] {

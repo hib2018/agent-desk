@@ -316,7 +316,7 @@ impl AgentBackend for Pi {
         let mut accepted = false;
         let mut settled = None;
         let mut aborted = false;
-        let mut failed = false;
+        let mut failure = None;
         loop {
             let frame = self.read()?;
             match frame["type"].as_str() {
@@ -324,7 +324,11 @@ impl AgentBackend for Pi {
                     match frame["success"].as_bool() {
                         Some(false) => {
                             return Err(PromptRejected::BeforeTurn(
-                                "Pi が入力を受け付けませんでした".into(),
+                                crate::backend::failure_hint(
+                                    frame["error"].as_str().unwrap_or_default(),
+                                )
+                                .unwrap_or("Pi が入力を受け付けませんでした")
+                                .into(),
                             )
                             .into());
                         }
@@ -353,7 +357,20 @@ impl AgentBackend for Pi {
                     }
                 }
                 Some("message_end") if frame["message"]["role"] == "assistant" => {
-                    failed = frame["message"]["stopReason"] == "error";
+                    failure = match frame["message"]["stopReason"].as_str() {
+                        Some("error") => Some(
+                            crate::backend::failure_hint(
+                                frame["message"]["errorMessage"]
+                                    .as_str()
+                                    .unwrap_or_default(),
+                            )
+                            .unwrap_or(
+                                "Pi の応答に失敗しました。Pi のモデルと認証設定を確認してください",
+                            ),
+                        ),
+                        Some("length") => Some("出力トークン上限で応答が中断されました"),
+                        _ => None,
+                    };
                 }
                 Some(
                     kind
@@ -386,11 +403,10 @@ impl AgentBackend for Pi {
                     continue;
                 }
                 pending.take();
-                if failed && !cancelled {
-                    return Err(PromptRejected::AfterStart(
-                        "Pi の応答に失敗しました。Pi のモデルと認証設定を確認してください".into(),
-                    )
-                    .into());
+                if let Some(reason) = failure
+                    && !cancelled
+                {
+                    return Err(PromptRejected::AfterStart(reason.into()).into());
                 }
                 return Ok(cancelled);
             }
@@ -640,7 +656,7 @@ mod tests {
             r#"
             IFS= read -r prompt
             echo '{"type":"response","command":"prompt","id":"1","success":true}'
-            echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"secret"}}'
+            echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"context_length_exceeded secret"}}'
             echo '{"type":"agent_settled","aborted":false}'
         "#,
         );
@@ -648,6 +664,7 @@ mod tests {
             .prompt("one", vec![], &mut |_| Ok(()), &mut |_| panic!())
             .unwrap_err();
         assert!(error.is::<PromptRejected>());
+        assert!(error.to_string().contains("コンテキスト"));
         assert!(!error.to_string().contains("secret"));
     }
 }

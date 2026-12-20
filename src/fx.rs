@@ -602,7 +602,8 @@ fn session_request(
         if let Some(result) = frame.get("result").filter(|result| result.is_object()) {
             return Ok(result.clone());
         }
-        return Err(format!("{method}: {}", frame["error"]["message"].as_str().unwrap_or("応答が不正です")).into());
+        let message = frame["error"]["message"].as_str().unwrap_or("応答が不正です");
+        return Err(format!("{method}: {}", terminal_text(failure_hint(message).unwrap_or(message))).into());
     }
 }
 
@@ -841,11 +842,21 @@ fn send_prompt(
 
             None if frame["id"].as_u64() == Some(request_id) => {
                 if let Some(reason) = frame["result"]["stopReason"].as_str() {
-                    return Ok(reason == "cancelled");
+                    return match reason {
+                        "max_tokens" | "max_turn_requests" | "refusal" => {
+                            let hint = match reason {
+                                "max_tokens" => "出力トークン上限で応答が中断されました",
+                                "max_turn_requests" => "ターン内の要求数上限で応答が中断されました",
+                                _ => "接続先が依頼を拒否しました",
+                            };
+                            Err(PromptRejected::AfterStart(hint.into()).into())
+                        }
+                        _ => Ok(reason == "cancelled"),
+                    };
                 }
 
                 if let Some(message) = frame["error"]["message"].as_str() {
-                    return Err(PromptRejected::BeforeTurn(format!("session/prompt: {}", terminal_text(message))).into());
+                    return Err(PromptRejected::BeforeTurn(format!("session/prompt: {}", terminal_text(failure_hint(message).unwrap_or(message)))).into());
                 }
                 return Err("session/prompt の応答が不正です".into());
             }
