@@ -78,6 +78,14 @@ for line in sys.stdin:
             assert answer == {'jsonrpc': '2.0', 'id': 'permission-1',
                 'result': {'outcome': {'outcome': 'selected', 'optionId': 'allow'}}}, answer
             update('PermissionAccepted')
+        elif 'RecruitFixture' in text:
+            assert '候補: []' in text and '新規担当' in text
+            proposal = dict(agents=[dict(id='alpha', provider='fx', role='CodeScan'),
+                                    dict(id='beta', provider='Pi', role='ReviewCheck')])
+            if 'OnlyRecruitFixture' not in text:
+                proposal['tasks'] = [dict(id='scan', title='Check', agent='alpha', text='ScanChild', stage='調査'),
+                                     dict(id='audit', title='Audit', agent='beta', text='AuditChild', stage='検証')]
+            update(json.dumps(proposal, ensure_ascii=False))
         elif 'TeamFixture' in text and 'agent-desk-team' in text:
             update(json.dumps({'tasks': [
                 dict(id='scan', title='Check', agent='left', text='ScanChild', stage='調査'),
@@ -638,6 +646,60 @@ print(json.dumps({'type':'turn.completed'}))
         assert_reaped()
 
 
+def test_recruit(executable):
+    for only in (False, True):
+        with tempfile.TemporaryDirectory(prefix='agent-desk-recruit-') as directory:
+            root = Path(directory).resolve()
+            env = dict(fixture(root), MOCK_PANEL='1')
+            with tui(executable, root, env) as (send, wait_for, quit_app):
+                wait_for('Ready', cursor=True)
+                send(b'\x1b')
+                wait_for(cursor=False)
+                send(b'A')
+                wait_for('AGENTS', '自動提案')
+                send(b'm' if only else b'mm')
+                wait_for('AGENTS · Team' if only else 'AGENTS · Auto')
+                for reject in (True, False):
+                    send(b'\x1b')
+                    wait_for(absent='AGENTS')
+                    send(b'i')
+                    wait_for(cursor=True)
+                    send(b'OnlyRecruitFixture\r' if only else b'RecruitFixture\r')
+                    wait_for('計画あり')
+                    send(b'\x1b')
+                    wait_for(cursor=False)
+                    send(b'AP')
+                    wait_for('チーム計画', '新規担当 2 名', 'CodeScan', 'ReviewCheck')
+                    if reject:
+                        send(b'n')
+                        wait_for('計画を破棄しました', '最初のエージェント')
+                if not only:
+                    [workspace] = (root / 'state').rglob('workspace-*')
+                    blocked = workspace / 'agents.json'
+                    blocked.mkdir()
+                    send(b'y')
+                    wait_for('登録失敗', '新規担当 2 名')
+                    blocked.rmdir()
+                send(b'y')
+                wait_for('登録済み')
+                if not only:
+                    wait_for('scan · Ready', 'audit · Ready')
+                    send(b'\x1b')
+                wait_for('alpha · Offline', 'beta · Offline')
+                quit_app()
+            with tui(executable, root, env) as (send, wait_for, quit_app):
+                wait_for('Ready', cursor=True)
+                send(b'\x1b')
+                wait_for(cursor=False)
+                send(b'A')
+                wait_for('alpha · Offline', 'beta · Offline')
+                send(b'T')
+                wait_for('タスクなし' if only else 'scan · Ready')
+                quit_app()
+            assert len((root / 'prompts.jsonl').read_text().splitlines()) == 2
+            assert len((root / 'processes.jsonl').read_text().splitlines()) == 2
+
+
 def test_team(executable):
     for mode in ('Team', 'Auto'):
         with tempfile.TemporaryDirectory(prefix='agent-desk-orchestration-') as directory:
@@ -729,5 +791,7 @@ if __name__ == '__main__':
     print('mock fx agent workers: OK')
     test_panel(executable)
     print('mock fx AGENTS panel: OK')
+    test_recruit(executable)
+    print('mock agent registration: OK')
     test_team(executable)
     print('mock fx Team and Auto orchestration: OK')
