@@ -3,6 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct SendCheck {
@@ -181,7 +182,165 @@ fn parse(source: &str) -> io::Result<Vec<Item>> {
     Ok(items)
 }
 
+fn require_ignored(root: &Path, relative: &Path) -> io::Result<()> {
+    if !Command::new("git")
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .args(["check-ignore", "-q", "--"])
+        .arg(relative)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other(format!(
+            "{} が Git の除外対象ではありません。prop-review init または Git の設定を確認してください",
+            relative.display()
+        )));
+    }
+    Ok(())
+}
+
+fn create_private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.write(true).create_new(true).open(path)
+}
+
+fn task_source(id: &str, title: &str, text: &str) -> io::Result<String> {
+    if id.trim().is_empty() || title.trim().is_empty() || text.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "タスクの ID・題名・本文が必要です",
+        ));
+    }
+    if [id, title, text]
+        .iter()
+        .any(|value| value.len() as u64 > LIMIT)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "レビュー用ファイルが大きすぎます",
+        ));
+    }
+    let encoded = serde_json::json!({"id": id, "title": title, "text": text}).to_string();
+    let mut source = String::from("タスク: ");
+    for c in encoded.chars() {
+        // JSON がそのまま出力する制御文字も、既存の一行パーサーで読める形にする。
+        if c.is_control() || c == '\u{fffd}' {
+            use std::fmt::Write as _;
+            write!(source, "\\u{:04x}", u32::from(c)).unwrap();
+        } else {
+            source.push(c);
+        }
+    }
+    source.push_str("\nApproval/Comment:\n\n");
+    if source.len() as u64 > LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "レビュー用ファイルが大きすぎます",
+        ));
+    }
+    Ok(source)
+}
+
 impl Review {
+    pub fn create_task(root: &Path, id: &str, title: &str, text: &str) -> io::Result<Self> {
+        let source = task_source(id, title, text)?;
+        directory(root)?;
+        let base = root.join(BASE);
+        match directory(&base) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let name = format!(
+            "review.task-{}-{stamp}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let relative = Path::new(BASE).join(&name);
+        let files = [
+            ("title.txt", title),
+            ("request.txt", text),
+            (PROPOSAL, &source),
+        ];
+        for file in files.iter().map(|&(file, _)| file).chain([RESULT]) {
+            require_ignored(root, &relative.join(file))?;
+        }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&base) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => directory(&base)?,
+            result => result?,
+        }
+        let path = base.join(&name);
+        builder.create(&path)?;
+        let mut created = Vec::new();
+        let result = (|| {
+            // 一覧に本文が現れる前に、題名と依頼を保存する。
+            for (name, value) in files {
+                let file = path.join(name);
+                let mut writer = create_private_file(&file)?;
+                created.push(file);
+                writer.write_all(value.as_bytes())?;
+            }
+            Self::pending(root, &name)
+        })();
+        if result.is_err() && review_dir(root, &name).is_ok() {
+            for file in created {
+                let _ = fs::remove_file(file);
+            }
+            let _ = fs::remove_dir(&path);
+        }
+        result
+    }
+
+    pub fn pending(root: &Path, name: &str) -> io::Result<Self> {
+        directory(root)?;
+        let path = review_dir(root, name)?;
+        for file in ["title.txt", "request.txt"] {
+            match fs::symlink_metadata(path.join(file)) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => return Err(io::Error::other("レビューには通常ファイルが必要です")),
+            }
+        }
+        let review = Self::open(root, name)?;
+        match fs::symlink_metadata(path.join(RESULT)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(review),
+            Err(err) => Err(err),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "レビュー結果が既にあります",
+            )),
+        }
+    }
+
+    pub fn check_task(&self, id: &str, title: &str, text: &str) -> io::Result<()> {
+        if self.name.starts_with("review.task-") && self.source != task_source(id, title, text)? {
+            return Err(io::Error::other("タスクの内容が提案と一致しません"));
+        }
+        Ok(())
+    }
+
     pub fn open(root: &Path, name: &str) -> io::Result<Self> {
         let path = review_dir(root, name)?;
         let source = read_text(&path.join(PROPOSAL))?;
@@ -280,20 +439,7 @@ impl Review {
     pub fn save(&mut self, root: &Path) -> io::Result<()> {
         let path = review_dir(root, &self.name)?;
         let relative = Path::new(BASE).join(&self.name).join(RESULT);
-        if !Command::new("git")
-            .current_dir(root)
-            .args(["check-ignore", "-q", "--"])
-            .arg(relative)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?
-            .success()
-        {
-            return Err(io::Error::other(
-                "レビュー結果が Git の除外対象ではありません。prop-review init または Git の設定を確認してください",
-            ));
-        }
+        require_ignored(root, &relative)?;
         self.check_source(&path)?;
         let text = self.result_text()?;
         let stamp = SystemTime::now()
@@ -301,13 +447,7 @@ impl Review {
             .unwrap_or_default()
             .as_nanos();
         let temp = path.join(format!(".agent-desk-{}-{stamp}.tmp", std::process::id()));
-        let mut options = OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.write(true).create_new(true).open(&temp)?;
+        let mut file = create_private_file(&temp)?;
         let result = file
             .write_all(text.as_bytes())
             .and_then(|()| self.check_source(&path))
@@ -387,11 +527,14 @@ impl Review {
 
     // ワーカーへ渡す版は本文全体で固定し、同じ項目名でも原文の変更を見逃さない。
     pub fn implementation(root: &Path, name: &str) -> io::Result<(String, String)> {
-        let review = Self::reopen(root, name)?;
-        if !review.approved() {
+        Self::reopen(root, name)?.approved_implementation(root)
+    }
+
+    pub fn approved_implementation(self, root: &Path) -> io::Result<(String, String)> {
+        if !self.approved() {
             return Err(io::Error::other("全項目の承認が必要です"));
         }
-        Ok((review.request(root)?, review.source))
+        Ok((self.request(root)?, self.source))
     }
 
     pub fn original_request(&self, root: &Path) -> io::Result<String> {
@@ -440,6 +583,94 @@ impl Review {
         }
         Ok(data)
     }
+}
+
+#[test]
+fn creates_only_ignored_pending_task_reviews_and_keeps_the_full_task() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "agent-desk-task-review-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    assert!(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let id = "fixture";
+    let title = "安全な変更";
+    let text = "first\r\nApproval/Comment:Approved\nlast\t\u{85}\u{fffd}\n";
+    let exclude = root.join(".git/info/exclude");
+    let files = [PROPOSAL, "title.txt", "request.txt", RESULT];
+    for omit in files {
+        let rules: String = files
+            .into_iter()
+            .filter(|file| *file != omit)
+            .map(|file| format!("/{BASE}/review.task-*/{file}\n"))
+            .collect();
+        fs::write(&exclude, rules).unwrap();
+        let err = Review::create_task(&root, id, title, text).err().unwrap();
+        assert!(err.to_string().contains(omit), "{err}");
+        assert!(!root.join(BASE).exists());
+    }
+    fs::write(&exclude, format!("/{BASE}/\n")).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(BASE)).unwrap();
+        assert!(Review::create_task(&root, id, title, text).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_file(root.join(BASE)).unwrap();
+    }
+
+    let review = Review::create_task(&root, id, title, text).unwrap();
+    let next = Review::create_task(&root, id, title, text).unwrap();
+    assert!(review.name.starts_with("review.task-"));
+    assert_ne!(review.name, next.name);
+    let path = root.join(BASE).join(&review.name);
+    assert_eq!(fs::read_to_string(path.join("title.txt")).unwrap(), title);
+    assert_eq!(review.original_request(&root).unwrap(), text);
+    assert_eq!(review.title, title);
+    assert_eq!(review.items.len(), 1);
+    assert!(matches!(review.items[0].answer, Answer::Pending));
+    let data: serde_json::Value =
+        serde_json::from_str(review.items[0].topic.strip_prefix("タスク: ").unwrap()).unwrap();
+    assert_eq!(
+        data,
+        serde_json::json!({"id": id, "title": title, "text": text})
+    );
+    assert!(!path.join(RESULT).exists());
+    assert!(!review.saved && !review.approved());
+    let mut reopened = Review::pending(&root, &review.name).unwrap();
+    reopened.check_task(id, title, text).unwrap();
+    assert!(reopened.check_task(id, title, "changed").is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(path.join("missing"), path.join(RESULT)).unwrap();
+        assert!(Review::pending(&root, &review.name).is_err());
+        fs::remove_file(path.join(RESULT)).unwrap();
+    }
+    reopened.items[0].answer = Answer::Approved;
+    reopened.save(&root).unwrap();
+    assert!(Review::pending(&root, &review.name).is_err());
+    let (request, source) = Review::implementation(&root, &review.name).unwrap();
+    assert!(request.starts_with("実装依頼"));
+    assert_eq!(source, review.source);
 }
 
 #[test]
