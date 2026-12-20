@@ -100,7 +100,7 @@ ael.Component("agent_management") {
     preserves = [ref.invariant("agent_isolation"), ref.invariant("task_execution_gate")]
 }
 impl.Bind(ref.component("agent_management")) {
-    owns = [impl.glob("src/agents.rs"), impl.glob("src/worker.rs"), impl.glob("src/tasks.rs"), impl.glob("src/worktrees.rs")]
+    owns = [impl.glob("src/agents.rs"), impl.glob("src/worker.rs"), impl.glob("src/tasks.rs"), impl.glob("src/tasks/team.rs"), impl.glob("src/worktrees.rs")]
 }
 ael.Invariant("agent_isolation") {
     title = "作業場所と権限要求の分離"
