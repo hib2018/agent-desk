@@ -47,7 +47,7 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "Git の出力を UTF-8 として読めません".into())
 }
 
-fn root(cwd: &Path) -> Result<PathBuf, String> {
+pub(crate) fn root(cwd: &Path) -> Result<PathBuf, String> {
     let path = git(cwd, &["rev-parse", "--show-toplevel"])?;
     let path = path.strip_suffix('\n').unwrap_or(&path);
     let here = cwd.canonicalize().map_err(|e| e.to_string())?;
@@ -69,12 +69,12 @@ fn check_filters(cwd: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn status(path: &Path) -> Result<String, String> {
+pub(crate) fn changes(path: &Path) -> Result<String, String> {
     if root(path)? != path {
         return Err("作業ディレクトリが一致しません".into());
     }
     check_filters(path)?;
-    let changes = git(
+    git(
         path,
         &[
             "status",
@@ -83,7 +83,11 @@ fn status(path: &Path) -> Result<String, String> {
             "--ignore-submodules=all",
             "--untracked-files=normal",
         ],
-    )?;
+    )
+}
+
+fn status(path: &Path) -> Result<String, String> {
+    let changes = changes(path)?;
     if changes.is_empty() {
         return Ok("clean".into());
     }
