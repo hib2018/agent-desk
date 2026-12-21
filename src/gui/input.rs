@@ -170,6 +170,36 @@ impl Input {
         }
     }
 
+    pub(super) fn prepend_skill(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        if self.buffer.marked.is_some() {
+            return false;
+        }
+        self.buffer.replace(Some(0..0), &format!("${name} "), None);
+        self.layout = None;
+        self.vertical_x = None;
+        cx.notify();
+        true
+    }
+
+    pub(super) fn fill(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if !self.buffer.text.is_empty() || self.buffer.marked.is_some() {
+            return false;
+        }
+        self.buffer.replace(None, text, None);
+        self.layout = None;
+        self.vertical_x = None;
+        cx.notify();
+        true
+    }
+
+    pub(super) fn committed(&self) -> Option<&str> {
+        self.buffer.marked.is_none().then_some(&self.buffer.text)
+    }
+
+    pub(super) fn draft(&self) -> Option<&str> {
+        self.committed().filter(|text| !text.trim().is_empty())
+    }
+
     pub(super) fn take(&mut self, cx: &mut Context<Self>) -> Option<String> {
         let text = self.buffer.take()?;
         self.layout = None;

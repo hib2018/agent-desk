@@ -50,11 +50,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return worker::run(provider, target, model);
         }
         Some("--gui") => {
-            if args.next().is_some() {
-                return Err("使い方: agent-desk --gui".into());
-            }
+            let _live = match (args.next().as_deref(), args.next()) {
+                (None, None) => false,
+                (Some("--fx"), None) => true,
+                _ => return Err("使い方: agent-desk --gui [--fx]".into()),
+            };
             #[cfg(all(feature = "gui", target_os = "macos"))]
-            return gui::run();
+            return gui::run(_live);
             #[cfg(not(all(feature = "gui", target_os = "macos")))]
             return Err("GUI は macOS で cargo run --features gui -- --gui を使用してください".into());
         }
