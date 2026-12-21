@@ -679,6 +679,9 @@ pub struct Desk {
 
 impl Desk {
     pub fn load() -> Result<Self, String> {
+        Self::load_with_startup(true)
+    }
+    pub(crate) fn load_with_startup(auto_start: bool) -> Result<Self, String> {
         let dir = crate::session::workspace_state().map_err(|e| e.to_string())?;
         // Rex の別タブでも通常の会話は許し、設定を更新できる管理画面だけを一つに絞る。
         let mut builder = std::fs::DirBuilder::new();
@@ -703,7 +706,7 @@ impl Desk {
         for a in m
             .agents
             .values_mut()
-            .filter(|a| a.config.auto_start && a.state == State::Offline)
+            .filter(|a| auto_start && a.config.auto_start && a.state == State::Offline)
         {
             a.start_in_background();
         }
