@@ -40,8 +40,8 @@ ael.Component("fx_connection") {
 }
 
 ael.Component("desktop_ui") {
-    title = "GPUI プレビュー"
-    statement = "macOS の明示的な GUI 起動で IME 入力とセッション別の仮想履歴を提供する。共通の Conversation にローカルの Markdown 表示を逐次反映し、中止後の断片を無視する。外部送信・履歴の永続化・管理状態の読み書きは行わない。"
+    title = "GPUI チャットとワークスペース"
+    statement = "macOS の --gui は外部送信しない。--gui --fx では共通の chat で復元・分岐と明示送信を行い、下書きを分離する。管理中は親を固定し、Desk の自動起動を抑止して fx だけを操作する。計画登録・提案判定・実行承認・開始を分離し、権限要求ごとの明示選択だけを返す。Git・Note・Skills・AEL の取得は非同期。worktree は作成先確認後のみ作成し、判定保存やスキル挿入では送信しない。"
 }
 impl.Bind(ref.component("desktop_ui")) { owns = [impl.glob("src/gui.rs"), impl.glob("src/gui/*.rs")] }
 
