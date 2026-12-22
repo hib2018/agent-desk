@@ -56,7 +56,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             return tui::run_chat(target);
         }
-        _ => {}
+        None if io::stdin().is_terminal() && io::stdout().is_terminal() && rex_edit::anchor().is_some() => {
+            return tui::run_chat(None);
+        }
+        None => {}
+        Some("--cli") if args.next().is_none() => {}
+        _ => return Err("使い方: agent-desk [--cli | --tui [--session ID] | --demo]".into()),
     }
 
     let (mut session, _) = backend::connect(None, None, None)?;

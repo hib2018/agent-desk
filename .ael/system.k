@@ -39,15 +39,9 @@ ael.Component("fx_connection") {
     statement = "fx の子プロセスと通信し、セッションを読み込む。"
 }
 
-ael.Component("desktop_ui") {
-    title = "GPUI チャットとワークスペース"
-    statement = "macOS の --gui は外部送信しない。--gui --fx では共通の chat で復元・分岐と明示送信を行い、下書きを分離する。管理中は親を固定し、Desk の自動起動を抑止して fx だけを操作する。計画登録・提案判定・実行承認・開始を分離し、権限要求ごとの明示選択だけを返す。Git・Note・Skills・AEL の取得は非同期。worktree は作成先確認後のみ作成し、判定保存やスキル挿入では送信しない。"
-}
-impl.Bind(ref.component("desktop_ui")) { owns = [impl.glob("src/gui.rs"), impl.glob("src/gui/*.rs")] }
-
 ael.Component("cli") {
     title = "CLI 起動と共通データ"
-    statement = "起動オプションを解釈し、実行する画面または CLI を選ぶ。"
+    statement = "Rex の対話端末では引数なしで TUI、それ以外では行入力を開く。明示した起動オプションを優先する。"
 }
 
 ael.Component("workspace_tools") {
