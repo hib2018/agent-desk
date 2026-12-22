@@ -2082,6 +2082,7 @@ fn screen_loop(
 
     loop {
         agents.poll();
+        if let Some(status) = &mut rex_status { status.agent_waiting(agents.waiting() > 0); }
         spec.poll();
         proposal_review.poll();
         if let Some(view) = &mut sticky_view && let Some(job) = &view.job {

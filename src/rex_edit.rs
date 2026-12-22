@@ -70,6 +70,8 @@ pub(crate) enum State {
 
 pub(crate) struct ProgramStatus {
     enabled: bool,
+    parent: State,
+    agent_waiting: bool,
     last: Option<State>,
 }
 
@@ -77,11 +79,33 @@ impl ProgramStatus {
     pub fn new() -> Self {
         Self {
             enabled: anchor().is_some() && io::stdout().is_terminal(),
+            parent: State::Idle,
+            agent_waiting: false,
             last: None,
         }
     }
 
     pub fn set(&mut self, state: State) {
+        self.parent = state;
+        self.emit(self.current());
+    }
+
+    pub fn agent_waiting(&mut self, waiting: bool) {
+        if self.agent_waiting != waiting {
+            self.agent_waiting = waiting;
+            self.emit(self.current());
+        }
+    }
+
+    fn current(&self) -> State {
+        if self.agent_waiting {
+            State::Permission
+        } else {
+            self.parent
+        }
+    }
+
+    fn emit(&mut self, state: State) {
         if !self.enabled || self.last == Some(state) {
             return;
         }
@@ -106,7 +130,7 @@ impl ProgramStatus {
 impl Drop for ProgramStatus {
     fn drop(&mut self) {
         if matches!(self.last, Some(State::Working | State::Permission)) {
-            self.set(State::Idle);
+            self.emit(State::Idle);
         }
     }
 }
@@ -346,4 +370,21 @@ fn edit(
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+#[test]
+fn pending_agent_permission_masks_parent_until_answered() {
+    let mut status = ProgramStatus::new();
+    status.enabled = false;
+    status.agent_waiting(true);
+    status.set(State::Working);
+    assert!(status.current() == State::Permission);
+    status.set(State::Done);
+    assert!(status.current() == State::Permission);
+    status.agent_waiting(false);
+    assert!(status.current() == State::Done);
+    status.set(State::Permission);
+    status.agent_waiting(true);
+    status.agent_waiting(false);
+    assert!(status.current() == State::Permission);
 }
