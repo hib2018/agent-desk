@@ -237,6 +237,120 @@ impl Diagnostics {
     }
 }
 
+pub(crate) fn tool_status<'a>(
+    tools: &'a [ToolUpdate],
+    turn_tools: &BTreeSet<String>,
+    writing: bool,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let mut current = tools
+        .iter()
+        .rev()
+        .filter(|tool| turn_tools.contains(&tool.id));
+    let mut active = current.clone().filter(|tool| {
+        matches!(
+            tool.status.as_deref(),
+            None | Some("pending" | "in_progress")
+        )
+    });
+    if let Some(tool) = active.next() {
+        let label = tool_label(tool, false);
+        let others = active.count();
+        return Some(if others == 0 {
+            label
+        } else {
+            format!("+{others} · {label}").into()
+        });
+    }
+    // 開始と完了が同じ描画周期に届く短い操作でも、次の出力まで直前の操作を確認できるようにする。
+    if writing {
+        return None;
+    }
+    current
+        .next()
+        .map(|tool| format!("last: {}", tool_label(tool, true)).into())
+}
+
+pub(crate) fn tool_label(tool: &ToolUpdate, finished: bool) -> std::borrow::Cow<'_, str> {
+    let kind = match tool.kind.as_deref() {
+        Some("execute") => "run",
+        Some(kind) if kind != "other" => kind,
+        _ => "tool",
+    };
+    let activity = match (kind, finished) {
+        ("read", false) => "reading",
+        ("search", false) => "searching",
+        ("edit", false) => "editing",
+        ("run", false) => "running",
+        ("delete", false) => "deleting",
+        ("move", false) => "moving",
+        ("fetch", false) => "fetching",
+        _ => kind,
+    };
+    if kind == "tool" && tool.target.is_none() {
+        return tool.title.as_deref().unwrap_or(kind).into();
+    }
+    let target = tool
+        .target
+        .as_deref()
+        .or(tool.title.as_deref())
+        .filter(|target| {
+            !target.eq_ignore_ascii_case(activity)
+                && !target.eq_ignore_ascii_case(kind)
+                && !tool
+                    .kind
+                    .as_deref()
+                    .is_some_and(|name| target.eq_ignore_ascii_case(name))
+        });
+    match target {
+        Some(target) => format!("{activity} ({target})").into(),
+        None => activity.into(),
+    }
+}
+
+#[test]
+fn chat_shows_only_tools_that_are_active_in_the_current_turn() {
+    let mut tools = Vec::new();
+    for (id, kind, status) in [
+        ("stale", "edit", "in_progress"),
+        ("one", "read", "in_progress"),
+        ("two", "search", "pending"),
+    ] {
+        tools.push(ToolUpdate {
+            id: id.into(),
+            starts_call: true,
+            title: None,
+            target: None,
+            kind: Some(kind.into()),
+            status: Some(status.into()),
+        });
+    }
+    tools[1].title = Some("Read".into());
+    tools[1].target = Some("src/tui.rs".into());
+    tools[2].title = Some("symbol".into());
+    let turn_tools = BTreeSet::from(["one".into(), "two".into()]);
+    assert_eq!(
+        tool_status(&tools, &turn_tools, false).as_deref(),
+        Some("+1 · searching (symbol)")
+    );
+    tools[2].status = Some("completed".into());
+    assert_eq!(
+        tool_status(&tools, &turn_tools, true).as_deref(),
+        Some("reading (src/tui.rs)")
+    );
+    tools[1].target = None;
+    assert_eq!(
+        tool_status(&tools, &turn_tools, false).as_deref(),
+        Some("reading")
+    );
+    tools[1].status = Some("failed".into());
+    assert_eq!(
+        tool_status(&tools, &turn_tools, false).as_deref(),
+        Some("last: search (symbol)")
+    );
+    assert_eq!(tool_status(&tools, &turn_tools, true), None);
+    assert_eq!(tool_status(&tools, &BTreeSet::new(), false), None);
+}
+
 fn record_tool(tools: &mut Vec<ToolUpdate>, update: ToolUpdate) {
     if let Some(tool) = tools.iter_mut().find(|tool| tool.id == update.id) {
         if update.title.is_some() {
