@@ -7,10 +7,3 @@ edition = "2024"
 crossterm = "0.29.0"
 ratatui = "0.30.2"
 serde_json = "1.0.154"
-
-[features]
-gui = ["dep:gpui", "dep:gpui_platform"]
-
-[target.'cfg(target_os = "macos")'.dependencies]
-gpui = { version = "0.3.0", optional = true, default-features = false }
-gpui_platform = { version = "0.3.0", optional = true, default-features = false, features = ["runtime_shaders"] }

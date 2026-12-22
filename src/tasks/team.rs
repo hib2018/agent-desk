@@ -75,22 +75,13 @@ impl Planning {
         text: &str,
         desk: &Desk,
     ) -> Result<(Self, String), String> {
-        Self::begin_for(mode, session, text, desk, None)
-    }
-    pub(crate) fn begin_for(
-        mode: Mode,
-        session: &str,
-        text: &str,
-        desk: &Desk,
-        provider: Option<Provider>,
-    ) -> Result<(Self, String), String> {
         if mode == Mode::Solo || session.is_empty() {
             return Err("親セッションが必要です".into());
         }
         let mut roster = BTreeMap::new();
         let mut candidates = vec![];
         for (id, a) in &desk.manager.agents {
-            if !eligible(&a.config) || provider.is_some_and(|p| p != a.config.provider) {
+            if !eligible(&a.config) {
                 continue;
             }
             roster.insert(id.clone(), a.config.value());
@@ -250,14 +241,6 @@ impl Plan {
             return Err("担当設定が変わりました。再計画してください".into());
         }
         Tasks::check_owner(t, &t.agent, &desk.manager)
-    }
-    #[cfg(all(feature = "gui", target_os = "macos"))]
-    pub(crate) fn fx_only(&self) -> bool {
-        self.additions.values().all(|a| a.provider == Provider::Fx)
-            && self
-                .items
-                .iter()
-                .all(|t| self.roster[&t.agent]["provider"] == Provider::Fx.label())
     }
     pub fn first_new_agent(&self) -> Option<&str> {
         self.additions.keys().next().map(String::as_str)

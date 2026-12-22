@@ -7,8 +7,6 @@ mod chat;
 mod codex;
 mod fcom;
 mod fx;
-#[cfg(all(feature = "gui", target_os = "macos"))]
-mod gui;
 mod leaf;
 mod markdown;
 mod pi;
@@ -48,17 +46,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let target = args.next().filter(|v| !v.is_empty());
             let model = args.next().filter(|v| !v.is_empty());
             return worker::run(provider, target, model);
-        }
-        Some("--gui") => {
-            let _live = match (args.next().as_deref(), args.next()) {
-                (None, None) => false,
-                (Some("--fx"), None) => true,
-                _ => return Err("使い方: agent-desk --gui [--fx]".into()),
-            };
-            #[cfg(all(feature = "gui", target_os = "macos"))]
-            return gui::run(_live);
-            #[cfg(not(all(feature = "gui", target_os = "macos")))]
-            return Err("GUI は macOS で cargo run --features gui -- --gui を使用してください".into());
         }
         Some("--demo") => return Ok(tui::run_demo()?),
         Some("--tui") => {
